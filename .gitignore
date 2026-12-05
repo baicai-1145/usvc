@@ -54,3 +54,9 @@ webui/
 
 # density-pass anchor harness: local-only, baselines are deterministically regenerable (seeded record.py)
 tests/anchors/
+.tmp
+benchmarks/results/_child.json
+benchmarks/results/gpu_samples.csv
+
+# Agent/team local state (never published)
+.pi/

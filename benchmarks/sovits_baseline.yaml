@@ -1,0 +1,47 @@
+backend: sovits
+dataset_dir: data/m4s_sub8k
+exp_dir: .tmp/exp_sovits_baseline
+batch_size: 16
+max_frames: 64
+num_workers: 2
+max_steps: 400
+val_interval: 1000000000
+save_interval: 1000000000
+limit_val_batches: 0
+keep_last_n: 5
+precision: bf16-mixed
+optimizer:
+  type: adamw
+  lr: 0.0002
+  betas:
+  - 0.8
+  - 0.99
+  weight_decay: 0.0
+grad_clip: null
+backend_opts:
+  spec_channels: 1025
+  inter_channels: 192
+  hidden_channels: 192
+  filter_channels: 768
+  n_heads: 2
+  n_layers_dec: 6
+  n_layers_enc: 6
+  n_sdp_layers0: 6
+  n_sdp_layers: 6
+  num_speaker: 1
+  n_units: 768
+  gin_channels: 768
+  units_kind: contentvec
+  vol_embedding: true
+  segment_size: 20
+  use_spectral_norm: false
+  use_automatic_f0_prediction: true
+  filter_length: 2048
+  n_mel_channels: 80
+  sampling_rate: 44100
+  hop_length: 512
+  win_length: 2048
+  mel_fmin: 0.0
+  mel_fmax: 22050.0
+  c_mel: 45.0
+  c_kl: 1.0
