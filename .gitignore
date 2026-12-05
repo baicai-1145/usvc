@@ -60,3 +60,11 @@ benchmarks/results/gpu_samples.csv
 
 # Agent/team local state (never published)
 .pi/
+benchmarks/results/_bk_child.json
+benchmarks/results/bk_ckpt*.json
+benchmarks/results/gpu_conc_*.csv
+benchmarks/results/gpu_rvc_b*.csv
+benchmarks/results/_pt_*.json
+benchmarks/results/_pt_*.log
+benchmarks/results/trace_*.txt
+benchmarks/results/gpu_*.csv

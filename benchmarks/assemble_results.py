@@ -272,7 +272,7 @@ def main():
           f"elementwise/glue kernels consume another **{mem.get('elementwise_pct', 'n/a')}%**. "
           f"That combination (low conv efficiency + large elementwise share at small batch=1 shapes) "
           f"is launch-bound: target kernel fusion of the resblock/flow glue first, then larger "
-          f"conv shapes / channel-last + `torch.compile` on the generator.")
+          f"conv shapes / channel-last + manual `torch.cuda.CUDAGraph` capture on the generator.")
     A("")
     A("## 5. Reproduction\n")
     A("```bash")

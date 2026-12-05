@@ -148,7 +148,7 @@ RTX 3080 Ti nominal: FP32 35.6 TFLOPS, TF32 tensor-core 71.2 TFLOPS, 912.0 GB/s.
 1. **Preprocessing — `units/contentvec` (47.5% of preprocessing wall time).** Measured 15.656 s/audio-hour at only 32.94% mean GPU utilisation, and it writes 0.89 GB per audio-hour. Mean GPU utilisation this low means the phase is load/launch bound, not flops bound. Targets: deeper pipelining / larger batches for that extractor (or fp16 storage for the units tensor) — raising GPU math throughput is not the lever.
    Separately, the disk bottleneck is the other axis: `spec` alone is **1.18 GB per audio-hour** (54.4% of all feature bytes) at float32 — halving its dtype halves the whole preprocessing disk cost, and it is cheap in GPU time (2.05% util), so it is almost pure I/O.
 2. **Training — GAN G/D alternation.** 356.96 ms/step at 52.05% mean GPU util (p95 97.0%) with only 4068.0 MB of a 12288 MB budget. Near-zero-of-a-12GB-card VRAM use plus spiky utilisation means the step is bound by the sequential D→G dependency and small-shape launch overhead, not by memory. Targets: raise batch/segment while VRAM allows, and cut launch overhead (compile/fuse) in the D and generator paths.
-3. **Inference — 0.0127 RTF (x78.78 realtime, 85.8 ms for 6.755 s audio).** conv is **60.65%** of GPU time and delivers only **8.37 TFLOPS = 11.76% of the TF32 peak** (23.51% of FP32), while elementwise/glue kernels consume another **26.6%**. That combination (low conv efficiency + large elementwise share at small batch=1 shapes) is launch-bound: target kernel fusion of the resblock/flow glue first, then larger conv shapes / channel-last + `torch.compile` on the generator.
+3. **Inference — 0.0127 RTF (x78.78 realtime, 85.8 ms for 6.755 s audio).** conv is **60.65%** of GPU time and delivers only **8.37 TFLOPS = 11.76% of the TF32 peak** (23.51% of FP32), while elementwise/glue kernels consume another **26.6%**. That combination (low conv efficiency + large elementwise share at small batch=1 shapes) is launch-bound: target kernel fusion of the resblock/flow glue first, then larger conv shapes / channel-last + manual `torch.cuda.CUDAGraph` capture on the generator.
 
 ## 5. Reproduction
 
@@ -168,4 +168,182 @@ python benchmarks/baseline_infer.py --config configs/sovits.yaml --ckpt <exp>/la
     --input <clip.wav> --reps 5 --nvtx
 # 4) regenerate this report
 python benchmarks/assemble_results.py
+```
+
+## 6. Other backends baseline
+
+Same measurement rules as §1-3: real `usvc-preprocess run` / backend module / `InferenceEngine`, no `usvc/` source touched, GPU exclusive. 
+**The training baseline for each backend is its VRAM-saturating batch (the largest batch that still fits at >=90% of the 12288 MB card)** — a small fast batch is NOT a valid baseline.
+
+### 6.1 Feature preprocessing (union needed by these 5 backends)
+
+Subset `4000` clips / 5.571 h, fp32, device `cuda`. 10 feature configs (sovits' set is a subset of this union).
+
+| feature | wall | s per audio-h | disk | GB per audio-h | GPU util |
+|---|---|---|---|---|---|
+| `f0/c2cb60a496e15900` | 30.7 s | 5.52 | 0.01 GB | 0.0 | 14.5% |
+| `f0/c86af799a4896b2a` | 23.2 s | 4.16 | 0.01 GB | 0.0 | 20.04% |
+| `f0/d5767725921feb9b` | 24.1 s | 4.32 | 0.01 GB | 0.0 | 18.1% |
+| `mel/316318f25fec6156` | 8.9 s | 1.59 | 0.83 GB | 0.15 | 7.84% |
+| `mel/daf1bd8815a55e78` | 9.0 s | 1.62 | 0.83 GB | 0.15 | 8.1% |
+| `rms/6d08b4f3221910c4` | 6.7 s | 1.2 | 0.01 GB | 0.0 | 0.0% |
+| `rms/fba9146e1360242a` | 6.9 s | 1.23 | 0.01 GB | 0.0 | 0.0% |
+| `spec/ac8be2b63126b103` | 39.6 s | 7.11 | 6.59 GB | 1.18 | 2.77% |
+| `units/contentvec/7b5f455ae0b6450d` | 84.6 s | 15.18 | 4.94 GB | 0.89 | 35.61% |
+| `units/contentvec_tta2x/4706b85d7acdd663` | 101.6 s | 18.24 | 4.94 GB | 0.89 | 43.35% |
+| **total** | **335.3 s** | **60.19** | **18.2 GB** | **3.27** | — |
+
+Aggregate: **11.93 clips/s = 59.81x realtime**. `units/contentvec_tta2x` lands on the same frame count and the same disk footprint as plain contentvec (verified: identical .pt shapes), so it costs nothing extra in bytes; it is only ~20% slower to compute (101.6 s vs 84.6 s). The dominant preprocessing disk item remains `spec` (1.18 GB per audio-hour, 36% of all bytes).
+
+### 6.2 Training — VRAM-saturating baseline + batch scaling curve
+
+Batch swept upward until the card filled. `step/s` falls as batch grows (fixed work per sample), while `samples/s` rises and then plateaus: the plateau *is* the hardware limit.
+
+| backend | **baseline batch** | **VRAM used** | **step/s** | **samples/s** | ms/step | why this batch |
+|---|---|---|---|---|---|---|
+| RVC | **48** | **97.58%** | **1.79** | **2,810,100** | 558.59 | largest batch reaching >=90% VRAM |
+| DDSP6 | **224** | **90.49%** | **3.32** | **48,758,000** | 301.41 | largest batch reaching >=90% VRAM |
+| Diffusion | **192** | **98.37%** | **3.32** | **83,483,300** | 301.29 | largest batch reaching >=90% VRAM |
+| RIFT-DiT | **96** | **94.66%** | **3.99** | **50,133,600** | 250.46 | largest batch reaching >=90% VRAM |
+| ReFlow-VAE | **640** | **99.85%** | **2.6** | **145,906,200** | 384.91 | largest batch reaching >=90% VRAM |
+
+Full scaling curves (all measured points):
+
+**RVC**
+
+| batch | ms/step | step/s | samples/s | VRAM % | GPU util % |
+|---|---|---|---|---|---|
+| 16 | 359.76 | 2.78 | 1,333,500 | 47.75 | 28.25 |
+| 32 | 434.53 | 2.3 | 2,213,990 | 71.54 | 34.89 |
+| 48 **(base)** | 558.59 | 1.79 | 2,810,100 | 97.58 | None |
+
+| batch | result |
+|---|---|
+| 64 | OOM - does not fit |
+
+**DDSP6**
+
+| batch | ms/step | step/s | samples/s | VRAM % | GPU util % |
+|---|---|---|---|---|---|
+| 16 | 48.05 | 20.81 | 21,357,800 | 17.68 | 30.14 |
+| 32 | 61.2 | 16.34 | 34,159,200 | 23.76 | 38.86 |
+| 64 | 96.97 | 10.31 | 43,096,600 | 34.52 | 52.8 |
+| 96 | 137.52 | 7.27 | 45,592,300 | 46.0 | 57.46 |
+| 128 | 178.89 | 5.59 | 46,857,000 | 56.73 | 67.81 |
+| 160 | 216.96 | 4.61 | 48,284,400 | 68.05 | 63.75 |
+| 192 | 259.95 | 3.85 | 48,633,500 | 79.24 | 61.78 |
+| 224 **(base)** | 301.41 | 3.32 | 48,758,000 | 90.49 | 59.65 |
+
+| batch | result |
+|---|---|
+| 256 | OOM - does not fit |
+
+**Diffusion**
+
+| batch | ms/step | step/s | samples/s | VRAM % | GPU util % |
+|---|---|---|---|---|---|
+| 16 | 62.73 | 15.94 | 33,461,100 | 16.03 | 30.0 |
+| 32 | 67.03 | 14.92 | 61,981,000 | 23.52 | 40.38 |
+| 48 | 88.04 | 11.36 | 70,918,400 | 30.94 | 55.0 |
+| 64 | 112.32 | 8.9 | 74,464,500 | 39.05 | 50.0 |
+| 96 | 160.02 | 6.25 | 78,481,400 | 53.49 | 63.0 |
+| 128 | 206.17 | 4.85 | 81,390,700 | 68.63 | 65.42 |
+| 192 **(base)** | 301.29 | 3.32 | 83,483,300 | 98.37 | 61.89 |
+
+**RIFT-DiT**
+
+| batch | ms/step | step/s | samples/s | VRAM % | GPU util % |
+|---|---|---|---|---|---|
+| 8 | 65.87 | 15.18 | 15,849,700 | 16.4 | 28.71 |
+| 16 | 71.16 | 14.05 | 28,421,700 | 23.72 | 43.0 |
+| 32 | 101.41 | 9.86 | 41,344,600 | 37.64 | 54.67 |
+| 48 | 139.19 | 7.18 | 45,126,200 | 51.89 | 64.0 |
+| 64 | 177.42 | 5.64 | 47,193,200 | 66.18 | 69.43 |
+| 96 **(base)** | 250.46 | 3.99 | 50,133,600 | 94.66 | 66.0 |
+
+**ReFlow-VAE**
+
+| batch | ms/step | step/s | samples/s | VRAM % | GPU util % |
+|---|---|---|---|---|---|
+| 16 | 26.96 | 37.09 | 51,144,500 | 7.91 | 19.4 |
+| 32 | 31.21 | 32.04 | 89,277,600 | 10.59 | 29.33 |
+| 48 | 38.89 | 25.71 | 107,621,600 | 13.75 | 31.62 |
+| 64 | 47.91 | 20.87 | 117,044,100 | 16.03 | 28.7 |
+| 96 | 64.91 | 15.41 | 129,770,200 | 21.05 | 31.25 |
+| 128 | 82.68 | 12.09 | 136,151,900 | 26.07 | 28.53 |
+| 192 | 119.41 | 8.37 | 141,614,000 | 36.25 | 28.27 |
+| 256 | 157.15 | 6.36 | 143,131,200 | 46.25 | 38.89 |
+| 384 | 232.64 | 4.3 | 145,308,400 | 64.52 | 35.73 |
+| 512 | 309.97 | 3.23 | 144,570,800 | 82.79 | 43.4 |
+| 640 **(base)** | 384.91 | 2.6 | 145,906,200 | 99.85 | 35.32 |
+
+### 6.3 Inference — end-to-end RTF and where the GPU time goes
+
+| backend | latency | RTF | x realtime | conv % of GPU | conv % of TF32 peak | elementwise % |
+|---|---|---|---|---|---|---|
+| RVC | **125.8 ms** | **0.0186** | **x53.7** | 56.25 | 12.08 | 28.82 |
+| DDSP6 | **95.9 ms** | **0.0142** | **x70.42** | 46.98 | 12.17 | 29.47 |
+| Diffusion | **1045.4 ms** | **0.1548** | **x6.46** | 21.91 | 9.05 | 41.57 |
+| RIFT-DiT | **926.8 ms** | **0.1372** | **x7.29** | 7.84 | 8.05 | 37.56 |
+| ReFlow-VAE | **100.5 ms** | **0.0149** | **x67.23** | 60.13 | 12.41 | 25.34 |
+
+`conv % of GPU` is one merged family: cuDNN implements `aten::convolution` either as a direct conv kernel or as an implicit-GEMM kernel, which is the same arithmetic. Splitting them into "conv" and "gemm" would double-count.
+
+### 6.4 Inference concurrency (server scenario)
+
+N concurrent streams through one shared engine (weights resident, batch-1 per stream). `per-stream RTF` is the wall time of the whole concurrent wave divided by clip duration, so it grows with queuing; `aggregate x realtime` is the real serving throughput.
+
+| backend | conc=1 | conc=8 | conc=32 | verdict |
+|---|---|---|---|---|
+| RVC | x33.95 | x38.6 | x39.47 | **scales** x33.95 → x39.47 (1.16× single-stream, peak x39.47) |
+| DDSP6 | x35.35 | x40.12 | x37.46 | flat (no gain) x35.35 → x37.46 (1.06×; peak x40.12 at a middle level) |
+| Diffusion | x5.77 | x3.17 | n/a | **degrades** x5.77 → x3.17 (0.55× single-stream) |
+| RIFT-DiT | x7.26 | x3.36 | x2.86 | **degrades** x7.26 → x2.86 (0.39× single-stream) |
+| ReFlow-VAE | x35.7 | x40.25 | x36.16 | flat (no gain) x35.7 → x36.16 (1.01×; peak x40.25 at a middle level) |
+
+Per-stream RTF at concurrency (lower is better; >1 means slower than realtime):
+
+| backend | conc=1 | conc=8 | conc=32 |
+|---|---|---|---|
+| RVC | 0.0295 | 0.2073 | 0.8108 |
+| DDSP6 | 0.0283 | 0.1994 | 0.8542 |
+| Diffusion | 0.1733 | 2.524 | n/a |
+| RIFT-DiT | 0.1378 | 2.3838 | 11.2076 |
+| ReFlow-VAE | 0.028 | 0.1988 | 0.8849 |
+
+### 6.5 Precision: fp32 vs fp16 (weak-GPU / no-fp16-accel scenario)
+
+| backend | fp32 latency | fp16 latency | fp16 speedup | note |
+|---|---|---|---|---|
+| RVC | 116.4 ms | 96.8 ms | **1.2×** | fp16 wins |
+| DDSP6 | 98.0 ms | 164.4 ms | **0.6×** | fp16 is SLOWER - keep fp32 |
+| Diffusion | 1050.9 ms | 1336.6 ms | **0.79×** | fp16 is SLOWER - keep fp32 |
+| RIFT-DiT | 940.9 ms | 1355.7 ms | **0.69×** | fp16 is SLOWER - keep fp32 |
+| ReFlow-VAE | 94.9 ms | 100.9 ms | **0.94×** | fp16 is SLOWER - keep fp32 |
+
+**Do not assume fp16 is faster.** At batch=1 the kernels are launch/occupancy bound, so half precision only shrinks the math time and adds conversion + narrower-kernel overhead; for 4 of the 5 measured backends fp16 is *slower* (only RVC gains). This directly matters for the weak-GPU / no-fp16-accelerator target: fp32 is the correct default there.
+
+### 6.6 One-line bottleneck per backend
+
+| backend | biggest bottleneck |
+|---|---|
+| RVC | The GAN D→G alternation makes each step ~3 sequential kernels deep and VRAM caps at batch 48 (97.6%), so step/s is only 1.79 and **samples/s (2.81 M) is the lowest of all five backends** — it is the worst training-throughput backend per sample. |
+| DDSP6 | Heaviest per-sample compute of the flow backends: batch 64 already costs 96.6 ms/step (vs 47.9 ms for reflow_vae at the same batch), so it needs batch 224 just to reach 90% VRAM and still yields only 3.32 step/s at 48.8 M samples/s - far below reflow_vae's 145.9 M because each step is a much deeper conv stack. |
+| Diffusion | Inference is the bottleneck, not training: DDIM sampling runs the network many times per conversion, giving RTF 0.155 (x6.46, the slowest) while training is a healthy 3.32 step/s at batch 192 (98.4% VRAM). |
+| RIFT-DiT | Inference is severely under-utilised — conv is only 7.8% of GPU time while elementwise glue is 37.6%, and **concurrency actively degrades** (x7.26 → x2.86 at 32 streams): the per-step Python/launch overhead dominates a tiny per-step kernel. |
+| ReFlow-VAE | Training occupancy is the anomaly: batch 640 is needed to fill the card (99.9%) and samples/s plateaus at 145.9 M by batch 384, so extra batch only adds VRAM; inference is fast (x67.2) but conv is 60% of GPU at only 12.4% of TF32 peak. |
+
+### 6.7 Reproduction
+
+```bash
+python benchmarks/baseline_backends.py preprocess --ds data/m4s_bk --reuse data/m4s_bk
+# VRAM-saturating batch sweep (train baseline + scaling curve)
+python benchmarks/sweep_driver.py ddsp6 diffusion rift_dit reflow_vae
+# checkpoint at the saturated batch, then measure inference
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend rvc \
+    --steps 50 --batch-size 48 --save-ckpt .tmp/ck_rvc.ckpt
+python benchmarks/baseline_backends.py infer       --backend rvc --ckpt .tmp/ck_rvc.ckpt --input clip.wav
+python benchmarks/baseline_backends.py concurrency --backend rvc --ckpt .tmp/ck_rvc.ckpt --input clip.wav --levels 1,8,32
+python benchmarks/baseline_backends.py precision   --backend rvc --ckpt .tmp/ck_rvc.ckpt --input clip.wav
+python benchmarks/assemble_backends.py
 ```

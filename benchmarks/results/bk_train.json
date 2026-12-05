@@ -1,0 +1,470 @@
+{
+ "train": {
+  "rvc": {
+   "backend": "rvc",
+   "dataset": "data/m4s_bk",
+   "n_clips": 4000,
+   "audio_h": 5.571,
+   "is_gan": true,
+   "batch_size": 32,
+   "max_frames": 64,
+   "precision": "bf16-mixed",
+   "global_step": 200,
+   "steps_measured": 85,
+   "warmup_steps_dropped": 15,
+   "ms_per_step_median": 441.05,
+   "ms_per_step_mean": 446.89,
+   "ms_per_step_std": 32.98,
+   "ms_per_step_p10": 428.03,
+   "ms_per_step_p90": 465.17,
+   "samples_per_s": 2346388.4,
+   "audio_realtime_factor": 53.21,
+   "vram_peak_mb": 7561.0,
+   "params_total_m": 109.02,
+   "params_generator_m": 37.61,
+   "tf32_matmul": true,
+   "tf32_cudnn": true,
+   "cudnn_benchmark": true,
+   "wall_s": 63.0,
+   "gpu": {
+    "n_samples": 589,
+    "gpu_util_mean": 74.33,
+    "gpu_util_p50": 96.0,
+    "gpu_util_p95": 93.0,
+    "mem_util_mean": 39.62,
+    "power_w_mean": 287.3,
+    "power_w_max": 304.82,
+    "mem_used_mb_max": 11901.0
+   }
+  }
+ },
+ "batch_scaling": {
+  "rvc": {
+   "backend": "rvc",
+   "card_mb": 11913,
+   "runs": [
+    {
+     "batch_size": 16,
+     "seg_frames": null,
+     "ms_per_step": 359.76,
+     "steps_per_s": 2.78,
+     "samples_per_s": 1333500.0,
+     "vram_pct_of_card": 47.75,
+     "gpu_util_mean": 28.25
+    },
+    {
+     "batch_size": 32,
+     "seg_frames": null,
+     "ms_per_step": 434.53,
+     "steps_per_s": 2.3,
+     "samples_per_s": 2213990.0,
+     "vram_pct_of_card": 71.54,
+     "gpu_util_mean": 34.89
+    },
+    {
+     "batch_size": 48,
+     "seg_frames": null,
+     "ms_per_step": 558.59,
+     "steps_per_s": 1.79,
+     "samples_per_s": 2810100.0,
+     "vram_pct_of_card": 97.58,
+     "gpu_util_mean": null
+    }
+   ],
+   "errors": [
+    {
+     "batch_size": 64,
+     "oom": true,
+     "err": "CUDA OOM at 11.59 GiB in use"
+    }
+   ],
+   "saturated_ge90pct": true,
+   "baseline_batch": 48,
+   "baseline_reason": "largest batch reaching >=90% VRAM",
+   "best_samples_per_s_batch": 48,
+   "baseline": {
+    "batch_size": 48,
+    "seg_frames": null,
+    "ms_per_step": 558.59,
+    "steps_per_s": 1.79,
+    "samples_per_s": 2810100.0,
+    "vram_pct_of_card": 97.58,
+    "gpu_util_mean": null
+   }
+  },
+  "ddsp6": {
+   "backend": "ddsp6",
+   "card_mb": 11913,
+   "runs": [
+    {
+     "batch_size": 16,
+     "seg_frames": null,
+     "ms_per_step": 48.05,
+     "steps_per_s": 20.81,
+     "samples_per_s": 21357800.0,
+     "vram_pct_of_card": 17.68,
+     "gpu_util_mean": 30.14
+    },
+    {
+     "batch_size": 32,
+     "seg_frames": null,
+     "ms_per_step": 61.2,
+     "steps_per_s": 16.34,
+     "samples_per_s": 34159200.0,
+     "vram_pct_of_card": 23.76,
+     "gpu_util_mean": 38.86
+    },
+    {
+     "batch_size": 64,
+     "seg_frames": null,
+     "ms_per_step": 96.97,
+     "steps_per_s": 10.31,
+     "samples_per_s": 43096600.0,
+     "vram_pct_of_card": 34.52,
+     "gpu_util_mean": 52.8
+    },
+    {
+     "batch_size": 96,
+     "seg_frames": null,
+     "ms_per_step": 137.52,
+     "steps_per_s": 7.27,
+     "samples_per_s": 45592300.0,
+     "vram_pct_of_card": 46.0,
+     "gpu_util_mean": 57.46
+    },
+    {
+     "batch_size": 128,
+     "seg_frames": null,
+     "ms_per_step": 178.89,
+     "steps_per_s": 5.59,
+     "samples_per_s": 46857000.0,
+     "vram_pct_of_card": 56.73,
+     "gpu_util_mean": 67.81
+    },
+    {
+     "batch_size": 160,
+     "seg_frames": null,
+     "ms_per_step": 216.96,
+     "steps_per_s": 4.61,
+     "samples_per_s": 48284400.0,
+     "vram_pct_of_card": 68.05,
+     "gpu_util_mean": 63.75
+    },
+    {
+     "batch_size": 192,
+     "seg_frames": null,
+     "ms_per_step": 259.95,
+     "steps_per_s": 3.85,
+     "samples_per_s": 48633500.0,
+     "vram_pct_of_card": 79.24,
+     "gpu_util_mean": 61.78
+    },
+    {
+     "batch_size": 224,
+     "seg_frames": null,
+     "ms_per_step": 301.41,
+     "steps_per_s": 3.32,
+     "samples_per_s": 48758000.0,
+     "vram_pct_of_card": 90.49,
+     "gpu_util_mean": 59.65
+    }
+   ],
+   "errors": [
+    {
+     "batch_size": 256,
+     "oom": true,
+     "err": "ascending ladder stopped at saturation"
+    }
+   ],
+   "saturated_ge90pct": true,
+   "baseline_batch": 224,
+   "baseline_reason": "largest batch reaching >=90% VRAM",
+   "best_samples_per_s_batch": 224,
+   "baseline": {
+    "batch_size": 224,
+    "seg_frames": null,
+    "ms_per_step": 301.41,
+    "steps_per_s": 3.32,
+    "samples_per_s": 48758000.0,
+    "vram_pct_of_card": 90.49,
+    "gpu_util_mean": 59.65
+   }
+  },
+  "diffusion": {
+   "backend": "diffusion",
+   "card_mb": 11913,
+   "runs": [
+    {
+     "batch_size": 16,
+     "seg_frames": null,
+     "ms_per_step": 62.73,
+     "steps_per_s": 15.94,
+     "samples_per_s": 33461100.0,
+     "vram_pct_of_card": 16.03,
+     "gpu_util_mean": 30.0
+    },
+    {
+     "batch_size": 32,
+     "seg_frames": null,
+     "ms_per_step": 67.03,
+     "steps_per_s": 14.92,
+     "samples_per_s": 61981000.0,
+     "vram_pct_of_card": 23.52,
+     "gpu_util_mean": 40.38
+    },
+    {
+     "batch_size": 48,
+     "seg_frames": null,
+     "ms_per_step": 88.04,
+     "steps_per_s": 11.36,
+     "samples_per_s": 70918400.0,
+     "vram_pct_of_card": 30.94,
+     "gpu_util_mean": 55.0
+    },
+    {
+     "batch_size": 64,
+     "seg_frames": null,
+     "ms_per_step": 112.32,
+     "steps_per_s": 8.9,
+     "samples_per_s": 74464500.0,
+     "vram_pct_of_card": 39.05,
+     "gpu_util_mean": 50.0
+    },
+    {
+     "batch_size": 96,
+     "seg_frames": null,
+     "ms_per_step": 160.02,
+     "steps_per_s": 6.25,
+     "samples_per_s": 78481400.0,
+     "vram_pct_of_card": 53.49,
+     "gpu_util_mean": 63.0
+    },
+    {
+     "batch_size": 128,
+     "seg_frames": null,
+     "ms_per_step": 206.17,
+     "steps_per_s": 4.85,
+     "samples_per_s": 81390700.0,
+     "vram_pct_of_card": 68.63,
+     "gpu_util_mean": 65.42
+    },
+    {
+     "batch_size": 192,
+     "seg_frames": null,
+     "ms_per_step": 301.29,
+     "steps_per_s": 3.32,
+     "samples_per_s": 83483300.0,
+     "vram_pct_of_card": 98.37,
+     "gpu_util_mean": 61.89
+    }
+   ],
+   "errors": [],
+   "saturated_ge90pct": true,
+   "baseline_batch": 192,
+   "baseline_reason": "largest batch reaching >=90% VRAM",
+   "best_samples_per_s_batch": 192,
+   "baseline": {
+    "batch_size": 192,
+    "seg_frames": null,
+    "ms_per_step": 301.29,
+    "steps_per_s": 3.32,
+    "samples_per_s": 83483300.0,
+    "vram_pct_of_card": 98.37,
+    "gpu_util_mean": 61.89
+   }
+  },
+  "rift_dit": {
+   "backend": "rift_dit",
+   "card_mb": 11913,
+   "runs": [
+    {
+     "batch_size": 8,
+     "seg_frames": null,
+     "ms_per_step": 65.87,
+     "steps_per_s": 15.18,
+     "samples_per_s": 15849700.0,
+     "vram_pct_of_card": 16.4,
+     "gpu_util_mean": 28.71
+    },
+    {
+     "batch_size": 16,
+     "seg_frames": null,
+     "ms_per_step": 71.16,
+     "steps_per_s": 14.05,
+     "samples_per_s": 28421700.0,
+     "vram_pct_of_card": 23.72,
+     "gpu_util_mean": 43.0
+    },
+    {
+     "batch_size": 32,
+     "seg_frames": null,
+     "ms_per_step": 101.41,
+     "steps_per_s": 9.86,
+     "samples_per_s": 41344600.0,
+     "vram_pct_of_card": 37.64,
+     "gpu_util_mean": 54.67
+    },
+    {
+     "batch_size": 48,
+     "seg_frames": null,
+     "ms_per_step": 139.19,
+     "steps_per_s": 7.18,
+     "samples_per_s": 45126200.0,
+     "vram_pct_of_card": 51.89,
+     "gpu_util_mean": 64.0
+    },
+    {
+     "batch_size": 64,
+     "seg_frames": null,
+     "ms_per_step": 177.42,
+     "steps_per_s": 5.64,
+     "samples_per_s": 47193200.0,
+     "vram_pct_of_card": 66.18,
+     "gpu_util_mean": 69.43
+    },
+    {
+     "batch_size": 96,
+     "seg_frames": null,
+     "ms_per_step": 250.46,
+     "steps_per_s": 3.99,
+     "samples_per_s": 50133600.0,
+     "vram_pct_of_card": 94.66,
+     "gpu_util_mean": 66.0
+    }
+   ],
+   "errors": [],
+   "saturated_ge90pct": true,
+   "baseline_batch": 96,
+   "baseline_reason": "largest batch reaching >=90% VRAM",
+   "best_samples_per_s_batch": 96,
+   "baseline": {
+    "batch_size": 96,
+    "seg_frames": null,
+    "ms_per_step": 250.46,
+    "steps_per_s": 3.99,
+    "samples_per_s": 50133600.0,
+    "vram_pct_of_card": 94.66,
+    "gpu_util_mean": 66.0
+   }
+  },
+  "reflow_vae": {
+   "backend": "reflow_vae",
+   "card_mb": 11913,
+   "runs": [
+    {
+     "batch_size": 16,
+     "seg_frames": null,
+     "ms_per_step": 26.96,
+     "steps_per_s": 37.09,
+     "samples_per_s": 51144500.0,
+     "vram_pct_of_card": 7.91,
+     "gpu_util_mean": 19.4
+    },
+    {
+     "batch_size": 32,
+     "seg_frames": null,
+     "ms_per_step": 31.21,
+     "steps_per_s": 32.04,
+     "samples_per_s": 89277600.0,
+     "vram_pct_of_card": 10.59,
+     "gpu_util_mean": 29.33
+    },
+    {
+     "batch_size": 48,
+     "seg_frames": null,
+     "ms_per_step": 38.89,
+     "steps_per_s": 25.71,
+     "samples_per_s": 107621600.0,
+     "vram_pct_of_card": 13.75,
+     "gpu_util_mean": 31.62
+    },
+    {
+     "batch_size": 64,
+     "seg_frames": null,
+     "ms_per_step": 47.91,
+     "steps_per_s": 20.87,
+     "samples_per_s": 117044100.0,
+     "vram_pct_of_card": 16.03,
+     "gpu_util_mean": 28.7
+    },
+    {
+     "batch_size": 96,
+     "seg_frames": null,
+     "ms_per_step": 64.91,
+     "steps_per_s": 15.41,
+     "samples_per_s": 129770200.0,
+     "vram_pct_of_card": 21.05,
+     "gpu_util_mean": 31.25
+    },
+    {
+     "batch_size": 128,
+     "seg_frames": null,
+     "ms_per_step": 82.68,
+     "steps_per_s": 12.09,
+     "samples_per_s": 136151900.0,
+     "vram_pct_of_card": 26.07,
+     "gpu_util_mean": 28.53
+    },
+    {
+     "batch_size": 192,
+     "seg_frames": null,
+     "ms_per_step": 119.41,
+     "steps_per_s": 8.37,
+     "samples_per_s": 141614000.0,
+     "vram_pct_of_card": 36.25,
+     "gpu_util_mean": 28.27
+    },
+    {
+     "batch_size": 256,
+     "seg_frames": null,
+     "ms_per_step": 157.15,
+     "steps_per_s": 6.36,
+     "samples_per_s": 143131200.0,
+     "vram_pct_of_card": 46.25,
+     "gpu_util_mean": 38.89
+    },
+    {
+     "batch_size": 384,
+     "seg_frames": null,
+     "ms_per_step": 232.64,
+     "steps_per_s": 4.3,
+     "samples_per_s": 145308400.0,
+     "vram_pct_of_card": 64.52,
+     "gpu_util_mean": 35.73
+    },
+    {
+     "batch_size": 512,
+     "seg_frames": null,
+     "ms_per_step": 309.97,
+     "steps_per_s": 3.23,
+     "samples_per_s": 144570800.0,
+     "vram_pct_of_card": 82.79,
+     "gpu_util_mean": 43.4
+    },
+    {
+     "batch_size": 640,
+     "seg_frames": null,
+     "ms_per_step": 384.91,
+     "steps_per_s": 2.6,
+     "samples_per_s": 145906200.0,
+     "vram_pct_of_card": 99.85,
+     "gpu_util_mean": 35.32
+    }
+   ],
+   "errors": [],
+   "saturated_ge90pct": true,
+   "baseline_batch": 640,
+   "baseline_reason": "largest batch reaching >=90% VRAM",
+   "best_samples_per_s_batch": 640,
+   "baseline": {
+    "batch_size": 640,
+    "seg_frames": null,
+    "ms_per_step": 384.91,
+    "steps_per_s": 2.6,
+    "samples_per_s": 145906200.0,
+    "vram_pct_of_card": 99.85,
+    "gpu_util_mean": 35.32
+   }
+  }
+ }
+}
