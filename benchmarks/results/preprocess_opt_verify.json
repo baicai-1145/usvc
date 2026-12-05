@@ -1,0 +1,248 @@
+{
+ "n_clips": 50,
+ "packed": "data/m4s_packed",
+ "reference": "data/m4s_bk",
+ "features": {
+  "units/contentvec/7b5f455ae0b6450d": {
+   "n": 50,
+   "cos_min": 0.999991330505492,
+   "cos_mean": 0.999999281520506,
+   "relerr_mean": 0.001022817037301138,
+   "relerr_max": 0.0018733229953795671,
+   "pass": true,
+   "per_clip_sample": [
+    {
+     "clip": "_root/m4_tenor_5_11_0012",
+     "frames": 332,
+     "cos": 0.9999994775928309,
+     "relerr_mean": 0.0009816105011850595
+    },
+    {
+     "clip": "_root/m4_alto_7_03_0016",
+     "frames": 454,
+     "cos": 0.999999494518048,
+     "relerr_mean": 0.0009690302540548146
+    },
+    {
+     "clip": "_root/m4_tenor_2_15_0012",
+     "frames": 348,
+     "cos": 0.9999995080548856,
+     "relerr_mean": 0.0009559942409396172
+    },
+    {
+     "clip": "_root/m4_tenor_6_07_0013",
+     "frames": 427,
+     "cos": 0.9999994686291324,
+     "relerr_mean": 0.0009985958458855748
+    },
+    {
+     "clip": "_root/m4_alto_7_29_0009",
+     "frames": 386,
+     "cos": 0.9999994801752681,
+     "relerr_mean": 0.0009826971217989922
+    }
+   ]
+  },
+  "mel/316318f25fec6156": {
+   "skipped": "not present in packed container"
+  },
+  "mel/daf1bd8815a55e78": {
+   "skipped": "not present in packed container"
+  },
+  "mel/98edfd8bd0c6c1eb": {
+   "n": 50,
+   "cos_min": 0.9978581302754207,
+   "cos_mean": 0.9997054994056294,
+   "relerr_mean": 0.008334575806511566,
+   "relerr_max": 0.05284031108021736,
+   "pass": null,
+   "per_clip_sample": [
+    {
+     "clip": "_root/m4_tenor_5_11_0012",
+     "frames": 332,
+     "cos": 0.9998783910755803,
+     "relerr_mean": 0.006902999244630337
+    },
+    {
+     "clip": "_root/m4_alto_7_03_0016",
+     "frames": 454,
+     "cos": 0.9999868718371314,
+     "relerr_mean": 0.0020977319218218327
+    },
+    {
+     "clip": "_root/m4_tenor_2_15_0012",
+     "frames": 348,
+     "cos": 0.9999897811505757,
+     "relerr_mean": 0.0018798165256157517
+    },
+    {
+     "clip": "_root/m4_tenor_6_07_0013",
+     "frames": 427,
+     "cos": 0.9999938379992651,
+     "relerr_mean": 0.0018817895324900746
+    },
+    {
+     "clip": "_root/m4_alto_7_29_0009",
+     "frames": 386,
+     "cos": 0.9999924036404392,
+     "relerr_mean": 0.0016554772155359387
+    }
+   ]
+  },
+  "spec/ac8be2b63126b103": {
+   "n": 50,
+   "cos_min": 0.9999999891918958,
+   "cos_mean": 0.9999999901062077,
+   "relerr_mean": 0.00012199351505842059,
+   "relerr_max": 0.00012417366087902337,
+   "pass": null,
+   "per_clip_sample": [
+    {
+     "clip": "_root/m4_tenor_5_11_0012",
+     "frames": 332,
+     "cos": 0.9999999901009704,
+     "relerr_mean": 0.0001224399165948853
+    },
+    {
+     "clip": "_root/m4_alto_7_03_0016",
+     "frames": 454,
+     "cos": 0.999999989694051,
+     "relerr_mean": 0.0001230220659635961
+    },
+    {
+     "clip": "_root/m4_tenor_2_15_0012",
+     "frames": 348,
+     "cos": 0.9999999906030429,
+     "relerr_mean": 0.00012034324754495174
+    },
+    {
+     "clip": "_root/m4_tenor_6_07_0013",
+     "frames": 427,
+     "cos": 0.9999999901370075,
+     "relerr_mean": 0.00012137879821239039
+    },
+    {
+     "clip": "_root/m4_alto_7_29_0009",
+     "frames": 386,
+     "cos": 0.9999999903769096,
+     "relerr_mean": 0.00012144134234404191
+    }
+   ]
+  },
+  "f0/c2cb60a496e15900": {
+   "n": 50,
+   "cos_min": 0.9982300012020843,
+   "cos_mean": 0.9998969345760628,
+   "relerr_mean": 0.000497194928175304,
+   "relerr_max": 0.004535732790827751,
+   "voiced_rmse_hz_mean": 0.7995113087445498,
+   "voiced_rel_mean": 0.004091145941888525,
+   "uv_mismatch_frac_mean": 0.0002552143600769341,
+   "pass": null,
+   "per_clip_sample": [
+    {
+     "clip": "_root/m4_tenor_5_11_0012",
+     "frames": 332,
+     "cos": 0.9999999827447137,
+     "relerr_mean": 0.00015082815662026405,
+     "voiced_rmse_hz": 0.022018365561962128,
+     "voiced_rel": 0.00018904800877095828,
+     "uv_mismatch_frac": 0.0
+    },
+    {
+     "clip": "_root/m4_alto_7_03_0016",
+     "frames": 454,
+     "cos": 0.9999999860607142,
+     "relerr_mean": 0.00014516239752992988,
+     "voiced_rmse_hz": 0.03627214953303337,
+     "voiced_rel": 0.00016895481691704895,
+     "uv_mismatch_frac": 0.0
+    },
+    {
+     "clip": "_root/m4_tenor_2_15_0012",
+     "frames": 348,
+     "cos": 0.9999999779099972,
+     "relerr_mean": 0.00017553150246385485,
+     "voiced_rmse_hz": 0.05469350889325142,
+     "voiced_rel": 0.00021666010524715767,
+     "uv_mismatch_frac": 0.0
+    },
+    {
+     "clip": "_root/m4_tenor_6_07_0013",
+     "frames": 427,
+     "cos": 0.9999999747343425,
+     "relerr_mean": 0.0001913784071803093,
+     "voiced_rmse_hz": 0.059593770653009415,
+     "voiced_rel": 0.00023419982462917127,
+     "uv_mismatch_frac": 0.0
+    },
+    {
+     "clip": "_root/m4_alto_7_29_0009",
+     "frames": 386,
+     "cos": 0.9999999733644905,
+     "relerr_mean": 0.000200035166926682,
+     "voiced_rmse_hz": 0.06648264825344086,
+     "voiced_rel": 0.00023379750602373355,
+     "uv_mismatch_frac": 0.0
+    }
+   ]
+  },
+  "f0/c86af799a4896b2a": {
+   "skipped": "not present in packed container"
+  },
+  "f0/d5767725921feb9b": {
+   "skipped": "not present in packed container"
+  },
+  "rms/6d08b4f3221910c4": {
+   "skipped": "not present in packed container"
+  },
+  "rms/fba9146e1360242a": {
+   "skipped": "not present in packed container"
+  },
+  "rms/b1ce6992d890c189": {
+   "n": 50,
+   "cos_min": 0.9999999712517652,
+   "cos_mean": 0.9999999791064194,
+   "relerr_mean": 0.00017490879137767478,
+   "relerr_max": 0.00019646530563477427,
+   "pass": null,
+   "per_clip_sample": [
+    {
+     "clip": "_root/m4_tenor_5_11_0012",
+     "frames": 332,
+     "cos": 0.9999999811748204,
+     "relerr_mean": 0.00016737407713662833
+    },
+    {
+     "clip": "_root/m4_alto_7_03_0016",
+     "frames": 454,
+     "cos": 0.9999999814562571,
+     "relerr_mean": 0.00016605628479737788
+    },
+    {
+     "clip": "_root/m4_tenor_2_15_0012",
+     "frames": 348,
+     "cos": 0.9999999774829272,
+     "relerr_mean": 0.0001846353115979582
+    },
+    {
+     "clip": "_root/m4_tenor_6_07_0013",
+     "frames": 427,
+     "cos": 0.9999999753306074,
+     "relerr_mean": 0.00018733141769189388
+    },
+    {
+     "clip": "_root/m4_alto_7_29_0009",
+     "frames": 386,
+     "cos": 0.9999999814524064,
+     "relerr_mean": 0.00016898622561711818
+    }
+   ]
+  }
+ },
+ "gates": {
+  "units/contentvec/7b5f455ae0b6450d:cos>0.999": true,
+  "f0/c2cb60a496e15900:voiced_rel<1%": true
+ },
+ "all_pass": true
+}

@@ -49,17 +49,21 @@ class SoVITSDataset(BaseDirDataset):
         spk, fn = key
         stem = fn.rsplit(".", 1)[0]
         pt_stem = stem + ".pt"; wav_stem = stem + ".wav"
-        units = self._load_pt(self._units_dir / spk / pt_stem)
-        f0 = self._load_pt(self._f0_dir / spk / pt_stem)
+        units = self._pt_or_pack(self._units_dir / spk / pt_stem, "units", self.feature_hashes.get("units", ""), spk, stem)
+        f0 = self._pt_or_pack(self._f0_dir / spk / pt_stem, "f0", self.feature_hashes.get("f0", ""), spk, stem)
         spec_path = self._spec_dir / spk / pt_stem
-        spec = self._load_pt(spec_path) if spec_path.exists() else None
+        spec = self._pt_or_pack(spec_path, "spec", self.feature_hashes.get("spec", ""), spk, stem) \
+            if self._feat_avail("spec", spk, stem, spec_path) else None
         rms_path = self._rms_dir / spk / pt_stem
-        rms = self._load_pt(rms_path) if rms_path.exists() else None
+        rms = self._pt_or_pack(rms_path, "rms", self.feature_hashes.get("rms", ""), spk, stem) \
+            if self._feat_avail("rms", spk, stem, rms_path) else None
         wav = None
         wav_path = self._audio_dir / spk / wav_stem
-        if wav_path.exists():
-            import soundfile as sf
-            wav = torch.from_numpy(sf.read(str(wav_path), dtype="float32")[0])
+        from ...io.pack_read import load_wav, packed_available, get_reader, _FLAC_TAG
+        if packed_available(self.dataset_dir) and get_reader(self.dataset_dir).exists(_FLAC_TAG, spk, stem):
+            wav = load_wav(self.dataset_dir, spk, stem, wav_path)
+        elif wav_path.exists() or wav_path.is_symlink():
+            wav = load_wav(self.dataset_dir, spk, stem, wav_path)  # handles dangling symlinks via source fallback
         # uv 必须在插值前截取（见 interp_unvoiced_f0 注释）
         uv = (f0 > 0).float()
         f0 = interp_unvoiced_f0(f0)

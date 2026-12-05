@@ -24,17 +24,22 @@ class RVCDataset(BaseDirDataset):
     def _load_one(self, key) -> dict:
         spk, fn = key
         stem = fn.rsplit(".", 1)[0] + ".pt"
-        units = self._load_pt(self._units_dir / spk / stem)
-        f0 = self._load_pt(self._f0_dir / spk / stem)
+        base = fn.rsplit(".", 1)[0]
+        units = self._pt_or_pack(self._units_dir / spk / stem, "units", self.feature_hashes.get("units", ""), spk, base)
+        f0 = self._pt_or_pack(self._f0_dir / spk / stem, "f0", self.feature_hashes.get("f0", ""), spk, base)
         spec_path = self._spec_dir / spk / stem
-        spec = self._load_pt(spec_path) if spec_path.exists() else None
+        spec = self._pt_or_pack(spec_path, "spec", self.feature_hashes.get("spec", ""), spk, base) \
+            if self._feat_avail("spec", spk, stem, spec_path) else None
         rms_path = self._rms_dir / spk / stem
-        rms = self._load_pt(rms_path) if rms_path.exists() else None
+        rms = self._pt_or_pack(rms_path, "rms", self.feature_hashes.get("rms", ""), spk, base) \
+            if self._feat_avail("rms", spk, stem, rms_path) else None
         wav = None
         wav_path = self._audio_dir / spk / (fn.rsplit(".", 1)[0] + ".wav")
-        if wav_path.exists():
-            import soundfile as sf
-            wav = torch.from_numpy(sf.read(str(wav_path), dtype="float32")[0])
+        from ...io.pack_read import load_wav, packed_available, get_reader, _FLAC_TAG
+        if packed_available(self.dataset_dir) and get_reader(self.dataset_dir).exists(_FLAC_TAG, spk, base):
+            wav = load_wav(self.dataset_dir, spk, base, wav_path)
+        elif wav_path.exists() or wav_path.is_symlink():
+            wav = load_wav(self.dataset_dir, spk, base, wav_path)
         pitchf = f0.clone()
         pitch_token = self._f0_to_coarse(f0)
         T, mf = units.shape[0], self.max_frames

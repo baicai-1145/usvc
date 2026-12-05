@@ -31,11 +31,14 @@ class UnitsExtractor:
         self.model = self._load_model()
 
     def _load_model(self):
+        import copy
         from torch.nn.modules.utils import consume_prefix_in_state_dict_if_present
         key = (self.enc_kind, str(self.ckpt))
         cached = _HUBERT_CACHE.get(key)
         if cached is not None:
-            return cached.to(device=self.device, dtype=self.dtype)
+            # deepcopy: the cache holds the fp32 master copy — converting in place
+            # would alias every other extractor sharing the cache (dtype mixing bug)
+            return copy.deepcopy(cached).to(device=self.device, dtype=self.dtype)
         if self.enc_kind == "hubertsoft":
             m = HubertSoft()
             ckpt = torch.load(self.ckpt, map_location="cpu")
@@ -47,7 +50,9 @@ class UnitsExtractor:
             m, miss, unexp = contentvec_from_hf_ckpt(self.ckpt)
             if miss or unexp:
                 raise RuntimeError(f"ContentVec ckpt key mismatch: missing={miss[:5]} unexpected={unexp[:5]}")
-        _HUBERT_CACHE[key] = m
+        # the cache entry stays a pristine fp32 CPU master; every consumer gets
+        # its own converted deepcopy (no dtype aliasing across extractors)
+        _HUBERT_CACHE[key] = copy.deepcopy(m)
         return m.to(device=self.device, dtype=self.dtype)
 
     @torch.no_grad()

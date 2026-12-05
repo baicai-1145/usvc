@@ -68,3 +68,4 @@ benchmarks/results/_pt_*.json
 benchmarks/results/_pt_*.log
 benchmarks/results/trace_*.txt
 benchmarks/results/gpu_*.csv
+.tmp/

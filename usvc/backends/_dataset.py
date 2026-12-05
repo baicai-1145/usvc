@@ -70,6 +70,22 @@ class BaseDirDataset(BaseSVCDataset):
 
         self._load_pt = partial(torch.load, weights_only=True, map_location="cpu")
 
+    def _feat_avail(self, kind: str, spk: str, stem: str, legacy_path: Path) -> bool:
+        """feature present either in the pack container or as a legacy .pt file."""
+        from ..io.pack_read import packed_available, get_reader, feature_tag
+        if packed_available(self.dataset_dir):
+            tag = feature_tag(kind, self.encoder_kind, self.feature_hashes.get(kind, ""))
+            if get_reader(self.dataset_dir).exists(tag, spk, stem):
+                return True
+        return legacy_path.exists()
+
+    def _pt_or_pack(self, path: Path, kind: str, fhash: str, spk: str, stem: str):
+        """pack-aware torch.load replacement: reads the feature block from the
+        single-file container when present (HDD-friendly), else the .pt file.
+        `stem` excludes the .pt suffix."""
+        from ..io.pack_read import load_feature
+        return load_feature(self.dataset_dir, kind, fhash, self.encoder_kind, spk, stem, path)
+
 
 class MelUnitsDataset(BaseDirDataset):
     """mel/f0/rms/units .pt loader, force-aligned to mel frame count.
@@ -108,10 +124,11 @@ class MelUnitsDataset(BaseDirDataset):
         spk, fn = key
         stem = fn.rsplit(".", 1)[0] + ".pt" if not fn.endswith(".pt") else fn
 
-        mel = self._load_pt(self._mel_dir / spk / stem)
-        f0 = self._load_pt(self._f0_dir / spk / stem)
-        rms = self._load_pt(self._rms_dir / spk / stem)
-        units = self._load_pt(self._units_dir / spk / stem)
+        base = stem[:-3] if stem.endswith(".pt") else stem
+        mel = self._pt_or_pack(self._mel_dir / spk / stem, "mel", self.feature_hashes.get("mel", ""), spk, base)
+        f0 = self._pt_or_pack(self._f0_dir / spk / stem, "f0", self.feature_hashes.get("f0", ""), spk, base)
+        rms = self._pt_or_pack(self._rms_dir / spk / stem, "rms", self.feature_hashes.get("rms", ""), spk, base)
+        units = self._pt_or_pack(self._units_dir / spk / stem, "units", self.feature_hashes.get("units", ""), spk, base)
 
         # Force-align to mel frame count (units may be off-by-one)
         T = mel.shape[0]

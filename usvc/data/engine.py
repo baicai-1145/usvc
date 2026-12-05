@@ -72,7 +72,20 @@ class PreprocessEngine:
                 f"meta.json not found in {d}. Call svc.data.meta.init_dataset_meta first.")
         self.meta: DatasetMeta = load_meta(d)
 
-    def run(self, specs, *, device="cpu", force=False, batch_size=8, dtype="fp32") -> None:
+    def run(self, specs, *, device="cpu", force=False, batch_size=8, dtype="fp32", packed=None) -> dict | None:
+        # packed: single-file container fast path. Default on for cuda + fp16;
+        # fp32 exact / cpu device / aug_mel-in-specs stay on the legacy .pt path.
+        if packed is None:
+            packed = device.startswith("cuda")  # fp32-strictness inside packed is per-extractor
+        if packed:
+            has_aug_mel = any(fc.kind == "aug_mel" for spec in specs for fc in spec.all_required())
+            if force or has_aug_mel:
+                packed = False  # aug_mel is strictly serial legacy; force keeps old semantics
+        if packed:
+            from .packed_engine import run_packed
+            stats = run_packed(self, specs, device=device, dtype=dtype)
+            save_meta(self.meta)
+            return stats
         todo: dict[str, FeatureConfig] = {}  # hash -> fc; identical configs dedupe here
         for spec in specs:
             for fc in spec.all_required():
@@ -87,6 +100,7 @@ class PreprocessEngine:
                 self._run_one(fc, cache16k, device=device, batch_size=batch_size, dtype=dtype)
         save_meta(self.meta)
         cache16k.clear()
+        return None
 
     def _run_one(self, fc, cache16k, *, device, batch_size=8, dtype="fp32") -> None:
         sr, hop = self.meta.sr, self.meta.hop

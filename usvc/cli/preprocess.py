@@ -52,10 +52,42 @@ def _resolve_specs(args) -> list[FeatureSpec]:
 def _cmd_init(args) -> None:
     dataset_dir = Path(args.dataset_dir)
     sr, hop = args.sr, args.hop
-    discovered = prepare_audio_dir(args.src, dataset_dir, sr=sr, extensions=tuple(args.ext))
 
     from ..data.meta import AudioEntry
-    from ..io.audio import frame_len_for, load_audio
+    from ..io.audio import frame_len_for
+
+    if getattr(args, "packed", False):
+        # discover + measure in one pass without writing any small files
+        import soundfile as sf
+        src = Path(args.src)
+        discovered = []
+        for ext in args.ext:
+            for p in sorted(src.rglob(f"*.{ext}")):
+                rel = p.relative_to(src)
+                spk = rel.parts[0] if len(rel.parts) > 1 else "_root"
+                fn = p.stem + ".wav"
+                discovered.append((spk, fn, str(p)))
+        meta = init_dataset_meta(dataset_dir, sr=sr, hop=hop, f0_min=float(args.f0_min), f0_max=float(args.f0_max))
+        meta.speakers = sorted({spk for spk, _, _ in discovered})
+        meta.audios = []
+        for spk, file_name, p in discovered:
+            info = sf.info(p)
+            n = int(round(info.frames * sr / info.samplerate))
+            meta.audios.append(AudioEntry(speaker=spk, file_name=file_name,
+                                          frame_len=frame_len_for(n, hop), duration=n / sr,
+                                          audio_samples=n))
+        if getattr(args, "subset", 0):
+            step = len(meta.audios) / args.subset
+            meta.audios = [meta.audios[int(i * step)] for i in range(args.subset)]
+        save_meta(meta)
+        from ..data.packed_engine import init_packed_audio
+        init_packed_audio(dataset_dir, args.src, meta, sr=sr)
+        print(f"init(packed): staged {len(meta.audios)} clips, {len(meta.speakers)} speakers -> {dataset_dir}")
+        return
+
+    discovered = prepare_audio_dir(args.src, dataset_dir, sr=sr, extensions=tuple(args.ext))
+
+    from ..io.audio import load_audio
 
     meta = init_dataset_meta(dataset_dir, sr=sr, hop=hop, f0_min=float(args.f0_min), f0_max=float(args.f0_max))
     meta.speakers = sorted({spk for spk, _ in discovered})
@@ -69,8 +101,11 @@ def _cmd_init(args) -> None:
     print(f"init: staged {len(discovered)} clips, {len(meta.speakers)} speakers -> {dataset_dir}")
 
 def _cmd_run(args) -> None:
+    packed = args.packed
+    if packed is None:
+        packed = None  # engine default: cuda+fp16 -> packed
     PreprocessEngine(args.dataset_dir).run(_resolve_specs(args), device=args.device,
-                                           force=args.force, dtype=args.dtype)
+                                           force=args.force, dtype=args.dtype, packed=packed)
     meta = load_meta(args.dataset_dir)
     print("preprocess done. registered features:")
     for kind, val in meta.features.items():
@@ -90,6 +125,8 @@ def main(argv=None) -> int:
     pi.add_argument("--hop", type=int, default=512)
     pi.add_argument("--f0-min", default=65.0); pi.add_argument("--f0-max", default=800.0)
     pi.add_argument("--ext", nargs="+", default=["wav", "flac", "mp3", "ogg"])
+    pi.add_argument("--packed", action="store_true", help="stage audio into the single-file container (HDD-friendly), no small files")
+    pi.add_argument("--subset", type=int, default=0, help="even-stride subset of N clips")
     pi.set_defaults(func=_cmd_init)
 
     pr = sub.add_parser("run", help="compute features")
@@ -99,6 +136,8 @@ def main(argv=None) -> int:
     pr.add_argument("--dtype", choices=["fp32", "fp16", "bf16"], default="fp32",
                     help="weight dtype for neural extractors (contentvec/f0); fp32=exact, fp16/bf16=faster")
     pr.add_argument("--force", action="store_true"); pr.add_argument("--train-cfg", dest="train_cfg", default=None, help="path to train yaml (units override)")
+    pr.add_argument("--packed", action="store_true", default=None, help="force packed container path")
+    pr.add_argument("--no-packed", dest="packed", action="store_false", help="force legacy .pt path")
     pr.set_defaults(func=_cmd_run)
 
     args = p.parse_args(argv)

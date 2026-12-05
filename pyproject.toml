@@ -21,6 +21,7 @@ dependencies = [
     # Linux 上 CUDA 版 torch 自动带 triton，这里显式声明保证 torch.compile 可用。
     # Windows 无官方 triton wheel，用 environment marker 跳过（见 [gui] extra + _compat.py fallback）。
     "triton>=3.1; sys_platform == 'linux'",
+    "zstandard>=0.22",       # packed feature container compression
 ]
 
 [project.optional-dependencies]

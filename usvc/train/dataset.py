@@ -97,7 +97,20 @@ class BaseSVCDataset(Dataset):
         spk, fn = item["key"]
         stem = fn.rsplit(".", 1)[0] + ".pt"
         aug_mel_path, aug_shift_path = self._aug_mel_dir / spk / stem, self._aug_shift_dir / spk / stem
-        if not aug_mel_path.is_file() or not aug_shift_path.is_file():
+        from ..io.pack_read import packed_available as _pa
+        if not _pa(self.dataset_dir) and (not aug_mel_path.is_file() or not aug_shift_path.is_file()):
+            item["aug_shift"] = torch.zeros(1, 1); return item
+        from ..io.pack_read import packed_available, get_reader
+        if packed_available(self.dataset_dir):
+            r = get_reader(self.dataset_dir)
+            h_aug = self.feature_hashes.get("aug_shift", "")
+            h_mel = self.feature_hashes.get("aug_mel", "")
+            if r.exists(f"aug_shift/{h_aug}", spk, fn.rsplit(".", 1)[0]) and r.exists(f"aug_mel/{h_mel}", spk, fn.rsplit(".", 1)[0]):
+                shift = r.read(f"aug_shift/{h_aug}", spk, fn.rsplit(".", 1)[0]).item()
+                item["mel"] = r.read(f"aug_mel/{h_mel}", spk, fn.rsplit(".", 1)[0])[:item["mel"].shape[0]]
+                item["f0"] = item["f0"] * (2.0 ** (shift / 12.0))
+                item["aug_shift"] = torch.tensor([[shift]], dtype=torch.float32)
+                return item
             item["aug_shift"] = torch.zeros(1, 1); return item
         shift = self._load_pt(aug_shift_path).item()
         item["mel"] = self._load_pt(aug_mel_path)[:item["mel"].shape[0]]

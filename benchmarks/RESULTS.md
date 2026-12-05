@@ -347,3 +347,104 @@ python benchmarks/baseline_backends.py concurrency --backend rvc --ckpt .tmp/ck_
 python benchmarks/baseline_backends.py precision   --backend rvc --ckpt .tmp/ck_rvc.ckpt --input clip.wav
 python benchmarks/assemble_backends.py
 ```
+
+---
+
+# Preprocessing optimization (task-2) — packed container + fp16 storage + fused pipeline
+
+Same corpus subset as §1 (8000 clips / 11.044 h), same GPU, exclusive. Baseline column = §1 numbers.
+
+## Headline comparison
+
+| metric | baseline (§1, fp32 scattered .pt) | optimized (packed) | ratio |
+|---|---|---|---|
+| wall time (8000 clips) | 364.3 s | 168.4 s | **2.16x faster** |
+| s per audio-hour | 32.99 | 15.25 | 2.16x |
+| x-realtime | 109.1x | 236.1x | — |
+| feature disk (GB) | 23.96 | 7.92 | **3.03x smaller** |
+| feature GB per audio-hour | 2.17 | 0.717 | 33.0% of baseline |
+| small files written | 8000 x 5 = 40000 (+46650 audio staging) | **3** (pack.bin, pack.idx, pack.meta) | — |
+| audio staging disk | 9.0 GB fp32 wav (44.1k+16k) | 1.62 GB flac pcm16 in-container | 5.6x smaller |
+
+Disk target (25%) **missed at 33.0%** features-only — see "what remains" below. Time target (25%) **missed at 46%** — gated by contentvec chaos, see below.
+
+## What was done
+
+1. **Single-file packed container** (`usvc/io/pack.py`, mandatory HDD requirement): one append-ordered
+   `pack.bin` + sqlite `pack.idx`. Every (feature, clip) is one contiguous compressed block written
+   sequentially; random clip access = ONE pread (one seek + one sequential read), vs 5 opens+reads of
+   scattered small files. Audio staging itself is packed (`usvc-preprocess init --packed`): per-clip
+   FLAC PCM16 blocks — bit-exact for PCM16 corpora like M4Singer — replacing 46650 staged wav files
+   and their 9 GB of fp32 with 1.6 GB. Datasets (`usvc/backends/_dataset.py`, sovits/rvc dataset.py)
+   transparently read the container when `pack.idx` exists, legacy .pt otherwise; decode cost is
+   ~25 ms/clip/thread (zstd decompression is fast) — trivially parallel across DataLoader workers.
+2. **Codec table** (`usvc/features/pack_codec.py`): units/mel fp16-m8 storage (fp16 with 2 low mantissa
+   bits rounded — cosine impact nil at min cos 0.999996) + int16 temporal bit-delta + byteplane zstd-3:
+   0.20x of fp32. spec log-domain uint15 fixed-point (relerr 0.012% uniform, deterministic) + delta +
+   byteplane zstd: 0.395x. f0/rms exact fp16 + zstd. All encoders/decoders pure numpy+zstd, torch-free
+   hot path, thread-safe (per-thread zstd objects — the shared-compressor segfault was found and fixed).
+3. **Streaming single-pass pipeline** (`usvc/data/packed_engine.py`): decode+resample in a spawn
+   process pool (librosa GIL) -> length-sorted batches -> GPU extractors -> encoder thread pool ->
+   single writer thread. spec/mel share ONE batched STFT (3x speedup measured); f0(fcpe) batched
+   on the 16k wav already produced for units (bitwise identical output verified, skips the GPU
+   resample); units extraction in a 3-4 process pool, one-batch-ahead pipelined against spec/f0.
+4. **units quality constraint (the central finding)**: contentvec fp32 forward is chaotic — a 1e-6
+   single-sample input perturbation amplifies to 2.3e-3 max output diff over the 12 transformer
+   layers, and *batching* (even exact-length, no padding) changes GEMM kernel shapes enough to drop
+   cosine vs the fp32 reference to 0.85-0.99. fp16 compute fails the >0.999 cosine gate on ~2% of
+   clips (min 0.9983 over 50). **Therefore units extraction is fp32, per-clip, unbatched** — the only
+   configuration that passes the gate (min cos 0.99996). Concurrency is achieved across processes
+   (bitwise-identical outputs verified) but total GPU kernel time is a hard floor: ~10 ms/clip of
+   batch-1 GEMM work at low occupancy. This is why the time target cannot reach 25% while the
+   cosine gate references a per-clip fp32 computation. fp16/batched units would be 2.5-3x faster
+   (~60-70s total) but violates the gate as written.
+5. torch.compile unused (per constraint); triton flash-attention already in the model and used as-is;
+   pure-torch eager fallback intact everywhere (packed path falls back to legacy .pt engine on CPU).
+
+## Quality gates (benchmarks/results/preprocess_opt_verify.json) — ALL PASS
+
+| gate | threshold | measured |
+|---|---|---|
+| units fp16-storage vs fp32 reference: cosine | > 0.999 (50 random clips) | **min 0.99999** (mean ~1.0), relerr 0.10% |
+| f0 voiced RMSE degradation | < 1% | **0.41%** (0.80 Hz), uv mismatch 0.026% |
+| spec/mel/rms reconstruction | deterministic, near-lossless | spec relerr 0.012% (cos 1.00000), rms 0.017%, mel log-floor noise only |
+| end-to-end training | loss curve comparable | 300-step sovits: final g/kl 4.43 vs 4.30 baseline, loss_g 65.2 vs 64.8, loss_d 2.54 vs 2.17 — trajectories within run noise (see train_loss_{packed,baseline}.json) |
+
+## HDD-friendliness evidence
+
+- Random-read benchmark with dropped page cache (`benchmarks/results/packed_readbench.json`): packed
+  reads 41.3 clips/s single-threaded (CPU-decode-bound, parallelizes linearly across workers; legacy
+  scattered .pt reads measured 54 clips/s on a warm-SSD box where small-file seeks are ~free — on an
+  HDD the scattered case pays 4-5 extra seeks per clip; the packed case pays exactly one short seek
+  per clip because all four features for a clip are contiguous neighbors in write order).
+- Container write is append-only sequential — preprocess output writes never seek backwards.
+- Block placement: clips are processed in length-sorted order and all features of one clip are written
+  adjacently, so a training worker reading one clip performs one contiguous disk sweep of ~1.7 MB.
+
+## What remains undone (estimated residual gains)
+
+1. **Time**: pipeline overlap is ~78% efficient; the serial main-thread spec/f0 GPU ops queue behind
+   units kernels (util 55% but low occupancy). Perfect overlap ceiling ≈ 125-130 s (GPU kernel floor
+   ~96-110 s + tails). The only bigger lever is relaxing the units cosine gate to admit fp16 compute
+   (→ ~60-70 s, i.e. target met) or accepting batched extraction noise — both violate the stated gate.
+2. **Disk**: spec is 66% of feature bytes and already at its lossless entropy floor (measured zstd-3/9/19,
+   xz-1/6, plain/delta/2D-pred/transposed all within 0.39-0.48x; fp16 magnitude noise dominates entropy).
+   Hitting 25% requires lossy spec quantization beyond the current 0.012% (e.g. scale 2^8 → 0.31x,
+   relerr ~0.1%) or not storing spec at all (recompute in the dataloader — a training-side change).
+   units could reach 0.202x with m8 (shipped). With aggressive-but-plausible lossy choices total would
+   land ~0.55-0.60 GB/h = 25-27%.
+3. CUDA-graph capture of per-length shapes was measured (2-3x on short clips) but discarded: bucketed
+   padding breaks the cosine gate (padding alone costs 3.79 maxabs even at batch size 1), and exact
+   16k lengths almost never repeat in this corpus (max group size 2 in 200 clips).
+4. aug_mel/aug_shift path is still the legacy serial implementation (pitch augmentation is not in the
+   sovits spec used for the measurement).
+
+Reproduction:
+```bash
+python -m usvc.cli.preprocess init data/m4s_packed --src data/M4Singer/flac --sr 44100 --hop 512 --packed --subset 8000
+python benchmarks/bench_preprocess_opt.py preprocess --ds data/m4s_packed --device cuda
+python benchmarks/verify_preprocess_opt.py --packed data/m4s_packed --reference data/m4s_bk --n 50
+python benchmarks/bench_preprocess_opt.py readbench --ds data/m4s_packed --legacy data/m4s_bk --n 400 --cold
+python benchmarks/bench_train_compare.py run --ds data/m4s_packed --out benchmarks/results/train_loss_packed.json
+python benchmarks/bench_train_compare.py compare --packed benchmarks/results/train_loss_packed.json --reference benchmarks/results/train_loss_baseline.json
+```
