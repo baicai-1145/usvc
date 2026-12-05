@@ -1,0 +1,640 @@
+{
+ "infer": {
+  "rift_dit": {
+   "backend": "rift_dit",
+   "ckpt": "ck_rift_dit.ckpt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "rift_dit",
+   "half": false,
+   "reps": 5,
+   "warmup": 2,
+   "ms_total_median": 926.8,
+   "ms_total_min": 889.5,
+   "ms_total_max": 959.9,
+   "rtf": 0.1372,
+   "x_realtime": 7.29,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 104455.0,
+    "conv_pct_of_gpu": 7.84,
+    "conv_total_gflops": 598.5,
+    "conv_achieved_tflops": 5.73,
+    "conv_pct_of_tf32_peak": 8.05,
+    "elementwise_us": 500419.8,
+    "elementwise_pct": 37.56,
+    "total_gpu_us": 1332308.6,
+    "top5_kernels": [
+     {
+      "kernel": "aten::addmm",
+      "us": 214144.9,
+      "pct": 16.07
+     },
+     {
+      "kernel": "aten::_efficient_attention_forward",
+      "us": 152351.4,
+      "pct": 11.44
+     },
+     {
+      "kernel": "fmha_cutlassF_f32_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<float, cut",
+      "us": 152351.4,
+      "pct": 11.44
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_128x128_16x5_tn_align4>(cutlass_80_ten",
+      "us": 136346.2,
+      "pct": 10.23
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_256x128_16x3_tn_align4>(cutlass_80_ten",
+      "us": 65709.9,
+      "pct": 4.93
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 162,
+    "gpu_util_mean": 48.35,
+    "gpu_util_p50": 76.0,
+    "gpu_util_p95": 72.0,
+    "mem_util_mean": 26.02,
+    "power_w_mean": 206.9,
+    "power_w_max": 280.4,
+    "mem_used_mb_max": 1302.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_rift_dit.txt"
+  },
+  "rvc": {
+   "backend": "rvc",
+   "ckpt": "ck_rvc.ckpt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 48000,
+   "hop": 480,
+   "backend_kind": "rvc",
+   "half": false,
+   "reps": 5,
+   "warmup": 2,
+   "ms_total_median": 125.8,
+   "ms_total_min": 119.9,
+   "ms_total_max": 127.5,
+   "rtf": 0.0186,
+   "x_realtime": 53.7,
+   "vocoder": null,
+   "roofline": {
+    "conv_gpu_us": 101480.8,
+    "conv_pct_of_gpu": 56.25,
+    "conv_total_gflops": 872.58,
+    "conv_achieved_tflops": 8.6,
+    "conv_pct_of_tf32_peak": 12.08,
+    "elementwise_us": 51987.9,
+    "elementwise_pct": 28.82,
+    "total_gpu_us": 180417.2,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 50041.0,
+      "pct": 27.74
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x64_32x3_nhwc",
+      "us": 19521.9,
+      "pct": 10.82
+     },
+     {
+      "kernel": "aten::mul",
+      "us": 10468.8,
+      "pct": 5.8
+     },
+     {
+      "kernel": "void at::native::vectorized_elementwise_kernel<4, at::native::BinaryFunctor<float, float, ",
+      "us": 10309.2,
+      "pct": 5.71
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8866.4,
+      "pct": 4.91
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 75,
+    "gpu_util_mean": 15.49,
+    "gpu_util_p50": 0.0,
+    "gpu_util_p95": 73.0,
+    "mem_util_mean": 8.52,
+    "power_w_mean": 115.3,
+    "power_w_max": 206.11,
+    "mem_used_mb_max": 2255.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_rvc.txt"
+  },
+  "ddsp6": {
+   "backend": "ddsp6",
+   "ckpt": "ck_ddsp6.ckpt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "ddsp6",
+   "half": false,
+   "reps": 5,
+   "warmup": 2,
+   "ms_total_median": 95.9,
+   "ms_total_min": 95.5,
+   "ms_total_max": 104.7,
+   "rtf": 0.0142,
+   "x_realtime": 70.42,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 67401.4,
+    "conv_pct_of_gpu": 46.98,
+    "conv_total_gflops": 584.16,
+    "conv_achieved_tflops": 8.67,
+    "conv_pct_of_tf32_peak": 12.17,
+    "elementwise_us": 42288.3,
+    "elementwise_pct": 29.47,
+    "total_gpu_us": 143477.3,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 31293.9,
+      "pct": 21.81
+     },
+     {
+      "kernel": "aten::addmm",
+      "us": 10524.4,
+      "pct": 7.34
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8878.7,
+      "pct": 6.19
+     },
+     {
+      "kernel": "aten::mm",
+      "us": 5220.7,
+      "pct": 3.64
+     },
+     {
+      "kernel": "aten::add",
+      "us": 5199.3,
+      "pct": 3.62
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 22,
+    "gpu_util_mean": 39.23,
+    "gpu_util_p50": 44.0,
+    "gpu_util_p95": 67.0,
+    "mem_util_mean": 18.32,
+    "power_w_mean": 127.9,
+    "power_w_max": 162.68,
+    "mem_used_mb_max": 2719.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_ddsp6.txt"
+  },
+  "diffusion": {
+   "backend": "diffusion",
+   "ckpt": "ck_diffusion.ckpt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "diffusion",
+   "half": false,
+   "reps": 5,
+   "warmup": 2,
+   "ms_total_median": 1045.4,
+   "ms_total_min": 1012.6,
+   "ms_total_max": 1083.0,
+   "rtf": 0.1548,
+   "x_realtime": 6.46,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 155056.7,
+    "conv_pct_of_gpu": 21.91,
+    "conv_total_gflops": 998.97,
+    "conv_achieved_tflops": 6.44,
+    "conv_pct_of_tf32_peak": 9.05,
+    "elementwise_us": 294180.6,
+    "elementwise_pct": 41.57,
+    "total_gpu_us": 707681.2,
+    "top5_kernels": [
+     {
+      "kernel": "aten::addmm",
+      "us": 153650.1,
+      "pct": 21.71
+     },
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 85322.5,
+      "pct": 12.06
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_128x64_16x6_tn_align4>(cutlass_80_tens",
+      "us": 77751.2,
+      "pct": 10.99
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_32x6_tn_align4>(cutlass_80_tenso",
+      "us": 73001.1,
+      "pct": 10.32
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_64x64_32x6_nn_align1>(cutlass_80_tenso",
+      "us": 39446.3,
+      "pct": 5.57
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 206,
+    "gpu_util_mean": 23.17,
+    "gpu_util_p50": 58.0,
+    "gpu_util_p95": 30.0,
+    "mem_util_mean": 5.87,
+    "power_w_mean": 144.6,
+    "power_w_max": 189.61,
+    "mem_used_mb_max": 1128.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_diffusion.txt"
+  },
+  "reflow_vae": {
+   "backend": "reflow_vae",
+   "ckpt": "ck_reflow_vae.ckpt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "reflow_vae",
+   "half": false,
+   "reps": 5,
+   "warmup": 2,
+   "ms_total_median": 100.5,
+   "ms_total_min": 96.3,
+   "ms_total_max": 102.4,
+   "rtf": 0.0149,
+   "x_realtime": 67.23,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 71198.6,
+    "conv_pct_of_gpu": 60.13,
+    "conv_total_gflops": 629.22,
+    "conv_achieved_tflops": 8.84,
+    "conv_pct_of_tf32_peak": 12.41,
+    "elementwise_us": 30004.2,
+    "elementwise_pct": 25.34,
+    "total_gpu_us": 118415.5,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 35959.3,
+      "pct": 30.37
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8920.7,
+      "pct": 7.53
+     },
+     {
+      "kernel": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      "us": 5152.9,
+      "pct": 4.35
+     },
+     {
+      "kernel": "aten::add_",
+      "us": 5086.7,
+      "pct": 4.3
+     },
+     {
+      "kernel": "sm86_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x128x16_stage3_",
+      "us": 4577.1,
+      "pct": 3.87
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 75,
+    "gpu_util_mean": 9.01,
+    "gpu_util_p50": 1.0,
+    "gpu_util_p95": 52.0,
+    "mem_util_mean": 4.31,
+    "power_w_mean": 103.0,
+    "power_w_max": 156.12,
+    "mem_used_mb_max": 1058.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_reflow_vae.txt"
+  }
+ },
+ "concurrency": {
+  "rift_dit": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.931,
+    "per_stream_latency_s": 0.931,
+    "per_stream_rtf": 0.1378,
+    "aggregate_x_realtime": 7.26,
+    "aggregate_audio_s_per_s": 7.26,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 2605.0,
+    "gpu_util_mean": 69.0,
+    "gpu_util_p95": 74.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 16.103,
+    "per_stream_latency_s": 16.103,
+    "per_stream_rtf": 2.3838,
+    "aggregate_x_realtime": 3.36,
+    "aggregate_audio_s_per_s": 3.36,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 3377.0,
+    "gpu_util_mean": 34.57,
+    "gpu_util_p95": 33.0
+   },
+   "32": {
+    "concurrency": 32,
+    "wall_s": 75.708,
+    "per_stream_latency_s": 75.708,
+    "per_stream_rtf": 11.2076,
+    "aggregate_x_realtime": 2.86,
+    "aggregate_audio_s_per_s": 2.86,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 8083.0,
+    "gpu_util_mean": 86.54,
+    "gpu_util_p95": 85.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  },
+  "rvc": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.199,
+    "per_stream_latency_s": 0.199,
+    "per_stream_rtf": 0.0295,
+    "aggregate_x_realtime": 33.95,
+    "aggregate_audio_s_per_s": 33.95,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 3689.0,
+    "gpu_util_mean": 82.0,
+    "gpu_util_p95": 82.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 1.4,
+    "per_stream_latency_s": 1.4,
+    "per_stream_rtf": 0.2073,
+    "aggregate_x_realtime": 38.6,
+    "aggregate_audio_s_per_s": 38.6,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 4084.0,
+    "gpu_util_mean": 62.67,
+    "gpu_util_p95": 100.0
+   },
+   "32": {
+    "concurrency": 32,
+    "wall_s": 5.477,
+    "per_stream_latency_s": 5.477,
+    "per_stream_rtf": 0.8108,
+    "aggregate_x_realtime": 39.47,
+    "aggregate_audio_s_per_s": 39.47,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 11236.0,
+    "gpu_util_mean": 51.4,
+    "gpu_util_p95": 100.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  },
+  "ddsp6": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.191,
+    "per_stream_latency_s": 0.191,
+    "per_stream_rtf": 0.0283,
+    "aggregate_x_realtime": 35.35,
+    "aggregate_audio_s_per_s": 35.35,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1368.0,
+    "gpu_util_mean": 59.0,
+    "gpu_util_p95": 59.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 1.347,
+    "per_stream_latency_s": 1.347,
+    "per_stream_rtf": 0.1994,
+    "aggregate_x_realtime": 40.12,
+    "aggregate_audio_s_per_s": 40.12,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1898.0,
+    "gpu_util_mean": 38.33,
+    "gpu_util_p95": 49.0
+   },
+   "32": {
+    "concurrency": 32,
+    "wall_s": 5.77,
+    "per_stream_latency_s": 5.77,
+    "per_stream_rtf": 0.8542,
+    "aggregate_x_realtime": 37.46,
+    "aggregate_audio_s_per_s": 37.46,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 5324.0,
+    "gpu_util_mean": 44.36,
+    "gpu_util_p95": 56.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  },
+  "diffusion": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 1.17,
+    "per_stream_latency_s": 1.17,
+    "per_stream_rtf": 0.1733,
+    "aggregate_x_realtime": 5.77,
+    "aggregate_audio_s_per_s": 5.77,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1138.0,
+    "gpu_util_mean": 37.67,
+    "gpu_util_p95": 33.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 17.05,
+    "per_stream_latency_s": 17.05,
+    "per_stream_rtf": 2.524,
+    "aggregate_x_realtime": 3.17,
+    "aggregate_audio_s_per_s": 3.17,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1694.0,
+    "gpu_util_mean": 18.91,
+    "gpu_util_p95": 37.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  },
+  "reflow_vae": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.189,
+    "per_stream_latency_s": 0.189,
+    "per_stream_rtf": 0.028,
+    "aggregate_x_realtime": 35.7,
+    "aggregate_audio_s_per_s": 35.7,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1068.0,
+    "gpu_util_mean": 30.0,
+    "gpu_util_p95": 30.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 1.343,
+    "per_stream_latency_s": 1.343,
+    "per_stream_rtf": 0.1988,
+    "aggregate_x_realtime": 40.25,
+    "aggregate_audio_s_per_s": 40.25,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1910.0,
+    "gpu_util_mean": 28.67,
+    "gpu_util_p95": 16.0
+   },
+   "32": {
+    "concurrency": 32,
+    "wall_s": 5.977,
+    "per_stream_latency_s": 5.977,
+    "per_stream_rtf": 0.8849,
+    "aggregate_x_realtime": 36.16,
+    "aggregate_audio_s_per_s": 36.16,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 4644.0,
+    "gpu_util_mean": 33.91,
+    "gpu_util_p95": 78.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  }
+ },
+ "precision": {
+  "rvc": {
+   "fp32": {
+    "half": false,
+    "ms_total_median": 116.4,
+    "rtf": 0.0172,
+    "x_realtime": 58.01,
+    "conv_achieved_tflops": 8.58,
+    "conv_pct_tf32": 12.05,
+    "gpu_util_mean": 15.11
+   },
+   "fp16": {
+    "half": true,
+    "ms_total_median": 96.8,
+    "rtf": 0.0143,
+    "x_realtime": 69.78,
+    "conv_achieved_tflops": 18.51,
+    "conv_pct_tf32": 26.0,
+    "gpu_util_mean": 26.34
+   },
+   "fp16_speedup_vs_fp32": 1.2
+  },
+  "ddsp6": {
+   "fp32": {
+    "half": false,
+    "ms_total_median": 98.0,
+    "rtf": 0.0145,
+    "x_realtime": 68.94,
+    "conv_achieved_tflops": 8.58,
+    "conv_pct_tf32": 12.06,
+    "gpu_util_mean": 9.99
+   },
+   "fp16": {
+    "half": true,
+    "ms_total_median": 164.4,
+    "rtf": 0.0243,
+    "x_realtime": 41.08,
+    "conv_achieved_tflops": 12.83,
+    "conv_pct_tf32": 18.02,
+    "gpu_util_mean": 17.0
+   },
+   "fp16_speedup_vs_fp32": 0.6
+  },
+  "reflow_vae": {
+   "fp32": {
+    "half": false,
+    "ms_total_median": 94.9,
+    "rtf": 0.014,
+    "x_realtime": 71.18,
+    "conv_achieved_tflops": 8.83,
+    "conv_pct_tf32": 12.41,
+    "gpu_util_mean": 10.29
+   },
+   "fp16": {
+    "half": true,
+    "ms_total_median": 100.9,
+    "rtf": 0.0149,
+    "x_realtime": 66.98,
+    "conv_achieved_tflops": 12.4,
+    "conv_pct_tf32": 17.41,
+    "gpu_util_mean": 19.68
+   },
+   "fp16_speedup_vs_fp32": 0.94
+  },
+  "diffusion": {
+   "fp32": {
+    "half": false,
+    "ms_total_median": 1050.9,
+    "rtf": 0.1556,
+    "x_realtime": 6.43,
+    "conv_achieved_tflops": 6.45,
+    "conv_pct_tf32": 9.06,
+    "gpu_util_mean": 22.96
+   },
+   "fp16": {
+    "half": false,
+    "ms_total_median": 1336.6,
+    "rtf": 0.1979,
+    "x_realtime": 5.05,
+    "conv_achieved_tflops": 6.23,
+    "conv_pct_tf32": 8.75,
+    "gpu_util_mean": 39.36
+   },
+   "fp16_speedup_vs_fp32": 0.79
+  },
+  "rift_dit": {
+   "fp32": {
+    "half": false,
+    "ms_total_median": 937.6,
+    "rtf": 0.1388,
+    "x_realtime": 7.2,
+    "conv_achieved_tflops": 5.24,
+    "conv_pct_tf32": 7.36,
+    "gpu_util_mean": 54.41
+   },
+   "fp16": {
+    "half": true,
+    "ms_total_median": 1345.0,
+    "rtf": 0.1991,
+    "x_realtime": 5.02,
+    "conv_achieved_tflops": 8.82,
+    "conv_pct_tf32": 12.39,
+    "gpu_util_mean": 33.69
+   },
+   "fp16_speedup_vs_fp32": 0.7
+  }
+ }
+}

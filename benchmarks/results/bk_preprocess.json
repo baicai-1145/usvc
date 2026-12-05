@@ -1,0 +1,214 @@
+{
+ "preprocess": {
+  "dataset": "/root/usvc/data/m4s_bk",
+  "n_clips": 4000,
+  "audio_h": 5.571,
+  "device": "cuda",
+  "dtype": "fp32",
+  "backends": [
+   "rvc",
+   "ddsp6",
+   "diffusion",
+   "rift_dit",
+   "reflow_vae"
+  ],
+  "per_feature": {
+   "f0/c2cb60a496e15900": {
+    "feature": "f0/c2cb60a496e15900",
+    "elapsed_s": 30.7,
+    "s_per_audio_h": 5.52,
+    "gb": 0.01,
+    "gb_per_audio_h": 0.0,
+    "n_pt": 4000,
+    "hash": "c2cb60a496e15900",
+    "gpu": {
+     "n_samples": 331,
+     "gpu_util_mean": 14.5,
+     "gpu_util_p50": 2.0,
+     "gpu_util_p95": 13.0,
+     "mem_util_mean": 6.47,
+     "power_w_mean": 119.7,
+     "power_w_max": 178.75,
+     "mem_used_mb_max": 11904.0
+    }
+   },
+   "f0/c86af799a4896b2a": {
+    "feature": "f0/c86af799a4896b2a",
+    "elapsed_s": 23.2,
+    "s_per_audio_h": 4.16,
+    "gb": 0.01,
+    "gb_per_audio_h": 0.0,
+    "n_pt": 4000,
+    "hash": "c86af799a4896b2a",
+    "gpu": {
+     "n_samples": 244,
+     "gpu_util_mean": 20.04,
+     "gpu_util_p50": 43.0,
+     "gpu_util_p95": 9.0,
+     "mem_util_mean": 8.68,
+     "power_w_mean": 131.8,
+     "power_w_max": 177.27,
+     "mem_used_mb_max": 11904.0
+    }
+   },
+   "f0/d5767725921feb9b": {
+    "feature": "f0/d5767725921feb9b",
+    "elapsed_s": 24.1,
+    "s_per_audio_h": 4.32,
+    "gb": 0.01,
+    "gb_per_audio_h": 0.0,
+    "n_pt": 4000,
+    "hash": "d5767725921feb9b",
+    "gpu": {
+     "n_samples": 261,
+     "gpu_util_mean": 18.1,
+     "gpu_util_p50": 53.0,
+     "gpu_util_p95": 76.0,
+     "mem_util_mean": 7.43,
+     "power_w_mean": 134.5,
+     "power_w_max": 178.42,
+     "mem_used_mb_max": 11904.0
+    }
+   },
+   "mel/316318f25fec6156": {
+    "feature": "mel/316318f25fec6156",
+    "elapsed_s": 8.9,
+    "s_per_audio_h": 1.59,
+    "gb": 0.83,
+    "gb_per_audio_h": 0.15,
+    "n_pt": 4000,
+    "hash": "316318f25fec6156",
+    "gpu": {
+     "n_samples": 100,
+     "gpu_util_mean": 7.84,
+     "gpu_util_p50": 0.0,
+     "gpu_util_p95": 12.0,
+     "mem_util_mean": 3.71,
+     "power_w_mean": 100.2,
+     "power_w_max": 110.71,
+     "mem_used_mb_max": 3644.0
+    }
+   },
+   "mel/daf1bd8815a55e78": {
+    "feature": "mel/daf1bd8815a55e78",
+    "elapsed_s": 9.0,
+    "s_per_audio_h": 1.62,
+    "gb": 0.83,
+    "gb_per_audio_h": 0.15,
+    "n_pt": 4000,
+    "hash": "daf1bd8815a55e78",
+    "gpu": {
+     "n_samples": 94,
+     "gpu_util_mean": 8.1,
+     "gpu_util_p50": 0.0,
+     "gpu_util_p95": 13.0,
+     "mem_util_mean": 4.18,
+     "power_w_mean": 100.6,
+     "power_w_max": 118.19,
+     "mem_used_mb_max": 3644.0
+    }
+   },
+   "rms/6d08b4f3221910c4": {
+    "feature": "rms/6d08b4f3221910c4",
+    "elapsed_s": 6.7,
+    "s_per_audio_h": 1.2,
+    "gb": 0.01,
+    "gb_per_audio_h": 0.0,
+    "n_pt": 4000,
+    "hash": "6d08b4f3221910c4",
+    "gpu": {
+     "n_samples": 71,
+     "gpu_util_mean": 0.0,
+     "gpu_util_p50": 0.0,
+     "gpu_util_p95": 0.0,
+     "mem_util_mean": 5.69,
+     "power_w_mean": 35.0,
+     "power_w_max": 114.83,
+     "mem_used_mb_max": 17.0
+    }
+   },
+   "rms/fba9146e1360242a": {
+    "feature": "rms/fba9146e1360242a",
+    "elapsed_s": 6.9,
+    "s_per_audio_h": 1.23,
+    "gb": 0.01,
+    "gb_per_audio_h": 0.0,
+    "n_pt": 4000,
+    "hash": "fba9146e1360242a",
+    "gpu": {
+     "n_samples": 73,
+     "gpu_util_mean": 0.0,
+     "gpu_util_p50": 0.0,
+     "gpu_util_p95": 0.0,
+     "mem_util_mean": 7.0,
+     "power_w_mean": 21.9,
+     "power_w_max": 22.05,
+     "mem_used_mb_max": 17.0
+    }
+   },
+   "spec/ac8be2b63126b103": {
+    "feature": "spec/ac8be2b63126b103",
+    "elapsed_s": 39.6,
+    "s_per_audio_h": 7.11,
+    "gb": 6.59,
+    "gb_per_audio_h": 1.18,
+    "n_pt": 4000,
+    "hash": "ac8be2b63126b103",
+    "gpu": {
+     "n_samples": 373,
+     "gpu_util_mean": 2.77,
+     "gpu_util_p50": 2.0,
+     "gpu_util_p95": 6.0,
+     "mem_util_mean": 0.9,
+     "power_w_mean": 96.1,
+     "power_w_max": 100.14,
+     "mem_used_mb_max": 382.0
+    }
+   },
+   "units/contentvec/7b5f455ae0b6450d": {
+    "feature": "units/contentvec/7b5f455ae0b6450d",
+    "elapsed_s": 84.6,
+    "s_per_audio_h": 15.18,
+    "gb": 4.94,
+    "gb_per_audio_h": 0.89,
+    "n_pt": 4000,
+    "hash": "7b5f455ae0b6450d",
+    "gpu": {
+     "n_samples": 880,
+     "gpu_util_mean": 35.61,
+     "gpu_util_p50": 35.0,
+     "gpu_util_p95": 40.0,
+     "mem_util_mean": 9.8,
+     "power_w_mean": 196.6,
+     "power_w_max": 244.72,
+     "mem_used_mb_max": 1852.0
+    }
+   },
+   "units/contentvec_tta2x/4706b85d7acdd663": {
+    "feature": "units/contentvec_tta2x/4706b85d7acdd663",
+    "elapsed_s": 101.6,
+    "s_per_audio_h": 18.24,
+    "gb": 4.94,
+    "gb_per_audio_h": 0.89,
+    "n_pt": 4000,
+    "hash": "4706b85d7acdd663",
+    "gpu": {
+     "n_samples": 1039,
+     "gpu_util_mean": 43.35,
+     "gpu_util_p50": 54.0,
+     "gpu_util_p95": 60.0,
+     "mem_util_mean": 32.31,
+     "power_w_mean": 250.1,
+     "power_w_max": 302.75,
+     "mem_used_mb_max": 3020.0
+    }
+   }
+  },
+  "elapsed_s": 335.3,
+  "features_gb": 18.2,
+  "features_gb_per_audio_h": 3.27,
+  "s_per_audio_h": 60.19,
+  "clips_per_s": 11.93,
+  "realtime_factor": 59.81
+ }
+}
