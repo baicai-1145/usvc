@@ -1,0 +1,65 @@
+{
+ "dataset": "data/m4s_packed",
+ "clips": 8000,
+ "audio_hours": 11.044456216931216,
+ "wall_time_s": 168.39835580299768,
+ "s_per_audio_hour": 15.247319786087976,
+ "x_realtime": 236.10706999696612,
+ "pack_bytes": 9526565406,
+ "gb_per_audio_hour": 0.862565364820381,
+ "per_feature": {
+  "audio44k/flac": {
+   "count": 8000,
+   "bytes": 1616328378
+  },
+  "f0/c2cb60a496e15900": {
+   "count": 8000,
+   "bytes": 4006723
+  },
+  "mel/98edfd8bd0c6c1eb": {
+   "count": 8000,
+   "bytes": 265608796
+  },
+  "rms/b1ce6992d890c189": {
+   "count": 8000,
+   "bytes": 5525162
+  },
+  "spec/ac8be2b63126b103": {
+   "count": 8000,
+   "bytes": 5489407063
+  },
+  "units/contentvec/7b5f455ae0b6450d": {
+   "count": 8000,
+   "bytes": 2138381946
+  }
+ },
+ "engine_stats": {
+  "time": 165.01333036999858,
+  "count": 8000,
+  "feat_time": {
+   "decode_wait": 0.0,
+   "units": 10.363224101020023,
+   "sms": 72.3263395390095,
+   "f0": 65.09901976296169,
+   "units_submit": 5.149656964978931
+  },
+  "drain": 0.2348577410011785,
+  "counts": {
+   "units": 8000,
+   "f0": 8000,
+   "mel": 8000,
+   "spec": 8000,
+   "rms": 8000
+  }
+ },
+ "gpu": {
+  "n_samples": 4513,
+  "gpu_util_mean": 67.04,
+  "gpu_util_p50": 60.0,
+  "gpu_util_p95": 63.0,
+  "mem_util_mean": 15.76,
+  "power_w_mean": 187.9,
+  "power_w_max": 251.49,
+  "mem_used_mb_max": 11604215.07
+ }
+}
