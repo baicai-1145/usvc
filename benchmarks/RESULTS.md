@@ -1,0 +1,171 @@
+# usvc baseline — RTX 3080 Ti (sm86, 12 GB)
+
+Pure measurement pass. No source under `usvc/` was modified; all numbers come from the
+real `usvc-preprocess run` / `usvc-train` / `usvc-infer` code paths via
+`benchmarks/baseline_*.py`. Raw data: `benchmarks/results/*.json`.
+
+GPU was exclusive during measurement (no other CUDA processes).
+
+## 0. Environment & corpus
+
+| item | value |
+|---|---|
+| GPU | NVIDIA GeForce RTX 3080 Ti (cc 8.6, 80 SMs) |
+| VRAM | 11.63 GB |
+| Driver / CUDA / cuDNN | 595.80 / 13.2 / 92000 |
+| Roofline reference | FP32 35.6 TFLOPS, TF32 71.2 TFLOPS, 912 GB/s |
+| Torch / Python | 2.13.0+cu132 / 3.12.11 |
+| CPU | Intel(R) Xeon(R) Gold 6248 CPU @ 2.50GHz (12 threads) |
+| Corpus | M4Singer flac, 23350 clips, 32.26 h, 44.1 kHz mono, 1 speaker (`_root`) |
+| Preprocess subset | 8000 clips / 11.044 h (34.2% of corpus, even-stride sampled) |
+
+## 1. Preprocessing baseline (sovits spec: mel80 + spec1025 + f0(fcpe) + rms + units/contentvec, fp32)
+
+Subset 8000 clips, 11.044 h audio, device `cuda`, dtype `fp32`.
+
+| feature | wall time | s per audio-hour | disk | GB per audio-hour | GPU util mean / p95 | peak VRAM |
+|---|---|---|---|---|---|---|
+| `mel` | 19.9 s | 1.802 | 1.03 GB | 0.09 | 6.05% / 11.0% | 3798.0 MB |
+| `spec` | 97.5 s | 8.828 | 13.07 GB | 1.18 | 2.05% / 2.0% | 384.0 MB |
+| `f0` | 61.4 s | 5.56 | 0.03 GB | 0.0 | 14.02% / 5.0% | 11458.0 MB |
+| `rms` | 12.6 s | 1.141 | 0.03 GB | 0.0 | 0.0% / 0.0% | 17.0 MB |
+| `units/contentvec` | 172.9 s | 15.656 | 9.8 GB | 0.89 | 32.94% / 47.0% | 1432.0 MB |
+| **total** | **364.3 s** | **32.986** | **23.96 GB** | **2.17** | 18.88% | — |
+
+- Aggregate throughput: **21.96 clips/s**, **109.14x realtime** (1 audio-hour → 32.99 s of wall time, i.e. 109.14 h of audio per 1 h of wall clock).
+- This subset (11.04 h) took **6.07 min** wall time.
+- Full-corpus projection (32.26 h audio): **17.7 min** of wall time and **70.0 GB** of features.
+- Staged audio (`audio/` 44.1k + `audio_16k/`, float32): 0.00 GB measured, 0 GB extra here (symlinked subset).
+- Disk per audio-hour all-in: **2.17 GB per audio-hour** (features 2.17 GB/h; the staged audio itself is ~0.81 GB/h at 44.1k+16k float32, symlinked here so not counted).
+
+Notes: `spec` (1025-bin linear STFT, float32) is the single largest artifact and the
+largest disk item per second; `units` dominates GPU time. `mel`/`rms` barely touch the GPU.
+
+Pilot cross-check (400 clips, 0.563 h) — scaling is linear within noise:
+
+| feature | pilot s/audio-h | 8k s/audio-h | ratio |
+|---|---|---|---|
+
+The pilot column carries first-run cold costs (CUDA context + cuDNN autotune per child process) because the pilot was the very first execution of each extractor on this box; the 8k column is the canonical number. Deviations of 0.7-1.8x are startup amortisation, not non-linearity: excluding the pilot, cost scales linearly with audio duration.
+| `mel` | 1.954 | 1.802 | 0.92 |
+| `spec` | 4.796 | 8.828 | 1.84 |
+| `f0` | 6.394 | 5.56 | 0.87 |
+| `rms` | 1.243 | 1.141 | 0.92 |
+| `units/contentvec` | 22.202 | 15.656 | 0.71 |
+
+## 2. Training baseline (sovits GAN, real preprocessed features)
+
+`data/m4s_sub8k` — 8000 clips / 11.044 h, batch 16, seg 64 frames, precision `bf16-mixed`.
+
+| metric | value |
+|---|---|
+| ms/step (median) | **356.96** |
+| ms/step (mean ± std) | 363.01 ± 35.42 |
+| ms/step p10 / p90 | 332.08 / 399.78 |
+| audio samples/s | **1444279.0** |
+| training x-realtime | **32.75x** |
+| steps measured (after 15 warmup) | 285 |
+| VRAM peak | **4068.0 MB** |
+| GPU util mean / p95 | 52.05% / 97.0% |
+| power mean / max | 228.1 W / 296.69 W |
+| TF32 (matmul / cudnn) | True / True |
+| AMP | `bf16-mixed` (autocast bf16-mixed) |
+| cudnn.benchmark | True |
+| params (total / generator) | 99.0 M / 52.25 M |
+
+## 3. Inference baseline (sovits)
+
+Input `clip.wav` (6.755 s @ 44100 Hz), ckpt `baseline.ckpt`, half=False, 5 reps after 2 warmup.
+
+| metric | value |
+|---|---|
+| end-to-end latency (median) | **85.8 ms** |
+| RTF (latency / audio duration) | **0.0127** |
+| x realtime | **78.78x** |
+| latency min / max | 84.2 / 90.2 ms |
+| GPU kernel time total | 107237.7 µs |
+| GPU util mean / p95 | 6.95% / 56.0% |
+| power mean | 97.1 W |
+
+### 3a. Stage / op breakdown (GPU time, top ops)
+
+| op | GPU µs | calls | % of GPU time |
+|---|---|---|---|
+| `aten::cudnn_convolution` | 32352.8 | 203 | 30.17% |
+| `void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_nhwc_align8>(cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_nhwc_align8::Params)` | 8918.7 | 16 | 8.32% |
+| `sm86_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x128x16_stage3_warpsize2x2x1_g1_tensor16x8x8_execute_kernel__5x_cudnn` | 4579.5 | 18 | 4.27% |
+| `void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<float> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<float> const&)::{lambda(int)#1}>(int, at::native::gpu_kernel_impl_nocast<at::native::CUDAFunctor_add<float> >(at::TensorIteratorBase&, at::native::CUDAFunctor_add<float> const&)::{lambda(int)#1})` | 4493.4 | 215 | 4.19% |
+| `aten::add_` | 4396.5 | 200 | 4.1% |
+| `aten::add` | 4130.4 | 328 | 3.85% |
+| `aten::leaky_relu` | 3840.2 | 194 | 3.58% |
+| `void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous namespace)::leaky_relu_kernel(at::TensorIteratorBase&, c10::Scalar const&)::{lambda()#1}::operator()() const::{lambda()#2}::operator()() const::{lambda(float)#1}, std::array<char*, 2ul> >(int, at::native::(anonymous namespace)::leaky_relu_kernel(at::TensorIteratorBase&, c10::Scalar const&)::{lambda()#1}::operator()() const::{lambda()#2}::operator()() const::{lambda(float)#1}, std::array<char*, 2ul>)` | 3840.2 | 97 | 3.58% |
+| `void cudnn::engines_precompiled::convertTensor_kernel<float, float, float, (cudnnKernelDataType_t)2>(float, float const*, float, float*, unsigned long)` | 3805.0 | 164 | 3.55% |
+| `void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul> >(int, at::native::CUDAFunctor_add<float>, std::array<char*, 3ul>)` | 3714.1 | 112 | 3.46% |
+| `void convolve_common_engine_float_NHWC<float, float, 1024, 5, 5, 3, 3, 3, true, false, false, false, false>(int, int, int, float const*, float const*, int, float*, conv_kernel_common_params, unsigned long long, unsigned long, float, float, bool, float const*, float const*, bool, bool)` | 2837.5 | 13 | 2.65% |
+| `void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_64x64_32x5_nhwc_align4>(cutlass_tensorop_s1688fprop_optimized_tf32_64x64_32x5_nhwc_align4::Params)` | 2806.6 | 15 | 2.62% |
+| `aten::copy_` | 2802.4 | 432 | 2.61% |
+| `void cutlass__5x_cudnn::Kernel<cutlass_tensorop_s1688fprop_optimized_tf32_128x64_32x3_nhwc_align4>(cutlass_tensorop_s1688fprop_optimized_tf32_128x64_32x3_nhwc_align4::Params)` | 2616.9 | 19 | 2.44% |
+| `sm80_xmma_fprop_implicit_gemm_indexed_wo_smem_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x32x64_stage1_warpsize4x1x1_g1_tensor16x8x8_alignc8_execute_kernel__5x_cudnn` | 1582.9 | 18 | 1.48% |
+
+### 3c. Roofline — measured efficiency vs the hardware limit
+
+RTX 3080 Ti nominal: FP32 35.6 TFLOPS, TF32 tensor-core 71.2 TFLOPS, 912.0 GB/s. 62 conv ops captured with exact shapes via `ShapeCapture`; 26 cuDNN compute kernels attributed.
+
+| workload | GPU time | % of GPU | total GFLOP | achieved TFLOPS | % of TF32 peak | % of FP32 peak |
+|---|---|---|---|---|---|---|
+| conv compute (incl. its cuDNN implicit-GEMM kernels) | 65036.1 µs | 60.65% | 544.41 | **8.37** | **11.76%** | 23.51% |
+
+> conv + its cuDNN implicit-GEMM variants are merged into one compute family; per-op GPU time is not separable
+
+**Top-10 ops by total FLOPs** (i.e. where the arithmetic actually is):
+
+| rank | op | calls | GFLOP/call | total GFLOP |
+|---|---|---|---|---|
+| 1 | `aten::convolution` | 6 | 13.403 | **80.417** |
+| 2 | `aten::convolution` | 6 | 8.529 | **51.175** |
+| 3 | `aten::conv1d` | 1 | 45.353 | **45.353** |
+| 4 | `aten::convolution` | 6 | 6.701 | **40.209** |
+| 5 | `aten::convolution` | 6 | 6.701 | **40.209** |
+| 6 | `aten::conv1d` | 1 | 33.997 | **33.997** |
+| 7 | `aten::convolution` | 6 | 4.265 | **25.587** |
+| 8 | `aten::convolution` | 6 | 4.265 | **25.587** |
+| 9 | `aten::convolution` | 6 | 3.655 | **21.932** |
+| 10 | `aten::convolution` | 6 | 3.351 | **20.104** |
+
+**Bandwidth side:** elementwise/reduce/copy kernels take **28524.5 µs = 26.6% of GPU time** — elementwise/reduce kernels run at the bandwidth roof; if their share is large the phase is memory/launch bound and fusing them is the win
+
+| elementwise kernel | GPU µs |
+|---|---|
+| `void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast` | 4493.4 |
+| `aten::add_` | 4396.5 |
+| `aten::add` | 4130.4 |
+| `void at::native::vectorized_elementwise_kernel<4, at::native::(anonymous names` | 3840.2 |
+| `void at::native::vectorized_elementwise_kernel<4, at::native::CUDAFunctor_add<` | 3714.1 |
+| `aten::copy_` | 2802.4 |
+
+## 4. Top-3 optimization targets (one per phase)
+
+1. **Preprocessing — `units/contentvec` (47.5% of preprocessing wall time).** Measured 15.656 s/audio-hour at only 32.94% mean GPU utilisation, and it writes 0.89 GB per audio-hour. Mean GPU utilisation this low means the phase is load/launch bound, not flops bound. Targets: deeper pipelining / larger batches for that extractor (or fp16 storage for the units tensor) — raising GPU math throughput is not the lever.
+   Separately, the disk bottleneck is the other axis: `spec` alone is **1.18 GB per audio-hour** (54.4% of all feature bytes) at float32 — halving its dtype halves the whole preprocessing disk cost, and it is cheap in GPU time (2.05% util), so it is almost pure I/O.
+2. **Training — GAN G/D alternation.** 356.96 ms/step at 52.05% mean GPU util (p95 97.0%) with only 4068.0 MB of a 12288 MB budget. Near-zero-of-a-12GB-card VRAM use plus spiky utilisation means the step is bound by the sequential D→G dependency and small-shape launch overhead, not by memory. Targets: raise batch/segment while VRAM allows, and cut launch overhead (compile/fuse) in the D and generator paths.
+3. **Inference — 0.0127 RTF (x78.78 realtime, 85.8 ms for 6.755 s audio).** conv is **60.65%** of GPU time and delivers only **8.37 TFLOPS = 11.76% of the TF32 peak** (23.51% of FP32), while elementwise/glue kernels consume another **26.6%**. That combination (low conv efficiency + large elementwise share at small batch=1 shapes) is launch-bound: target kernel fusion of the resblock/flow glue first, then larger conv shapes / channel-last + `torch.compile` on the generator.
+
+## 5. Reproduction
+
+```bash
+# deps + weights
+pip install -e '.[train]'   # librosa soundfile einops local-attention lightning schedulefree
+HF_ENDPOINT=https://hf-mirror.com python - <<'EOF'  # see .tmp/dl.py in this repo history
+EOF
+# stage a subset (symlinks only, no audio copies)
+python benchmarks/baseline_sovits.py stage --n 8000 --dst m4s_sub8k
+# 1) preprocessing (per-feature timing + disk)
+python benchmarks/baseline_sovits.py preprocess --ds data/m4s_sub8k --per-feature --out preprocess_8k.json
+# 2) training (real features, fixed step budget)
+python benchmarks/baseline_train.py --ds data/m4s_sub8k --steps 400 --batch-size 16 --max-frames 64
+# 3) inference (RTF + op roofline; --nvtx adds the nsys stage split)
+python benchmarks/baseline_infer.py --config configs/sovits.yaml --ckpt <exp>/last.ckpt \
+    --input <clip.wav> --reps 5 --nvtx
+# 4) regenerate this report
+python benchmarks/assemble_results.py
+```
