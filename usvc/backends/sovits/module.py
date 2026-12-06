@@ -80,8 +80,24 @@ class SoVITSModule(BaseGANModule):
 
     def forward_generator(self, batch: SVCBatch):
         # net_g 每步仅 forward 一次，输出共享给 D loss（detach）与 G loss（so-vits train.py 原样）
+        self._fill_online(batch)
         return self.generator(batch.units, batch.f0, batch.mel, batch.wav, batch.spk_id,
                               frame_len=batch.frame_len, vol=batch.rms, uv=batch.uv)
+
+    def _fill_online(self, batch):
+        # Phase-1 online layout: the posterior spec lives in batch.mel ([B,C,T] linear
+        # magnitude, nvSTFT grid); compute it on-GPU from the wav batch when the
+        # packed dataset no longer stores it. Interior frames bit-match the offline
+        # SpecExtractor; training quality is gated by the loss-curve comparison.
+        if batch.mel is None and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            n_fft = self._mel_args[0] if hasattr(self, "_mel_args") else 2048
+            fill_online(batch, self.cfg,
+                        spec={"n_fft": n_fft, "win_length": n_fft},
+                        rms_win=512, channels_first=True)
+        elif batch.rms is None and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg, rms_win=512, channels_first=True)
 
     def generator_loss(self, batch: SVCBatch, out=None):
         # 必须严格交替：forward_generator → D fwd/bwd/step → 本方法 fwd → bwd/step
