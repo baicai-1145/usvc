@@ -1,0 +1,70 @@
+{
+ "infer": {
+  "reflow_vae": {
+   "backend": "reflow_vae",
+   "ckpt": "task16_reflow_vae.ckpt",
+   "input": "2001_11.flac",
+   "input_dur_s": 4.957,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "reflow_vae",
+   "half": false,
+   "reps": 3,
+   "warmup": 1,
+   "ms_total_median": 46.4,
+   "ms_total_min": 46.1,
+   "ms_total_max": 46.7,
+   "rtf": 0.0093,
+   "x_realtime": 106.96,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 41069.1,
+    "conv_pct_of_gpu": 59.57,
+    "conv_total_gflops": 276.93,
+    "conv_achieved_tflops": 6.74,
+    "conv_pct_of_tf32_peak": 9.47,
+    "elementwise_us": 17863.5,
+    "elementwise_pct": 25.91,
+    "total_gpu_us": 68938.7,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 14628.5,
+      "pct": 21.22
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8832.8,
+      "pct": 12.81
+     },
+     {
+      "kernel": "sm86_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x128x16_stage3_",
+      "us": 3408.3,
+      "pct": 4.94
+     },
+     {
+      "kernel": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      "us": 3325.2,
+      "pct": 4.82
+     },
+     {
+      "kernel": "void cudnn::engines_precompiled::convertTensor_kernel<float, float, float, (cudnnKernelDat",
+      "us": 2985.1,
+      "pct": 4.33
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 195,
+    "gpu_util_mean": 2.98,
+    "gpu_util_p50": 0.0,
+    "gpu_util_p95": 7.0,
+    "mem_util_mean": 1.31,
+    "power_w_mean": 133.7,
+    "power_w_max": 141.12,
+    "mem_used_mb_max": 1304.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_reflow_vae.txt"
+  }
+ }
+}

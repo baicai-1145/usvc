@@ -254,7 +254,7 @@ class InferenceEngine:
                 from .reflow_enhancer import ReflowEnhancer
                 self.reflow_enhancer = ReflowEnhancer(
                     reflow_ckpt, reflow_config, vocoder_dir, device=device,
-                    sr=self.sr, hop=self.hop)
+                    sr=self.sr, hop=self.hop, half=half)
                 # reflow ODE 不编译, 但共享 vocoder 同样受益于 forward_cl + reduce-overhead
                 if compile_graph and hasattr(self.reflow_enhancer.vocoder, "generator"):
                     self._try_compile(self.reflow_enhancer.vocoder, "generator",

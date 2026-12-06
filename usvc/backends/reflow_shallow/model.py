@@ -19,10 +19,12 @@ __all__ = ["ReflowShallowModel"]
 
 class ReflowShallowModel(nn.Module):
     def __init__(self, out_dims=128, n_layers=6, n_chans=768, n_units=768,
-                 n_spk=1, n_hidden=256):
+                 n_spk=1, n_hidden=256, infer_cuda_graph=False, infer_solver="euler"):
         super().__init__()
         self.out_dims = out_dims
         self.n_spk = n_spk
+        self.infer_cuda_graph = bool(infer_cuda_graph)
+        self.infer_solver = str(infer_solver)
         self.unit_embed = nn.Linear(n_units, n_hidden)
         self.f0_embed = nn.Linear(1, n_hidden)
         self.volume_embed = nn.Linear(1, n_hidden)
@@ -107,7 +109,8 @@ class ReflowShallowModel(nn.Module):
         with torch.no_grad():
             mel = self.reflow_model(condition=cond, gt_spec=sovits_mel, infer=True,
                                     infer_step=infer_step, method=method,
-                                    t_start=t_start, use_tqdm=False)
+                                    t_start=t_start, use_tqdm=False,
+                                    use_cuda_graph=self.infer_cuda_graph)
         return mel
 
     def load_ddsp6_reflow(self, ckpt_path):

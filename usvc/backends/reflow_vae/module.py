@@ -35,6 +35,8 @@ class ReflowVAEModule(BaseSVCModule):
             back_bone=opts.get("back_bone", "lynxnet"),
             use_attention=opts.get("use_attention", True),
             t_start=opts.get("t_start", 0.0),
+            infer_cuda_graph=opts.get("infer_cuda_graph", False),
+            infer_solver=opts.get("infer_solver", "euler"),
         )
         if opts.get("triton_dwconv", False):
             for layer in self.model.modules():
@@ -56,4 +58,5 @@ class ReflowVAEModule(BaseSVCModule):
                 units, f0, volume, spk_id, aug_shift=aug_shift,
                 frame_len=batch.frame_len,
                 infer_step=steps if steps is not None else 10,
+                method=self.model.infer_solver,
             )
