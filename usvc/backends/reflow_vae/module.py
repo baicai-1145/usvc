@@ -36,6 +36,10 @@ class ReflowVAEModule(BaseSVCModule):
             use_attention=opts.get("use_attention", True),
             t_start=opts.get("t_start", 0.0),
         )
+        if opts.get("triton_dwconv", False):
+            for layer in self.model.modules():
+                if hasattr(layer, "_use_triton_dwconv"):
+                    layer._use_triton_dwconv = True
 
     def forward_loss(self, batch: SVCBatch):
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)
