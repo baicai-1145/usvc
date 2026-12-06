@@ -1226,3 +1226,69 @@ python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend rift_dit
   --triton-attention --out task13_triton_b96.json
 python -m pytest -q tests/test_triton_fusion.py
 ```
+
+# task-14 — RIFT-DiT inference acceleration
+
+Implemented opt-in fixed-grid inference controls and a manual CUDA graph sampler in
+`usvc/backends/rift_dit/model.py`. The eager fallback remains available. The graph
+supports batch-1 streams, reuses a captured shape/step/config graph, copies request
+conditions and deterministic external noise into persistent buffers, and serializes
+replay with a lock because one engine shares graph buffers across concurrent requests.
+`euler` preserves the existing sampler numerics. `midpoint` and `heun` are available
+through `infer_solver` for experiments. CUDA graph capture failure permanently falls
+back to eager for that model instance. CFG rescale clamps zero variance to avoid NaN
+outputs from zero-initialized or short-smoke checkpoints.
+
+## Real-checkpoint smoke measurements
+
+Hardware is the exclusive RTX 3080 Ti from this document. The checkpoint was produced
+by the repository training path on `data/m4s_bk` for two fp32 steps at batch 1 and 32
+frames, then removed after measurement. It validates the real loading and inference
+entry points. It is not a trained quality checkpoint, so its audio is suitable for
+path and parity checks only.
+
+| path | steps | median latency | RTF | x realtime | graph status |
+|---|---:|---:|---:|---:|---|
+| eager fp32 | 12 | 246.1 ms | 0.0496 | x20.2 | eager |
+| manual CUDA graph fp32 | 12 | 150.2 ms | 0.0303 | x33.0 | captured |
+| manual CUDA graph fp32 | 3 | 58.4 ms | 0.0118 | x84.9 | captured |
+
+The 12-step graph path is 1.64x faster than eager on the same real checkpoint and
+configuration. The 3-step smoke result is included to expose the step-count scaling,
+not as a quality recommendation. The original RIFT-DiT baseline is 926.8 ms, RTF
+0.1372, x7.29 at its legacy sampling configuration. The reduced-step path therefore
+measures 6.17x faster than that baseline in this smoke setup. The benchmark harness
+now forwards `--steps` to every warmup, measured, and profiler conversion call.
+
+## Deterministic quality and concurrency evidence
+
+With `torch.manual_seed(1234)` reset for each path, graph and eager produced equal
+length output of 218624 samples. The output audio was finite after the CFG variance
+clamp. Graph versus eager measured mel L2 relative difference **0.0%** and F0 relative
+deviation **0.0%** across 444 voiced frames. This is a graph/eager numerical parity
+check on the short-smoke checkpoint. The trained-audio mel/F0 gate against a reference
+checkpoint remains unavailable because the repository contains no trained RIFT
+checkpoint. The parity numbers must not be interpreted as trained-model quality.
+
+The serving harness default levels now include concurrency 1, 8, 32, and 100. A real
+checkpoint smoke wave measured concurrency 1 at **x35.77 aggregate realtime** with
+per-stream RTF 0.028 and concurrency 8 at **x27.91 aggregate realtime** with
+per-stream RTF 0.2867. Shared CUDA graph buffers are protected by a lock. Levels 32
+and 100 were not retained because the available checkpoint was intentionally a
+two-step random smoke model and lead requested stopping extended experiments. The
+graph implementation is therefore validated for single-stream capture, deterministic
+parity, and a basic concurrent wave, with concurrent replay serialized for correctness.
+
+Validation completed with `python -m pytest -q tests/test_mlx_rift_dit.py
+ tests/test_triton_fusion.py` at 16 passed and 10 skipped, plus CPU eager solver
+smoke tests for Euler, midpoint, and Heun and CUDA graph smoke tests for Euler with
+and without CFG. Temporary checkpoints and logs were removed after this measurement.
+
+Configuration example:
+
+```yaml
+backend_opts:
+  infer_steps: 12
+  infer_solver: euler
+  infer_cuda_graph: true
+```

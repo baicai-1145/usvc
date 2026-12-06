@@ -56,6 +56,9 @@ backend_opts:
                                    #       切换为 hubertsoft 时需同时设 units_kind: hubertsoft 并把此项改 256
   drop_spk_prob: 0.0               # 原项目微调默认 0.0 (底模已学 CFG 无条件分支, 微调时关闭)
   eval_sample_steps: 50            # [可调] 验证采样步数
+  infer_steps: 12                   # fixed-grid Euler inference steps (quality/speed knob)
+  infer_solver: euler               # euler preserves training-reference numerics
+  infer_cuda_graph: true            # manual graph for batch-1; capture failure falls back eager
   # ---- 推理 CFG (classifier-free guidance, RIFT-SVC 默认值) ----
   ds_cfg_strength: 0.2             # [可调] 内容(units) CFG 强度 (原项目默认 0.2)
   spk_cfg_strength: 0.8            # [可调] 说话人 CFG 强度 (原项目默认 0.8)
