@@ -44,8 +44,24 @@ class ResBlock1(torch.nn.Module):
         self.convs2 = nn.ModuleList(weight_norm(Conv1d(channels, channels, kernel_size, 1, dilation=1,
                                                        padding=get_padding(kernel_size, 1))) for _ in range(3)); self.convs2.apply(init_weights)
     def forward(self, x):
+        if getattr(self, "_use_fused", False) and not torch.is_grad_enabled():
+            return self.forward_fused(x)
         for c1, c2 in zip(self.convs1, self.convs2):
             x = c2(F.leaky_relu(c1(F.leaky_relu(x, LRELU_SLOPE)), LRELU_SLOPE)) + x
+        return x
+    def forward_fused(self, x):
+        """Triton fused conv1d+leaky+residual 推理路径（task-20，仅 memory-bound 小 channel
+        stage 占优时由路由表启用；权重冻结后 weight_norm 已 remove）。数学与 forward 差异
+        仅 conv GEMM 累加顺序（ULP 级），leaky/residual 逐元素单舍入链逐位一致。"""
+        from ..._triton.fused_conv1d import conv1d_fused
+        x = x.contiguous()
+        for c1, c2 in zip(self.convs1, self.convs2):
+            d1, p1 = c1.dilation[0], c1.padding[0]
+            p2 = c2.padding[0]
+            w1t = c1.weight.contiguous()
+            w2t = c2.weight.contiguous()
+            b = conv1d_fused(x, w1t, d1, p1, leaky_in=True, bias=c1.bias)
+            x = conv1d_fused(b, w2t, 1, p2, leaky_in=True, residual=x, bias=c2.bias)
         return x
     def forward_cl(self, x):  # channels_last 版（x: [B,C,1,T] CL，等价于 forward）
         for c1, c2 in zip(self.convs1, self.convs2):
@@ -124,6 +140,8 @@ class Generator(torch.nn.Module):
             self.noise_convs = nn.ModuleList()
         self.conv_pre = weight_norm(Conv1d(h.num_mels, h.upsample_initial_channel, 7, 1, padding=3))
         self._use_cl = False  # engine 推理时置 True 走 forward_cl
+        self._use_fused = False  # task-20: Triton fused conv1d resblock 推理路径（C<=128 stage）
+        self._fused_max_ch = 128  # 路由：实测 C<=128 时 fused conv 占优；C=256+ 回退 cudnn
         resblock = ResBlock1 if h.resblock == '1' else ResBlock2
         self.ups = nn.ModuleList(); self.resblocks = nn.ModuleList()
         ch = h.upsample_initial_channel
@@ -150,7 +168,15 @@ class Generator(torch.nn.Module):
         rad += F.pad(rad_acc[:, :-1, :], (0, 0, 1, 0))
         return torch.sin(2 * math.pi * rad.reshape(f0.shape[0], 1, -1))
     def forward(self, x, f0):
-        return self.forward_cl(x, f0) if self._use_cl else self._forward(x, f0, cl=False)
+        if self._use_cl:
+            return self.forward_cl(x, f0)
+        # fused 路由（task-20）：仅推理态 + C<=_fused_max_ch 的 resblock 启用，每次调用
+        # 按当前 flag 重算（关闭时须回落 eager，不能残留旧状态）
+        use = getattr(self, "_use_fused", False) and not torch.is_grad_enabled()
+        for rb in self.resblocks:
+            ch = rb.convs1[0].in_channels if hasattr(rb, "convs1") else rb.convs[0].in_channels
+            rb._use_fused = bool(use) and ch <= self._fused_max_ch and hasattr(rb, "forward_fused")
+        return self._forward(x, f0, cl=False)
     def forward_cl(self, x, f0):  # channels_last 版（x: [B,M,1,T] CL，等价于 forward）
         return self._forward(x, f0, cl=True)[:, :, 0, :]  # [B,1,T]（view，无拷贝）
     def _forward(self, x, f0, cl=False):

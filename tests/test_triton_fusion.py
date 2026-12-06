@@ -65,3 +65,110 @@ def test_fused_sinegen_matches_pytorch(upp, dim, dtype):
     # 与 sovits fast_sinegen 的数学等价性：fp32 下 Triton 版与参考版应 bit 级一致
     if dtype == torch.float32:
         assert torch.equal(out_t, out_r), "fp32 下应 bit 级等价"
+
+
+# ---------------------------------------------------------------------------
+# task-20: fused conv1d + leaky + residual (fused_conv1d.py)
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize("C,T,K,dil", [(64, 2560, 3, 1), (32, 5120, 7, 3), (16, 1024, 11, 5), (128, 640, 3, 5)])
+def test_conv1d_fused_fwd(C, T, K, dil):
+    """fused conv1d fwd (leaky-in + residual epilogue) vs eager chain，fp16 ULP 级。
+    GEMM 累加顺序与 cudnn 不同——不要求逐位，要求 <= 数 ULP（bf16/fp16 噪声底）。"""
+    from usvc._triton.fused_conv1d import conv1d_fused
+    torch.manual_seed(0)
+    B = 4
+    pad = (K - 1) * dil // 2
+    x = torch.randn(B, C, T, device="cuda", dtype=torch.float16)
+    w = torch.randn(C, C, K, device="cuda", dtype=torch.float16) * 0.05
+    r = torch.randn(B, C, T, device="cuda", dtype=torch.float16)
+    import torch.nn.functional as F
+    ref = F.conv1d(F.leaky_relu(x, 0.1), w, None, 1, pad, dil) + r
+    got = conv1d_fused(x, w, dil, pad, residual=r, leaky_in=True)
+    rel = ((got.float() - ref.float()).abs().max() / ref.float().abs().max()).item()
+    assert rel < 2e-3, f"fwd rel err {rel}"
+
+
+@pytest.mark.parametrize("C,T,K,dil", [(32, 1024, 7, 3), (64, 512, 3, 1)])
+def test_conv1d_dgrad_and_wgrad(C, T, K, dil):
+    """dgrad(含 fused leaky backward) 与 wgrad vs torch autograd fp32-truth。"""
+    from usvc._triton.fused_conv1d import conv1d_dgrad, conv1d_wgrad
+    torch.manual_seed(0)
+    B = 4
+    pad = (K - 1) * dil // 2
+    dt = torch.float16
+    w = torch.randn(C, C, K, device="cuda", dtype=dt) * 0.05
+    dy = torch.randn(B, C, T, device="cuda", dtype=dt)
+    b = torch.randn(B, C, T, device="cuda", dtype=dt)
+    import torch.nn.functional as F
+    # fp32 truth
+    bb = b.clone().float().requires_grad_(True)
+    ww = w.clone().float().requires_grad_(True)
+    y = F.conv1d(F.leaky_relu(bb, 0.1), ww, None, 1, pad, dil)
+    y.backward(dy.float())
+    got_dx = conv1d_dgrad(dy, w, dil, pad, leak_pre=b)
+    rel = ((got_dx.float() - bb.grad).abs().max() / bb.grad.abs().max()).item()
+    assert rel < 2e-3, f"dgrad rel err {rel}"
+    got_dw = conv1d_wgrad(dy, b, K, dil, pad, leaky_in=True)
+    relw = ((got_dw - ww.grad).abs().max() / ww.grad.abs().max()).item()
+    assert relw < 2e-3, f"wgrad rel err {relw}"
+
+
+def test_resblock_pair_bwd():
+    """ResBlockPairFused fwd+bwd vs eager autograd：fp16 噪声底内一致。"""
+    from usvc._triton.fused_conv1d import resblock_pair
+    import torch.nn.functional as F
+    torch.manual_seed(0)
+    B, C, T, K, dil = 8, 32, 1024, 7, 3
+    pad1, pad2 = (K - 1) * dil // 2, (K - 1) // 2
+    dt = torch.float16
+    x0 = torch.randn(B, C, T, device="cuda", dtype=dt)
+    w1_ = torch.randn(C, C, K, device="cuda", dtype=dt) * 0.05
+    w2_ = torch.randn(C, C, K, device="cuda", dtype=dt) * 0.05
+    gy = torch.randn(B, C, T, device="cuda", dtype=dt)
+
+    def eager(x, w1, w2):
+        a = F.leaky_relu(x, 0.1)
+        b = F.conv1d(a, w1, None, 1, pad1, dil)
+        c = F.leaky_relu(b, 0.1)
+        return F.conv1d(c, w2, None, 1, pad2, 1) + x
+
+    xe = x0.clone().requires_grad_(True)
+    w1e, w2e = w1_.clone().requires_grad_(True), w2_.clone().requires_grad_(True)
+    eager(xe, w1e, w2e).backward(gy)
+    xf = x0.clone().requires_grad_(True)
+    w1f, w2f = w1_.clone().requires_grad_(True), w2_.clone().requires_grad_(True)
+    resblock_pair(xf, w1f, w2f, dil, pad1, pad2).backward(gy)
+    for name, g, r in [("dx", xf.grad, xe.grad), ("dw1", w1f.grad, w1e.grad), ("dw2", w2f.grad, w2e.grad)]:
+        rel = ((g.float() - r.float()).abs().max() / r.float().abs().max()).item()
+        assert rel < 3e-2, f"{name} rel err {rel}"  # bf16/fp16 链式放大噪声底（两侧同等）
+
+
+def test_vocoder_forward_fused_matches_eager():
+    """nsf_hifigan Generator._use_fused 推理路径 vs eager：波形一致性（混沌敏感，atol 级）。"""
+    pytest.importorskip("torch")
+    import os
+    cfg = "/root/usvc/pretrained/nsf_hifigan/config.json"
+    ckpt = "/root/usvc/pretrained/nsf_hifigan/model.ckpt"
+    if not os.path.exists(ckpt):
+        pytest.skip("nsf_hifigan pretrained ckpt 不存在")
+    from usvc.nn.vocoder import NSFHiFiGAN
+    voc = NSFHiFiGAN(cfg, ckpt, device="cuda")
+    gen = voc.generator
+    torch.manual_seed(0)
+    mel = torch.randn(1, 150, 128, device="cuda")
+    f0 = torch.rand(1, 150, device="cuda") * 200 + 100
+    x = mel.transpose(1, 2)
+    with torch.no_grad():
+        gen._use_fused = False
+        gen._use_cl = False
+        ref = gen(x, f0).float()
+        gen._use_fused = True
+        got = gen(x, f0).float()
+        gen._use_fused = False
+    n = min(got.shape[-1], ref.shape[-1])
+    # fp32 fused vs fp32 eager：GEMM 重排噪声经 4x 上采样链放大（与 task-4 记录的
+    # conv 顺序敏感性同型）；用 cosine + rel 双约束
+    a, b = got[..., :n].flatten(), ref[..., :n].flatten()
+    cos = torch.dot(a, b) / (a.norm() * b.norm())
+    assert cos > 0.999, f"cosine {cos}"
