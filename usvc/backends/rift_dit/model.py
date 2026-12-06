@@ -18,6 +18,8 @@ from x_transformers.x_transformers import RotaryEmbedding, apply_rotary_pos_emb
 
 from ...nn.normalization import MelNormalizer
 from ...train.objective import FlowMatchingObjective
+from ..._triton import _HAS_TRITON
+from ..._triton import fused_attention as _fused_attention
 
 __all__ = ["RIFTDiTModel", "DiT", "CondEmbedding", "InputEmbedding", "TimestepEmbedding"]
 
@@ -100,8 +102,30 @@ class ConvMLP(nn.Module):
         return self.mlp_out(self.dropout(self.activation(self.mlp_proj(self.norm(self.dwconv(x.transpose(1, 2)).transpose(1, 2))))))
 
 
+class _TritonAttentionFunction(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, q, k, v, scale, mask):
+        ctx.save_for_backward(q, k, v, mask)
+        ctx.scale = scale
+        return _fused_attention.attention(q, k, v, scale, attn_mask=mask if mask.numel() else None)
+
+    @staticmethod
+    def backward(ctx, grad_out):
+        q, k, v, mask = ctx.saved_tensors
+        with torch.enable_grad():
+            q_ = q.detach().requires_grad_(True)
+            k_ = k.detach().requires_grad_(True)
+            v_ = v.detach().to(q.dtype).requires_grad_(True)
+            attn_mask = None if mask.numel() == 0 else mask[:, None, None, :]
+            out = F.scaled_dot_product_attention(
+                q_, k_, v_, attn_mask=attn_mask, dropout_p=0.0,
+                is_causal=False, scale=ctx.scale)
+            grads = torch.autograd.grad(out, (q_, k_, v_), grad_out)
+        return grads[0], grads[1], grads[2].to(v.dtype), None, None
+
+
 class Attention(nn.Module):
-    def __init__(self, dim, head_dim=64, dropout=0.0):
+    def __init__(self, dim, head_dim=64, dropout=0.0, triton_attention=False):
         if not hasattr(F, "scaled_dot_product_attention"):
             raise ImportError("Attention requires PyTorch 2.0, to use it, please upgrade PyTorch to 2.0.")
         super().__init__()
@@ -111,6 +135,8 @@ class Attention(nn.Module):
         self.num_heads = int(dim // head_dim)
         self.inner_dim = dim
         self.dropout = dropout
+        self.triton_attention = bool(triton_attention)
+        self._triton_attention_failed = False
         self.scale = 1 / dim
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
@@ -133,9 +159,20 @@ class Attention(nn.Module):
         query = self.norm_q(query)
         key = self.norm_k(key)
         attn_mask = None
-        if mask is not None:
-            attn_mask = rearrange(mask, 'b n -> b 1 1 n').expand(x.shape[0], self.num_heads, query.shape[-2], key.shape[-2])
-        x = F.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=self.scale)
+        if self.triton_attention and not self._triton_attention_failed and _HAS_TRITON and x.is_cuda:
+            mask_for_kernel = mask if mask is not None else x.new_empty((0,), dtype=torch.bool)
+            try:
+                x = _TritonAttentionFunction.apply(query, key, value, self.scale, mask_for_kernel)
+            except Exception as exc:
+                self._triton_attention_failed = True
+                print(f"[triton_attention] disabled after runtime failure: {type(exc).__name__}: {str(exc)[:160]}")
+                if mask is not None:
+                    attn_mask = rearrange(mask, 'b n -> b 1 1 n').expand(x.shape[0], self.num_heads, query.shape[-2], key.shape[-2])
+                x = F.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=self.scale)
+        else:
+            if mask is not None:
+                attn_mask = rearrange(mask, 'b n -> b 1 1 n').expand(x.shape[0], self.num_heads, query.shape[-2], key.shape[-2])
+            x = F.scaled_dot_product_attention(query, key, value, attn_mask=attn_mask, dropout_p=0.0, is_causal=False, scale=self.scale)
         x = x.transpose(1, 2).reshape(x.shape[0], -1, self.num_heads * self.head_dim).to(query.dtype)
         x = self.attn_dropout(self.attn_out(x))
         if mask is not None:
@@ -144,10 +181,10 @@ class Attention(nn.Module):
 
 
 class DiTBlock(nn.Module):
-    def __init__(self, dim, head_dim, ff_mult=4, dropout=0.0, kernel_size=31):
+    def __init__(self, dim, head_dim, ff_mult=4, dropout=0.0, kernel_size=31, triton_attention=False):
         super().__init__()
         self.attn_norm = AdaLayerNormZero(dim)
-        self.attn = Attention(dim, head_dim=head_dim, dropout=dropout)
+        self.attn = Attention(dim, head_dim=head_dim, dropout=dropout, triton_attention=triton_attention)
         self.mlp_norm = nn.LayerNorm(dim, elementwise_affine=False, eps=1e-6)
         self.mlp = ConvMLP(dim=dim, mult=ff_mult, dropout=dropout, kernel_size=kernel_size)
 
@@ -218,7 +255,7 @@ class InputEmbedding(nn.Module):
 
 class DiT(nn.Module):
     def __init__(self, dim, depth, head_dim=64, dropout=0.0, ff_mult=4, n_mel_channels=128,
-                 num_speaker=1, cvec_dim=768, kernel_size=31, zero_null_spk=False, init_std=1):
+                 num_speaker=1, cvec_dim=768, kernel_size=31, triton_attention=False, zero_null_spk=False, init_std=1):
         super().__init__()
         self.num_speaker = num_speaker
         self.spk_embed = nn.Embedding(num_speaker, dim)
@@ -229,7 +266,7 @@ class DiT(nn.Module):
         self.rotary_embed = RotaryEmbedding(head_dim)
         self.dim = dim
         self.depth = depth
-        self.transformer_blocks = nn.ModuleList(DiTBlock(dim, head_dim, ff_mult, dropout, kernel_size) for _ in range(depth))
+        self.transformer_blocks = nn.ModuleList(DiTBlock(dim, head_dim, ff_mult, dropout, kernel_size, triton_attention) for _ in range(depth))
         self.norm_out = AdaLayerNormZero_Final(dim)
         self.output = nn.Linear(dim, n_mel_channels)
         self.init_std = init_std
@@ -311,12 +348,12 @@ class RIFTDiTModel(nn.Module):
 
     def __init__(self, dim=512, depth=8, head_dim=64, dropout=0.0, ff_mult=4,
                  n_mel_channels=128, num_speaker=1, cvec_dim=768, kernel_size=31,
-                 zero_null_spk=False, init_std=1, time_schedule="lognorm", loss_type="l2"):
+                 zero_null_spk=False, init_std=1, time_schedule="lognorm", loss_type="l2", triton_attention=False):
         super().__init__()
         self.transformer = DiT(dim=dim, depth=depth, head_dim=head_dim, dropout=dropout,
                                ff_mult=ff_mult, n_mel_channels=n_mel_channels, num_speaker=num_speaker,
                                cvec_dim=cvec_dim, kernel_size=kernel_size, zero_null_spk=zero_null_spk,
-                               init_std=init_std)
+                               triton_attention=triton_attention, init_std=init_std)
         self.normalizer = MelNormalizer(spec_min=-12, spec_max=2)
         self.objective = FlowMatchingObjective(self.normalizer, time_schedule=time_schedule, loss_type=loss_type)
         self.n_mel_channels = n_mel_channels

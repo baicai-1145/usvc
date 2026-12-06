@@ -25,6 +25,7 @@ class RIFTModule(BaseSVCModule):
             zero_null_spk=opts.get("zero_null_spk", True),
             time_schedule=opts.get("time_schedule", "lognorm"),
             loss_type=opts.get("loss_type", "l2"),
+            triton_attention=opts.get("triton_attention", False),
         )
         self.drop_spk_prob = opts.get("drop_spk_prob", 0.0)
         self.eval_sample_steps = opts.get("eval_sample_steps", 50)
