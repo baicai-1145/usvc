@@ -1,0 +1,20 @@
+{
+ "batch": 4,
+ "frames": 768,
+ "graph": true,
+ "ms_per_step_median": 120.21,
+ "ms_per_step_mean": 120.12,
+ "ms_per_step_std": 0.26,
+ "step_per_s": 8.325,
+ "samples_per_s": 13094409.5,
+ "vram_peak_mb": 4019.0,
+ "vram_nvsmi_peak_mb": 6724.0,
+ "vram_pct": 56.6,
+ "gpu_util_mean": 16.0,
+ "gpu_util_p95": 85.0,
+ "steps_measured": 5,
+ "wall_s": 23.1,
+ "graph_active": true,
+ "graph_failed": false,
+ "tag": "b4f768-graph"
+}

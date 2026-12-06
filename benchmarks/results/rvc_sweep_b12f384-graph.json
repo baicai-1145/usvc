@@ -1,0 +1,20 @@
+{
+ "batch": 12,
+ "frames": 384,
+ "graph": true,
+ "ms_per_step_median": 194.23,
+ "ms_per_step_mean": 194.18,
+ "ms_per_step_std": 0.16,
+ "step_per_s": 5.15,
+ "samples_per_s": 12149921.2,
+ "vram_peak_mb": 5357.0,
+ "vram_nvsmi_peak_mb": 8020.0,
+ "vram_pct": 67.5,
+ "gpu_util_mean": 23.35,
+ "gpu_util_p95": 100.0,
+ "steps_measured": 5,
+ "wall_s": 25.9,
+ "graph_active": true,
+ "graph_failed": false,
+ "tag": "b12f384-graph"
+}

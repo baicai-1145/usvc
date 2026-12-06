@@ -18,8 +18,11 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/rvc           # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 32                     # [可调] 原项目默认 4-8 (保守); A10G 24GB 可开 32 (完整GAN 10.4GB)
-max_frames: 64                     # [可调] 训练片段长度(帧), 需 > segment_size
+batch_size: 16                     # [可调] task-7 吞吐顶点 b16f512 (16.5M samples/s @88% VRAM)
+                                   #   小batch/高frames 赢的结构性原因: decoder 计算被 segment_size=20 锁死只随 batch 涨,
+                                   #   encoder/flow/posterior 按 batch×frames 线性但相对 decoder 是小头 → frames 几乎免费,
+                                   #   即使 f512 在 m4s 上有 22% padding 浪费后 effective 吞吐仍最高。VRAM 饱和对照见 RESULTS.md
+max_frames: 512                    # [可调] 训练片段长度(帧), 需 > segment_size
 num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
 max_steps: 500000                  # [可调] 总训练步数
 val_interval: 2000                 # [可调] 验证间隔(步)
@@ -47,6 +50,8 @@ backend_opts:
   num_speaker: 1                   # [可调] 说话人数 (= spk_embed_dim, 原项目 1 人多用 200)
   segment_size: 20                 # [可调] 训练片段(帧), 原项目 segment_size//hop; 必须 < max_frames
   use_spectral_norm: false         # [可调] 判别器 spectral norm (原项目默认 false)
+  cuda_graph_step: true            # task-7 默认开启: 全步 CUDA graph 捕获 (数学等价 kernel 重放,
+                                   #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
 
   # RVC 采样率 (影响 mel 配置, 通常不改)
   sr: 48000                        # [可调] 采样率: 32000 | 40000 | 48000

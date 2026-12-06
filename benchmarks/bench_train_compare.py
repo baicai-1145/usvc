@@ -20,7 +20,8 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
-def run_train(ds: str, steps: int, batch_size: int, max_frames: int, out_path: str, backend_opts=None):
+def run_train(ds: str, steps: int, batch_size: int, max_frames: int, out_path: str, backend_opts=None,
+              config: str = "sovits.yaml"):
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
 
@@ -37,7 +38,7 @@ def run_train(ds: str, steps: int, batch_size: int, max_frames: int, out_path: s
     from usvc.train.dataset import svc_collate
 
     REPO = Path(__file__).resolve().parents[1]
-    cfg = TrainConfig.from_yaml(REPO / "configs" / "sovits.yaml")
+    cfg = TrainConfig.from_yaml(REPO / "configs" / config)
     cfg.dataset_dir = ds
     cfg.batch_size = batch_size
     cfg.max_frames = max_frames
@@ -154,8 +155,9 @@ def main():
     pr.add_argument("--batch-size", type=int, default=16)
     pr.add_argument("--max-frames", type=int, default=64)
     pr.add_argument("--backend-opts", default=None)
+    pr.add_argument("--config", default="sovits.yaml")
     import json as _json
-    pr.set_defaults(func=lambda a: run_train(a.ds, a.steps, a.batch_size, a.max_frames, a.out, backend_opts=_json.loads(a.backend_opts) if a.backend_opts else None))
+    pr.set_defaults(func=lambda a: run_train(a.ds, a.steps, a.batch_size, a.max_frames, a.out, backend_opts=_json.loads(a.backend_opts) if a.backend_opts else None, config=a.config))
     pc = sub.add_parser("compare")
     pc.add_argument("--packed", required=True)
     pc.add_argument("--reference", required=True)

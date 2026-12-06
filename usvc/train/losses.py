@@ -79,7 +79,9 @@ def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=Fa
     if use_lf0 and isinstance(out.get("pred_lf0"), torch.Tensor):
         loss_lf0 = F.mse_loss(out["pred_lf0"], out["lf0"]); sub["g/lf0"] = it(loss_lf0)
     else:
-        loss_lf0 = torch.tensor(0.0, device=wave_gen.device)
+        # torch.zeros(()) not torch.tensor(0.0): the latter is a host->device copy
+        # of an unpinned CPU scalar, illegal inside CUDA graph capture (rvc use_lf0=False path)
+        loss_lf0 = torch.zeros((), device=wave_gen.device)
         if use_lf0: sub["g/lf0"] = it(loss_lf0)
     return loss_gen + loss_fm + c_mel * loss_mel + c_kl * loss_kl + loss_lf0, sub
 

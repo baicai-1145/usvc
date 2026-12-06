@@ -106,13 +106,14 @@ class RVCModule(BaseGANModule):
             out = self.forward_generator(batch)
         return gan_g_loss(self.discriminator, out, batch, self._mel_args, self.c_mel,
                           self.c_kl, self._hop, mel_clip_val=self._mel_clip_val,
-                          mel_eps=self._mel_eps)
+                          mel_eps=self._mel_eps, defer_items=getattr(self, "_defer_items", False))
 
     def discriminator_loss(self, batch: SVCBatch, out=None):
         if out is None:
             with torch.no_grad():
                 out = self.forward_generator(batch)
-        return gan_d_loss(self.discriminator, out, batch, self._hop)
+        return gan_d_loss(self.discriminator, out, batch, self._hop,
+                          defer_items=getattr(self, "_defer_items", False))
 
     def sample(self, batch: SVCBatch):
         units, pitch_token, pitchf, spec, wave, spk_id = self._prepare_inputs(batch)

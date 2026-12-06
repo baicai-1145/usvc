@@ -29,10 +29,10 @@ class RVCDataset(BaseDirDataset):
         f0 = self._pt_or_pack(self._f0_dir / spk / stem, "f0", self.feature_hashes.get("f0", ""), spk, base)
         spec_path = self._spec_dir / spk / stem
         spec = self._pt_or_pack(spec_path, "spec", self.feature_hashes.get("spec", ""), spk, base) \
-            if self._feat_avail("spec", spk, stem, spec_path) else None
+            if self._feat_avail("spec", spk, base, spec_path) else None
         rms_path = self._rms_dir / spk / stem
         rms = self._pt_or_pack(rms_path, "rms", self.feature_hashes.get("rms", ""), spk, base) \
-            if self._feat_avail("rms", spk, stem, rms_path) else None
+            if self._feat_avail("rms", spk, base, rms_path) else None
         wav = None
         wav_path = self._audio_dir / spk / (fn.rsplit(".", 1)[0] + ".wav")
         from ...io.pack_read import load_wav, packed_available, get_reader, _FLAC_TAG

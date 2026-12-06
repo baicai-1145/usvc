@@ -1,0 +1,20 @@
+{
+ "batch": 32,
+ "frames": 128,
+ "graph": true,
+ "ms_per_step_median": 334.72,
+ "ms_per_step_mean": 334.79,
+ "ms_per_step_std": 0.21,
+ "step_per_s": 2.987,
+ "samples_per_s": 6263993.6,
+ "vram_peak_mb": 8041.0,
+ "vram_nvsmi_peak_mb": 11340.0,
+ "vram_pct": 95.4,
+ "gpu_util_mean": 31.14,
+ "gpu_util_p95": 100.0,
+ "steps_measured": 5,
+ "wall_s": 32.0,
+ "graph_active": true,
+ "graph_failed": false,
+ "tag": "b32f128-graph"
+}
