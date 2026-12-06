@@ -981,3 +981,31 @@ python benchmarks/bench_fullstep_fused.py --mode eager-disc --batch 40 --frames 
 python benchmarks/verify_disc_chain.py   # numerics
 python -m pytest tests/test_fused_disc.py -q
 ```
+
+# Diffusion inference optimization (task-12) — exact DDIM/PLMS step reduction
+
+The diffusion backend now accepts `backend_opts.infer_steps` and defaults to 20
+DDIM/PLMS denoiser evaluations. An explicit `--steps N` still overrides the
+backend default. The schedule uses rounded uniform integer timesteps and reaches
+t=0 exactly, so arbitrary values do not get silently rounded to a fixed interval.
+DDPM remains the full ancestral chain because skipping its transitions changes
+its sampling contract.
+
+| path | denoiser evaluations for k_step=1000 | schedule | RTF / quality gate |
+|---|---:|---|---|
+| baseline module path | 100 (`infer_speedup=10`) | fixed interval 10 | §6.3 baseline RTF **0.1548** |
+| optimized default | 20 (`infer_steps=20`) | exact 20-point DDIM | pending diffusion ckpt rerun |
+| optimized explicit | requested `N` (clamped to `1..k_step`) | exact N-point DDIM/PLMS | pending diffusion ckpt rerun |
+
+Unit validation confirms an explicit 7-step DDIM request performs exactly 7
+network evaluations and ends at timestep 0. No diffusion checkpoint is present
+in the workspace for a fresh end-to-end RTF, mel-L2, F0, or audio comparison run.
+
+## Reproduction
+
+```bash
+# backend config
+# backend_opts:
+#   infer_steps: 20
+python -m pytest tests/test_shallow_diffusion.py -q
+```
