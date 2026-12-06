@@ -52,7 +52,7 @@ class CFNaiveMelPE(nn.Module):
         B, N, _ = y.size()
         ci = self.cent_table[None, None, :].expand(B, N, -1)
         confident, max_index = torch.max(y, dim=-1, keepdim=True)
-        local_argmax_index = (torch.arange(0, 9).to(max_index.device) + (max_index - 4)).clamp(0, self.out_dims - 1)
+        local_argmax_index = (torch.arange(0, 9, device=max_index.device) + (max_index - 4)).clamp(0, self.out_dims - 1)
         c_l, y_l = torch.gather(ci, -1, local_argmax_index), torch.gather(y, -1, local_argmax_index)
         rtn = torch.sum(c_l * y_l, dim=-1, keepdim=True) / torch.sum(y_l, dim=-1, keepdim=True)
         if mask:

@@ -82,8 +82,8 @@ def _rb_mean3(dec, i, x, cl, bake=None):
     else:
         rs = [dec.resblocks[i * nk + j](x) for j in range(nk)]
     if nk == 3:
-        from .._triton.fused_epilogue import add_div
-        return add_div(rs[0] + rs[1], rs[2], nk)
+        from .._triton.fused_epilogue import add3_div
+        return add3_div(rs[0], rs[1], rs[2], nk)
     acc = rs[0]
     for r in rs[1:]:
         acc = acc + r

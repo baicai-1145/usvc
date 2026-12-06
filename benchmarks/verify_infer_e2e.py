@@ -98,11 +98,13 @@ BACKEND_OPTS = {
                    "n_chans": 256, "use_attention": True,
                    "use_pitch_aug": False, "sampling_rate": 44100,
                    "block_size": 512},
-    "sovits": {"n_units": 256, "spec_channels": 1025, "inter_channels": 192,
+    # sovits 4.1 默认 units 是 contentvec (768-d); n_units/gin 必须与之匹配
+    # (此前 256 是 hubertsoft 时代的残留, 与默认 spec 不一致, 基线上就 FAIL)
+    "sovits": {"n_units": 768, "spec_channels": 1025, "inter_channels": 192,
                "hidden_channels": 192, "filter_channels": 768, "n_heads": 2,
-               "n_layers": 6, "gin_channels": 256, "num_speaker": 1,
+               "n_layers": 6, "gin_channels": 768, "num_speaker": 1,
                "use_automatic_f0_prediction": True, "sampling_rate": 44100,
-               "hop_length": 512},
+               "hop_length": 512, "units_kind": "contentvec"},
     "rvc": {"n_units": 768, "spec_channels": 1025, "inter_channels": 192,
             "hidden_channels": 192, "filter_channels": 768, "n_heads": 2,
             "n_layers": 6, "gin_channels": 256, "num_speaker": 1,
