@@ -19,44 +19,44 @@ if _HAS_TRITON:
     import triton.language as tl
 
 
-@triton.jit
-def _residual_layernorm_kernel(
-    X, Res, Y, W, B,
-    Mean, Rstd,
-    stride_xb, stride_xr, stride_xd,
-    N,
-    eps,
-    BLOCK_D: tl.constexpr,
-):
-    """fused: Y = LayerNorm(Res + X). grid: (B*T_rows,). one program per row."""
-    row = tl.program_id(0)
-    X += row * stride_xr
-    Res += row * stride_xr
-    Y += row * stride_xr
-    W += 0  # weight is [D], broadcast
-    B += 0
+    @triton.jit
+    def _residual_layernorm_kernel(
+        X, Res, Y, W, B,
+        Mean, Rstd,
+        stride_xb, stride_xr, stride_xd,
+        N,
+        eps,
+        BLOCK_D: tl.constexpr,
+    ):
+        """fused: Y = LayerNorm(Res + X). grid: (B*T_rows,). one program per row."""
+        row = tl.program_id(0)
+        X += row * stride_xr
+        Res += row * stride_xr
+        Y += row * stride_xr
+        W += 0  # weight is [D], broadcast
+        B += 0
 
-    offs_d = tl.arange(0, BLOCK_D)
-    mask_d = offs_d < N
+        offs_d = tl.arange(0, BLOCK_D)
+        mask_d = offs_d < N
 
-    x = tl.load(X + offs_d * stride_xd, mask=mask_d, other=0.0).to(tl.float32)
-    r = tl.load(Res + offs_d * stride_xd, mask=mask_d, other=0.0).to(tl.float32)
-    a = x + r
+        x = tl.load(X + offs_d * stride_xd, mask=mask_d, other=0.0).to(tl.float32)
+        r = tl.load(Res + offs_d * stride_xd, mask=mask_d, other=0.0).to(tl.float32)
+        a = x + r
 
-    mean = tl.sum(a, axis=0) / N
-    var = tl.sum((a - mean) * (a - mean), axis=0) / N
-    rstd = 1.0 / tl.sqrt(var + eps)
+        mean = tl.sum(a, axis=0) / N
+        var = tl.sum((a - mean) * (a - mean), axis=0) / N
+        rstd = 1.0 / tl.sqrt(var + eps)
 
-    y = (a - mean) * rstd
-    w = tl.load(W + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-    b = tl.load(B + offs_d, mask=mask_d, other=0.0).to(tl.float32)
-    y = y * w + b
+        y = (a - mean) * rstd
+        w = tl.load(W + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        b = tl.load(B + offs_d, mask=mask_d, other=0.0).to(tl.float32)
+        y = y * w + b
 
-    tl.store(Y + offs_d * stride_xd, y.to(Y.dtype.element_ty), mask=mask_d)
-    if Mean is not None:
-        tl.store(Mean + row, mean)
-    if Rstd is not None:
-        tl.store(Rstd + row, rstd)
+        tl.store(Y + offs_d * stride_xd, y.to(Y.dtype.element_ty), mask=mask_d)
+        if Mean is not None:
+            tl.store(Mean + row, mean)
+        if Rstd is not None:
+            tl.store(Rstd + row, rstd)
 
 
 def fused_residual_layernorm(x, residual, weight, bias, eps=1e-5):
