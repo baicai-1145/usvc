@@ -397,6 +397,13 @@ class RectifiedFlow(nn.Module):
         t += dt
         return x, t
 
+    def sample_heun(self, x, t, dt, cond):
+        k1 = self.velocity_fn(x, 1000 * t, cond)
+        k2 = self.velocity_fn(x + k1 * dt, 1000 * (t + dt), cond)
+        x += (k1 + k2) * (dt * 0.5)
+        t += dt
+        return x, t
+
     def forward(self, condition, gt_spec=None, infer=True, infer_step=10, method='euler',
                 t_start=0.0, use_tqdm=True, mask=None, use_cuda_graph=False):
         cond = condition.transpose(1, 2)  # [B, H, T]
@@ -416,7 +423,8 @@ class RectifiedFlow(nn.Module):
             x = t_start * self.norm_spec(gt_spec).transpose(1, 2)[:, None] + (1 - t_start) * torch.randn(shape, device=device, dtype=cond.dtype)
             t = torch.full((b,), t_start, device=device)
             dt = (1.0 - t_start) / infer_step
-        step = {'euler': self.sample_euler, 'rk4': self.sample_rk4}.get(method)
+        step = {'euler': self.sample_euler, 'heun': self.sample_heun,
+                'rk4': self.sample_rk4}.get(method)
         if step is None:
             raise NotImplementedError(method)
         graph_x = None
@@ -494,8 +502,9 @@ class Unit2Wav(nn.Module):
             sr=sampling_rate, n_mels=out_dims, n_fft=win_length, win_size=win_length, hop_length=block_size)
 
     def forward(self, units, f0, volume, spk_id=None, spk_mix_dict=None, aug_shift=None, vocoder=None,
-                gt_spec=None, infer=True, return_wav=False, infer_step=10, method='euler', t_start=0.0,
-                silence_front=0, use_tqdm=True, frame_len=None):
+                gt_spec=None, infer=True, return_wav=False, infer_step=10, method='euler',
+                t_start=0.0, silence_front=0, use_tqdm=True, frame_len=None,
+                use_cuda_graph=False):
         ddsp_wav, hidden = self.ddsp_model(units, f0, volume, spk_id=spk_id, spk_mix_dict=spk_mix_dict,
                                            aug_shift=aug_shift, infer=infer)
         extractor = vocoder if vocoder is not None else self.mel_extractor
@@ -513,7 +522,7 @@ class Unit2Wav(nn.Module):
         if gt_spec is not None and ddsp_mel is None:
             ddsp_mel = gt_spec
         mel = self.reflow_model(ddsp_mel, gt_spec=ddsp_mel, infer=True, infer_step=infer_step, method=method,
-                                t_start=t_start, use_tqdm=use_tqdm) if t_start < 1.0 else ddsp_mel
+                                t_start=t_start, use_tqdm=use_tqdm, use_cuda_graph=use_cuda_graph) if t_start < 1.0 else ddsp_mel
         if return_wav:
             # Original calls the frozen NSF-HiFiGAN generator here; usvc does
             # not bundle those weights, so wav-domain synthesis is unavailable.
@@ -547,7 +556,8 @@ class DDSP6Model(Unit2Wav):
         total = lambda_ddsp * ddsp_loss + reflow_loss
         return total, {"ddsp_loss": ddsp_loss.detach(), "reflow_loss": reflow_loss.detach()}
 
-    def sample(self, units, f0, volume, spk_id, aug_shift=None, infer_step=10, method='euler', t_start=None, use_tqdm=False):
+    def sample(self, units, f0, volume, spk_id, aug_shift=None, infer_step=10, method='euler', t_start=None,
+               use_tqdm=False, use_cuda_graph=False):
         if f0.dim() == 2:
             f0 = f0.unsqueeze(-1)
         if volume.dim() == 2:
@@ -555,4 +565,5 @@ class DDSP6Model(Unit2Wav):
         if t_start is None:
             t_start = self.t_start
         return super().forward(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift, gt_spec=None, infer=True,
-                               infer_step=infer_step, method=method, t_start=t_start, use_tqdm=use_tqdm)
+                               infer_step=infer_step, method=method, t_start=t_start, use_tqdm=use_tqdm,
+                               use_cuda_graph=use_cuda_graph)

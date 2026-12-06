@@ -1401,3 +1401,58 @@ Artifacts are `benchmarks/results/task16_reflow_eager.json`,
 `benchmarks/results/task16_reflow_graph.json`,
 `benchmarks/results/task16_reflow_concurrency.json`, and
 `benchmarks/results/task16_reflow_quality.json`.
+
+# task-10 — DDSP6 inference acceleration
+
+The DDSP6 inference path now exposes the existing manual `FlowGraphCache` through
+`backend_opts.infer_cuda_graph`, with fixed-shape graph replay and eager fallback. The
+velocity sampler also supports the Heun solver. `infer_steps`, `infer_solver`, and the
+vocoder's Triton fused mode can be configured per backend. No `torch.compile` was used.
+The DDSP6 training path continues to avoid whole-model graph capture because its complex
+STFT/mel extraction invalidates capture.
+
+All measurements below use the real 6.3 checkpoint
+`pretrained/base_models/ddsp6/6.3_6x1024_6x1024/model.pt`, the bundled NSF-HiFiGAN
+vocoder, `.tmp/clip.wav` at 6.755 s, and the exclusive RTX 3080 Ti. The checkpoint is
+not a short smoke model. Results use two measured repetitions after one warmup.
+
+## Solver and graph measurements
+
+| path | solver | steps | median latency | RTF | x realtime |
+|---|---|---:|---:|---:|---:|
+| eager FP32 | Euler | 2 | 70.0 ms | 0.0104 | x96.46 |
+| eager FP32 | Heun | 2 | 72.3 ms | 0.0107 | x93.49 |
+| eager FP32 | Euler | 4 | 75.5 ms | 0.0112 | x89.43 |
+| manual CUDA graph FP32 | Euler | 4 | **63.2 ms** | **0.0094** | **x106.85** |
+
+The graph reduces matched 4-step eager latency by 16.3%. Two-step Euler reduces
+latency by only 7.3% versus four-step eager because mel extraction and vocoder work
+remain outside the velocity loop. Heun is available for step reduction experiments,
+although two-step Heun costs 3.3% more than two-step Euler on this input.
+
+## Dtype, serving, and quality gates
+
+FP16 completed without NaN or Inf and achieved 14.54 TFLOPS in the convolution
+portion, but end-to-end latency was 76.6 ms at four Euler steps versus 75.5 ms FP32.
+FP32 remains the selected default on this card. The FP16 output passed the mel and F0
+gates against deterministic eager FP32 output with mel L2 relative difference 0.2715%
+and F0 relative deviation 0.0340%.
+
+| concurrency | per-stream RTF | aggregate x realtime | peak VRAM |
+|---:|---:|---:|---:|
+| 1 | 0.0235 | x42.58 | 1618 MB |
+| 8 | 0.1775 | x45.08 | 2258 MB |
+| 32 | 0.7573 | x42.26 | 4930 MB |
+| 100 | 2.0534 | x48.70 | 9750 MB |
+
+Concurrency uses batch-1 streams sharing one engine. Aggregate throughput remains
+above the single-stream level through 100 concurrent requests, while individual
+request latency grows from queueing. The graph-versus-eager FP32 gate produced equal
+297472-sample outputs, finite values, 0.0% mel difference, and 0.0% F0 deviation over
+451 voiced frames. Both graph gates pass mel L2 <=5% and F0 deviation <=3%.
+
+Artifacts are `benchmarks/results/ddsp6_euler2.json`,
+`benchmarks/results/ddsp6_euler4.json`, `benchmarks/results/ddsp6_heun2.json`,
+`benchmarks/results/ddsp6_graph4.json`, `benchmarks/results/ddsp6_fp16_4.json`,
+`benchmarks/results/ddsp6_concurrency.json`, and
+`benchmarks/results/ddsp6_quality.json`.

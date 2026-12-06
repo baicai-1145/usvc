@@ -1,0 +1,70 @@
+{
+ "infer": {
+  "ddsp6": {
+   "backend": "ddsp6",
+   "ckpt": "model.pt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "ddsp6",
+   "half": true,
+   "reps": 2,
+   "warmup": 1,
+   "ms_total_median": 76.6,
+   "ms_total_min": 75.6,
+   "ms_total_max": 77.7,
+   "rtf": 0.0113,
+   "x_realtime": 88.14,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 26402.6,
+    "conv_pct_of_gpu": 39.56,
+    "conv_total_gflops": 383.88,
+    "conv_achieved_tflops": 14.54,
+    "conv_pct_of_tf32_peak": 20.42,
+    "elementwise_us": 23827.8,
+    "elementwise_pct": 35.7,
+    "total_gpu_us": 66738.8,
+    "top5_kernels": [
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8908.9,
+      "pct": 13.35
+     },
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 6956.0,
+      "pct": 10.42
+     },
+     {
+      "kernel": "aten::copy_",
+      "us": 3080.8,
+      "pct": 4.62
+     },
+     {
+      "kernel": "void at::native::elementwise_kernel<128, 4, at::native::gpu_kernel_impl_nocast<at::native:",
+      "us": 2773.9,
+      "pct": 4.16
+     },
+     {
+      "kernel": "aten::addmm",
+      "us": 2466.0,
+      "pct": 3.7
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 223,
+    "gpu_util_mean": 2.66,
+    "gpu_util_p50": 0.0,
+    "gpu_util_p95": 4.0,
+    "mem_util_mean": 0.92,
+    "power_w_mean": 134.3,
+    "power_w_max": 145.13,
+    "mem_used_mb_max": 1632.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_ddsp6.txt"
+  }
+ }
+}
