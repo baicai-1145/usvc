@@ -157,7 +157,8 @@ def run_one_feature(ds: Path, tag: str, device="cuda", dtype="fp32") -> dict:
 
 def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
                   max_frames: int = None, precision: str = None, num_workers: int = 2,
-                  warmup: int = 15, save_ckpt: str = None, cuda_graph: bool = False) -> dict:
+                  warmup: int = 15, save_ckpt: str = None, cuda_graph: bool = False,
+                  triton_attention: bool = False) -> dict:
     """Real backend module + LightningModule, GAN or flow, exactly as usvc.cli.train wires it."""
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
@@ -178,6 +179,8 @@ def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
         cfg.backend_opts["cuda_graph_step"] = True
         from usvc.train.config import ScheduleConfig
         cfg.schedule = ScheduleConfig()
+    if triton_attention:
+        cfg.backend_opts["triton_attention"] = True
 
     cfg.dataset_dir = ds
     if batch_size:
@@ -538,7 +541,7 @@ def main():
     p2.add_argument("--max-frames", type=int, default=None); p2.add_argument("--precision", default=None)
     p2.add_argument("--num-workers", type=int, default=2); p2.add_argument("--warmup", type=int, default=15)
     p2.add_argument("--save-ckpt", default=None); p2.add_argument("--cuda-graph", action="store_true")
-    p2.add_argument("--out", default="bk_train.json")
+    p2.add_argument("--triton-attention", action="store_true"); p2.add_argument("--out", default="bk_train.json")
 
     p3 = sub.add_parser("infer")
     p3.add_argument("--backend", required=True, choices=BACKENDS); p3.add_argument("--ckpt", required=True)
@@ -592,7 +595,8 @@ def main():
         return
     if a.cmd == "train":
         r = train_backend(a.backend, a.ds, a.steps, a.batch_size, a.max_frames,
-                          a.precision, a.num_workers, a.warmup, a.save_ckpt, a.cuda_graph)
+                          a.precision, a.num_workers, a.warmup, a.save_ckpt, a.cuda_graph,
+                          a.triton_attention)
         _merge(a.out, {"train": {a.backend: r}})
         print(json.dumps(r, indent=1))
         return

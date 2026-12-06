@@ -1181,3 +1181,48 @@ this delivery. This is a failed/unverified capture attempt, not a graph speed cl
 
 Artifact: `benchmarks/results/task11_diffusion.json`.
 Raw baseline output remains in `benchmarks/results/task11_baseline.json`.
+
+# task-13 — RIFT-DiT Triton attention training evaluation
+
+The existing `usvc._triton.fused_attention` kernel was integrated behind
+`backend_opts.triton_attention` and the benchmark flag `--triton-attention`. The
+native SDPA path remains the default. The integration uses a custom autograd wrapper
+with the Triton flash-style forward and native SDPA recomputation for backward, and
+keeps the existing eager path available when Triton is unavailable.
+
+## Saturated batch comparison
+
+Measurements use `data/m4s_bk`, batch 96, 256 frames, bf16 AMP, 45 total steps with
+10 warmup steps dropped, and the real `baseline_backends.py train` path on the exclusive
+RTX 3080 Ti. Batch 96 is the existing VRAM-saturated reference at 94.66% VRAM.
+
+| configuration | ms/step median | step/s | samples/s | VRAM | graph |
+|---|---:|---:|---:|---:|---|
+| native SDPA baseline | 252.0 | 3.968 | **49.91 M** | **94.66%** | eager |
+| Triton attention opt-in | 288.8 | 3.463 | 43.49 M | 89.77% | eager |
+
+The Triton path is **14.6% slower** and loses 12.9% samples/s at the fixed saturated
+batch. Its lower memory use does not recover the cost of recomputing native SDPA in
+backward, so it remains opt-in and is not enabled by the training config.
+
+A batch-16, 64-frame smoke run completed five optimizer steps with the same path. The
+existing Triton kernel tests passed **16/16**. CUDA graph capture at batch 96 failed
+with an out-of-memory allocation during capture and then exhausted the remaining eager
+allocation, so no graph throughput claim is made. The normal graph fallback remains
+available for configurations that fit its private pool.
+
+Artifacts are `benchmarks/results/task13_baseline_b96.json`,
+`benchmarks/results/task13_triton_b96.json`, and
+`benchmarks/results/task13_triton_smoke.json`.
+
+Reproduction:
+
+```bash
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend rift_dit \
+  --steps 45 --batch-size 96 --max-frames 256 --precision bf16-mixed --warmup 10 \
+  --out task13_baseline_b96.json
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend rift_dit \
+  --steps 45 --batch-size 96 --max-frames 256 --precision bf16-mixed --warmup 10 \
+  --triton-attention --out task13_triton_b96.json
+python -m pytest -q tests/test_triton_fusion.py
+```
