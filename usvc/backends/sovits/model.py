@@ -15,7 +15,7 @@ from torch import nn
 from torch.nn import Conv1d, Conv2d, ConvTranspose1d
 from torch.nn.utils import remove_weight_norm, spectral_norm, weight_norm
 # channels_last 推理辅助统一在 usvc/nn/cl_helper.py（rvc/sovits/vocoder/wavenet 共享）
-from ...nn.cl_helper import conv2d_cl, convT2d_cl
+from ...nn.cl_helper import conv2d_cl, convT2d_cl, conv2d_cl_train, convT2d_cl_train
 from ...nn._commons import get_padding, init_weights
 LRELU_SLOPE = 0.1
 _mel_basis_cache = {}
@@ -52,15 +52,21 @@ def convert_pad_shape(pad_shape):
     return [item for sublist in pad_shape[::-1] for item in sublist]
 
 def slice_segments(x, ids_str, segment_size=4):
-    return torch.stack([x[i, :, s:s + segment_size] for i, s in enumerate(ids_str)])
+    # gather 向量化（位级等价于逐样本切片 stack）：原实现 `x[i,:,s:s+seg]` 用 CUDA 标量作
+    # 切片索引，每次 __index__ 强制 host sync（eager 下逐步多 b 次同步；CUDA graph 下非法）
+    b, d, _ = x.shape
+    idx = ids_str.unsqueeze(1) + torch.arange(segment_size, device=x.device)  # [B, seg]
+    return x.gather(2, idx.unsqueeze(1).expand(b, d, segment_size))
 
 def slice_pitch_segments(x, ids_str, segment_size=4):
-    return torch.stack([x[i, s:s + segment_size] for i, s in enumerate(ids_str)])
+    idx = ids_str.unsqueeze(1) + torch.arange(segment_size, device=x.device)  # [B, seg]
+    return x.gather(1, idx)
 
 def rand_slice_segments_with_pitch(x, pitch, x_lengths=None, segment_size=4):
     b, d, t = x.size()
     if x_lengths is None: x_lengths = t
-    ids_str = (torch.rand([b]).to(device=x.device) * (x_lengths - segment_size + 1)).long()
+    # device-side rand：CUDA graph 捕获安全（CPU 常量会被冻结在图里）；分布与原版相同
+    ids_str = (torch.rand([b], device=x.device) * (x_lengths - segment_size + 1)).long()
     return slice_segments(x, ids_str, segment_size), slice_pitch_segments(pitch, ids_str, segment_size), ids_str
 
 @torch.jit.script
@@ -88,9 +94,12 @@ def f0_to_coarse(f0):
     return f0_coarse
 
 def normalize_f0(f0, x_mask, uv, random_scale=True):
-    uv_sum = torch.sum(uv, dim=1, keepdim=True); uv_sum[uv_sum == 0] = 9999
+    # torch.where 形式（位级等价；bool-mask 标量赋值在捕获路径上有 nonzero 同步风险）
+    uv_sum = torch.sum(uv, dim=1, keepdim=True)
+    uv_sum = torch.where(uv_sum == 0, torch.full_like(uv_sum, 9999), uv_sum)
     means = torch.sum(f0[:, 0, :] * uv, dim=1, keepdim=True) / uv_sum
-    factor = torch.Tensor(f0.shape[0], 1).uniform_(0.8, 1.2).to(f0.device) if random_scale else torch.ones(f0.shape[0], 1).to(f0.device)
+    # device 侧随机（CUDA graph 捕获安全；uniform(0.8,1.2) 分布不变）
+    factor = torch.empty(f0.shape[0], 1, device=f0.device).uniform_(0.8, 1.2) if random_scale else torch.ones(f0.shape[0], 1, device=f0.device)
     return (f0 - means.unsqueeze(-1)) * factor.unsqueeze(-1) * x_mask
 # modules (so-vits-svc/modules/modules.py); use_depthwise_conv=False 是 so-vits 默认（DSConv 未提取）
 
@@ -218,7 +227,7 @@ class MultiHeadAttention(nn.Module):
                 query / math.sqrt(self.k_channels), self._get_relative_embeddings(self.emb_rel_k, t_s).unsqueeze(0).transpose(-2, -1)))
         if self.proximal_bias:
             assert t_s == t_t, "Proximal bias is only available for self-attention."
-            scores = scores + self._attention_bias_proximal(t_s).to(device=scores.device, dtype=scores.dtype)
+            scores = scores + self._attention_bias_proximal(t_s, device=scores.device).to(dtype=scores.dtype)
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e4)
             if self.block_length is not None:
@@ -247,8 +256,9 @@ class MultiHeadAttention(nn.Module):
         x_flat = F.pad(x.view([batch, heads, length ** 2 + length * (length - 1)]),
                        convert_pad_shape([[0, 0], [0, 0], [length, 0]]))
         return x_flat.view([batch, heads, length, 2 * length])[:, :, :, 1:]
-    def _attention_bias_proximal(self, length):
-        r = torch.arange(length, dtype=torch.float32)
+    def _attention_bias_proximal(self, length, device=None):
+        # device 侧直接构造（CUDA graph 捕获安全）；log1p/abs 元素级数值 CPU/GPU 一致
+        r = torch.arange(length, dtype=torch.float32, device=device)
         return -torch.log1p(torch.abs(torch.unsqueeze(r, 0) - torch.unsqueeze(r, 1))).unsqueeze(0).unsqueeze(0)
 
 class FFN(nn.Module):
@@ -306,8 +316,9 @@ class FFT(nn.Module):
              LayerNorm(hidden_channels)) for _ in range(n_layers)]))
     def forward(self, x, x_mask, g=None):
         if g is not None: g = self.cond_layer(g)
-        self_attn_mask = torch.tril(torch.ones(x_mask.size(2), x_mask.size(2))).unsqueeze(0).unsqueeze(0).to(
-            device=x.device, dtype=x.dtype)
+        # device 侧直接构造（CUDA graph 捕获安全；tril(ones) 在 CPU/GPU 上都是精确 0/1，位级一致）
+        self_attn_mask = torch.tril(torch.ones(x_mask.size(2), x_mask.size(2), device=x.device)).unsqueeze(0).unsqueeze(0).to(
+            dtype=x.dtype)
         x = x * x_mask
         for i in range(self.n_layers):
             if g is not None:
@@ -381,6 +392,12 @@ class ResBlock1(torch.nn.Module):
             xt = conv2d_cl(xt, c1)
             x = conv2d_cl(F.leaky_relu(xt, LRELU_SLOPE), c2) + x
         return x
+    def forward_cl_train(self, x):  # 训练态 CL（权重现算+显式 CL，eliminate cudnn 内部转置）
+        for c1, c2 in zip(self.convs1, self.convs2):
+            xt = F.leaky_relu(x, LRELU_SLOPE)
+            xt = conv2d_cl_train(xt, c1)
+            x = conv2d_cl_train(F.leaky_relu(xt, LRELU_SLOPE), c2) + x
+        return x
     def remove_weight_norm(self):
         for l in self.convs1: remove_weight_norm(l)
         for l in self.convs2: remove_weight_norm(l)
@@ -397,6 +414,10 @@ class ResBlock2(torch.nn.Module):
     def forward_cl(self, x):  # channels_last 版 [B,C,1,T]，等价于 forward
         for c in self.convs:
             x = conv2d_cl(F.leaky_relu(x, LRELU_SLOPE), c) + x
+        return x
+    def forward_cl_train(self, x):  # 训练态 CL
+        for c in self.convs:
+            x = conv2d_cl_train(F.leaky_relu(x, LRELU_SLOPE), c) + x
         return x
     def remove_weight_norm(self):
         for l in self.convs: remove_weight_norm(l)
@@ -526,6 +547,8 @@ class Generator(torch.nn.Module):
         har_source, noi_source, uv = self.m_source(f0, self.upp)
         return har_source.transpose(1, 2)
     def forward(self, x, f0, g=None):
+        if getattr(self, "_use_cl_train", False) and torch.is_grad_enabled():
+            return self.forward_cl_train(x, f0, g)
         if getattr(self, "_use_cl", False): return self.forward_cl(x, f0, g)
         har_source = self._har_source(f0)
         x = self.conv_pre(x) + self.cond(g)
@@ -546,6 +569,18 @@ class Generator(torch.nn.Module):
             x = sum(self.resblocks[i * self.num_kernels + j].forward_cl(x)
                     for j in range(self.num_kernels)) / self.num_kernels
         return torch.tanh(conv2d_cl(F.leaky_relu(x), self.conv_post))[:, :, 0, :]  # [B,1,T] view，与 forward 同形状
+
+    def forward_cl_train(self, x, f0, g=None):  # 训练态 CL：权重现算，激活/权重全程 NHWC
+        har_source = self._har_source(f0)
+        hs4, x4, g4 = [t[:, :, None, :].contiguous(memory_format=torch.channels_last) for t in (har_source, x, g)]
+        x = conv2d_cl_train(x4, self.conv_pre) + conv2d_cl_train(g4, self.cond)
+        for i in range(self.num_upsamples):
+            x = F.leaky_relu(x, LRELU_SLOPE); x = convT2d_cl_train(x, self.ups[i])
+            x_source = conv2d_cl_train(hs4, self.noise_convs[i])
+            x = x[:, :, :, :(m := min(x.size(3), x_source.size(3)))] + x_source[:, :, :, :m]
+            x = sum(self.resblocks[i * self.num_kernels + j].forward_cl_train(x)
+                    for j in range(self.num_kernels)) / self.num_kernels
+        return torch.tanh(conv2d_cl_train(F.leaky_relu(x), self.conv_post))[:, :, 0, :]
     def remove_weight_norm(self):
         for l in self.ups: remove_weight_norm(l)
         for l in self.resblocks: l.remove_weight_norm()

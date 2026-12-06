@@ -53,9 +53,12 @@ def slice_mel(mel_full, ids_slice, seg_frames):
     return mel_full.gather(2, idx.unsqueeze(1).expand(mel_full.shape[0], mel_full.shape[1], seg_frames))
 
 
-def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=False, mel_clip_val=None, mel_eps=None):
+def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=False, mel_clip_val=None, mel_eps=None,
+               defer_items=False):
     # VITS generator loss: lsgan + feature-match + mel-L1 + kl (+ optional lf0).
     # mel_clip_val/eps default to so-vits values; RVC passes 2e-6/2e-7 explicitly.
+    # defer_items=True: sub dict keeps tensors instead of .item() floats — required inside
+    # CUDA graph capture (host syncs are illegal); callers read .item() after replay.
     wave_gen = out["wave_gen"]; segment = wave_gen.shape[-1]
     wave_real_sliced = slice_wave_real(batch.wav, out["ids_slice"], segment, hop)
     real_logits, fake_logits, real_fmaps, fake_fmaps = discriminator(wave_real_sliced.detach(), wave_gen)
@@ -71,18 +74,19 @@ def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=Fa
     y_hat_mel = mel_spectrogram(wave_gen.squeeze(1), n_fft, n_mels, sr, hop, win, fmin, fmax, **mel_kw)
     loss_mel = F.l1_loss(y_mel, y_hat_mel)
 
-    sub = {"g/gan": loss_gen.item(), "g/fm": loss_fm.item(), "g/mel": loss_mel.item(), "g/kl": loss_kl.item()}
+    it = (lambda v: v.detach()) if defer_items else (lambda v: v.item())
+    sub = {"g/gan": it(loss_gen), "g/fm": it(loss_fm), "g/mel": it(loss_mel), "g/kl": it(loss_kl)}
     if use_lf0 and isinstance(out.get("pred_lf0"), torch.Tensor):
-        loss_lf0 = F.mse_loss(out["pred_lf0"], out["lf0"]); sub["g/lf0"] = loss_lf0.item()
+        loss_lf0 = F.mse_loss(out["pred_lf0"], out["lf0"]); sub["g/lf0"] = it(loss_lf0)
     else:
         loss_lf0 = torch.tensor(0.0, device=wave_gen.device)
-        if use_lf0: sub["g/lf0"] = loss_lf0.item()
+        if use_lf0: sub["g/lf0"] = it(loss_lf0)
     return loss_gen + loss_fm + c_mel * loss_mel + c_kl * loss_kl + loss_lf0, sub
 
 
-def gan_d_loss(discriminator, out, batch, hop):
+def gan_d_loss(discriminator, out, batch, hop, defer_items=False):
     wave_gen = out["wave_gen"].detach(); segment = wave_gen.shape[-1]
     wave_real_sliced = slice_wave_real(batch.wav, out["ids_slice"], segment, hop)
     real_logits, fake_logits, _, _ = discriminator(wave_real_sliced, wave_gen)
     loss_d = lsgan_disc_loss(real_logits, fake_logits)
-    return loss_d, {"d/gan": loss_d.item()}
+    return loss_d, {"d/gan": loss_d.detach() if defer_items else loss_d.item()}

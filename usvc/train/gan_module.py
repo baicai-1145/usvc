@@ -44,8 +44,43 @@ class BaseGANModule(LightningModule):
         super().__init__()
         self.cfg = cfg
         self.automatic_optimization = False  # manual G/D
+        # manual full-step CUDA graph capture (math-identical kernel replay, lr must be constant)
+        self._use_cuda_graph = bool(cfg.backend_opts.get("cuda_graph_step", False))
+        if self._use_cuda_graph and cfg.schedule.type is not None:
+            print("[cuda_graph] scheduler configured — lr would freeze inside the graph; disabling capture")
+            self._use_cuda_graph = False
+        # opt-in full-step CUDA graph capture (see usvc/train/cuda_graph.py). Frozen-graph
+        # constraint: optimizer lr is baked in, so it is refused when a changing lr schedule
+        # is configured (constant-lr training — the sovits/rvc default — is unaffected).
+        self._use_cuda_graph = bool((cfg.backend_opts or {}).get("cuda_graph_step", False))
+        if self._use_cuda_graph and getattr(cfg.schedule, "type", None):
+            print("[cuda_graph] disabled: lr schedule configured (frozen-graph lr is constant)")
+            self._use_cuda_graph = False
 
     def training_step(self, batch: SVCBatch, batch_idx: int):
+        # ---- manual full-step CUDA graph path (opt-in: backend_opts.cuda_graph_step) ----
+        # same math kernel-for-kernel as the eager loop below; falls back permanently on any capture failure.
+        if getattr(self, "_use_cuda_graph", False) and torch.cuda.is_available():
+            grapher = getattr(self, "_grapher", None)
+            if grapher is None and not getattr(self, "_graph_failed", False):
+                from .cuda_graph import GANStepGrapher
+                grapher = GANStepGrapher(self)
+                self._defer_items = True
+                if grapher.try_capture(batch):
+                    self._grapher = grapher
+                    loss_d, sub_d, loss_g, sub_g = grapher.loss_tensors
+                    # capture pass IS a real optimizer step (weights advanced once); report its losses
+                    return self._log_step(batch, loss_d, sub_d, loss_g, sub_g)
+                self._graph_failed = True
+                self._defer_items = False
+            elif grapher is not None and grapher.matches(batch):
+                loss_d, sub_d, loss_g, sub_g = grapher.step(batch)
+                import os as _os
+                if _os.environ.get("USVC_GRAPH_DEBUG") and batch_idx % 5 == 0:
+                    print(f"[cuda_graph] replay step {batch_idx}", flush=True)
+                return self._log_step(batch, loss_d, sub_d, loss_g, sub_g)
+            # shape mismatch with capture signature -> eager fallback for this batch
+
         opt_g, opt_d = self.optimizers()
 
         # Single generator forward per step, shared by D and G losses
@@ -62,9 +97,12 @@ class BaseGANModule(LightningModule):
         opt_g.zero_grad(); self.manual_backward(loss_g)
         self._clip(opt_g); opt_g.step()
 
+        return self._log_step(batch, loss_d, sub_d, loss_g, sub_g)
+
+    def _log_step(self, batch, loss_d, sub_d, loss_g, sub_g):
         bs = self._bs(batch)
-        self.log("train/loss_g", loss_g, prog_bar=True, batch_size=bs)
-        self.log("train/loss_d", loss_d, prog_bar=True, batch_size=bs)
+        self.log("train/loss_g", loss_g.detach() if torch.is_tensor(loss_g) else loss_g, prog_bar=True, batch_size=bs)
+        self.log("train/loss_d", loss_d.detach() if torch.is_tensor(loss_d) else loss_d, prog_bar=True, batch_size=bs)
         for name, val in {**sub_g, **sub_d}.items():
             self.log(f"train/{name}", val, batch_size=bs)
 
@@ -80,7 +118,8 @@ class BaseGANModule(LightningModule):
         from .optimizer import build_optimizer_gan
         (opt_g, opt_d), scheds = build_optimizer_gan(
             self.generator.parameters(), self.discriminator.parameters(),
-            self.cfg.optimizer, self.cfg.schedule, self.cfg.max_steps)
+            self.cfg.optimizer, self.cfg.schedule, self.cfg.max_steps,
+            capturable=bool(getattr(self, "_use_cuda_graph", False)))
         return [opt_g, opt_d] if not scheds else ([opt_g, opt_d], scheds)
 
     def forward_generator(self, batch): raise NotImplementedError

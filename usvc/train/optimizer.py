@@ -12,15 +12,18 @@ def build_optimizer(params, opt_cfg: OptimizerConfig, sched_cfg: ScheduleConfig 
     return {"optimizer": opt, "lr_scheduler": sched} if sched is not None else opt
 
 
-def build_optimizer_gan(g_params, d_params, opt_cfg: OptimizerConfig, sched_cfg: ScheduleConfig | None = None, max_steps=None):
+def build_optimizer_gan(g_params, d_params, opt_cfg: OptimizerConfig, sched_cfg: ScheduleConfig | None = None,
+                        max_steps=None, capturable=False):
     # ((opt_g, opt_d), [sched...]) — None schedulers omitted (lightning rejects None entries)
-    opt_g, opt_d = _build_single(g_params, opt_cfg), _build_single(d_params, opt_cfg)
+    # capturable=True: CUDA-graph-step capture needs AdamW(..., capturable=True) for in-graph step();
+    # harmless when unused (same math; lr becomes a device tensor).
+    opt_g, opt_d = _build_single(g_params, opt_cfg, capturable=capturable), _build_single(d_params, opt_cfg, capturable=capturable)
     scheds = [s for s in [_build_scheduler(opt_g, sched_cfg, max_steps),
                           _build_scheduler(opt_d, sched_cfg, max_steps)] if s is not None]
     return (opt_g, opt_d), scheds
 
 
-def _build_single(params, cfg: OptimizerConfig):
+def _build_single(params, cfg: OptimizerConfig, capturable=False):
     if cfg.type == "schedulefree":
         from schedulefree import AdamWScheduleFree
         return AdamWScheduleFree(params, lr=cfg.lr, betas=cfg.betas, weight_decay=cfg.weight_decay, eps=cfg.eps)
@@ -31,7 +34,8 @@ def _build_single(params, cfg: OptimizerConfig):
     # fused=True collapses per-param elementwise ops into one CUDA kernel (~7% GAN step speedup, measured);
     # numerically equivalent within training noise; fall back if the param group config is unsupported
     try:
-        return AdamW(params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay, fused=True)
+        return AdamW(params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay,
+                     fused=True, capturable=capturable)
     except (TypeError, RuntimeError):
         return AdamW(params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay)
 
