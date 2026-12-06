@@ -31,6 +31,12 @@ class SoVITSModule(BaseGANModule):
             use_automatic_f0_prediction=opts.get("use_automatic_f0_prediction", True),
             vol_embedding=opts.get("vol_embedding", False))
         self.discriminator = MultiPeriodDiscriminator(use_spectral_norm=opts.get("use_spectral_norm", False))
+        # task-21: Triton 融合判别器链（NHWC grouped implicit-GEMM + cudnn-CL dense，
+        # 消除 cudnn 内部转置+glue+weightnorm 开销）。fp32/无 autocast 时自动回退 eager。
+        if opts.get("fused_disc", False):
+            from ..._triton.disc_chain import install_fused_discriminator as _ifd
+            _ifd(self.discriminator)
+
         # 训练加速（与 rvc 同套策略，不改语义）：disc 走 channels_last 训练路径
         # （weight_norm 现算+权重显式 CL，消除 cudnn 内部 nchw<->nhwc 转置）；
         # enc_p/dec/flow torch.compile（SineGen 已用 Triton fused kernel 可编译）

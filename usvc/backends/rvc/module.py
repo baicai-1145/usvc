@@ -37,6 +37,11 @@ class RVCModule(BaseGANModule):
         )
         self.discriminator = MultiPeriodDiscriminatorV2(
             use_spectral_norm=opts.get("use_spectral_norm", False))
+        # task-21: Triton 融合判别器链（同 sovits；fp32/无 autocast 回退 eager）
+        if opts.get("fused_disc", False):
+            from ..._triton.disc_chain import install_fused_discriminator as _ifd
+            _ifd(self.discriminator)
+
         # rvc 训练加速（不改语义）：
         # (1) D 的 Conv2d 权重转 channels_last + patch DiscriminatorP.forward 保持
         #     CL 输入 → 消除 nchw↔nhwc 转换胶水（实测 −5%）。
