@@ -1,0 +1,1027 @@
+{
+ "full_step": {
+  "label": "full step b16/f128",
+  "total_us_per_step": 340222.45050001336,
+  "conv_us": 190915.01675001133,
+  "transpose_us": 27954.941000001738,
+  "glue_us": 121352.49275000034,
+  "conv_share": 0.5611476152424099,
+  "glue_plus_transpose_share": 0.43885238475759025
+ },
+ "conv_by_shape": [
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 160], [16, 256, 640], [1024, 4, 41], [], [], [], [], [], [], [], []]",
+   "us": 7832.841000001004,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 16, 10240], [64, 4, 41], [], [], [], [], [], [], [], []]",
+   "us": 5183.807999999117,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 640], [16, 64, 2560], [256, 4, 41], [], [], [], [], [], [], [], []]",
+   "us": 4544.120999998529,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 384, 128], [16, 192, 128], [384, 192, 5], [], [], [], [], [], [], [], []]",
+   "us": 3355.407750001308,
+   "calls": 32.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 40], [16, 1024, 160], [1024, 4, 41], [], [], [], [], [], [], [], []]",
+   "us": 3084.69699999984,
+   "calls": 3.0
+  },
+  {
+   "op": "void implicit_convolve_sgemm<__nv_bfloat16, __nv_bfloat16, 1024, 5, 5, 3, 3, 3, 1, false, false, true>(int, int, int, __nv_bfloat16 const*, int, __nv_bfloat16*, __nv_bfloat16 const*, kernel_conv_params, unsigned long long, int, float, float, int, __nv_bfloat16 const*, __nv_bfloat16 const*, bool, bool, int, int)",
+   "shapes": "[]",
+   "us": 2831.488249999931,
+   "calls": 107.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 19, 7], [16, 1024, 19, 7], [1024, 1024, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 2649.4725000000253,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 43, 3], [16, 1024, 43, 3], [1024, 1024, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 2630.0564999996277,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 12, 11], [16, 1024, 12, 11], [1024, 1024, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 2617.720250000413,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 26, 5], [16, 1024, 26, 5], [1024, 1024, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 2616.384999999871,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 64, 2], [16, 1024, 64, 2], [1024, 1024, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 2580.6730000004172,
+   "calls": 3.0
+  },
+  {
+   "op": "_ZN17cutlass__5x_cudnn6KernelINS_4conv6kernel23ImplicitGemmConvolutionINS1_11threadblock22ImplicitGemmMultistageINS_4gemm9GemmShapeILi64ELi128ELi32EEENS4_52Conv2dWgradOutputGradientTileAccessIteratorOptimizedINS_11MatrixShapeILi64ELi32EEENS_10bfloat16_tENS_9transform29PitchLinearWarpRakedThreadMapINS_16PitchLinearShapeILi64ELi32EEELi128ENSF_ILi8ELi4EEELi8EEENS_12AlignedArrayISC_Li8ELi16EEEEENSD_11threadblock25RegularTileAccessIteratorISB_SC_NS_6layout40ColumnMajorTensorOpMultiplicandCongruousILi16ELi64EEELi1ESI_Li16EEELNS_4arch14CacheOperation4KindE0ENS4_48Conv2dWgradActivationTileAccessIteratorOptimizedINSA_ILi32ELi128EEESC_NSE_INSF_ILi128ELi32EEELi128ESH_Li8EEESK_EENSN_ISW_SC_NSO_37RowMajorTensorOpMultiplicandCongruousILi16ELi64EEELi0ESY_Li16EEELSU_0ENS6_11threadblock9MmaPolicyINS6_4warp11MmaTensorOpINS7_ILi32ELi64ELi32EEESC_SQ_SC_S11_fNSO_8RowMajorENS15_17MmaTensorOpPolicyINSS_3MmaINS7_ILi16ELi8ELi16EEELi32ESC_S18_SC_NSO_11ColumnMajorEfS18_NSS_13OpMultiplyAddEEENSA_ILi1ELi1EEEEELi1ELb0EbEENSA_ILi0ELi0EEES1I_Li1EEELi6EbEENS_8epilogue11threadblock8EpilogueIS8_S1H_Li1ENS1M_22PredicatedTileIteratorINS1M_26OutputTileOptimalThreadMapINS1M_15OutputTileShapeILi128ELi8ELi2ELi1ELi1EEENS1Q_ILi1ELi4ELi1ELi1ELi4EEELi128ELi4ELi32EEEfLb0ENSO_9NoPermuteELb0EEENS1L_4warp24FragmentIteratorTensorOpIS17_S1B_fNS_5ArrayIfLi4ELb1EEES18_EENS1W_20TileIteratorTensorOpIS17_S1B_fS18_EENS1M_18SharedLoadIteratorINS1T_18CompactedThreadMapEfLi16EEENS1L_6thread17LinearCombinationIfLi4EffLNS26_9ScaleType4KindE0ELNS_15FloatRoundStyleE2EEENSA_ILi0ELi8EEELi2ELi1EEENS13_30GemmIdentityThreadblockSwizzleILi4EEELNS1_8OperatorE2ENS1_17Conv2dProblemSizeELNS1_9GroupModeE0EEEEEvNT_6ParamsE",
+   "shapes": "[]",
+   "us": 2580.0385000001115,
+   "calls": 27.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 1280], [16, 128, 1280], [128, 128, 11], [], [], [], [], [], [], [], []]",
+   "us": 1886.7364999992424,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 19, 7], [1024, 1024, 5, 1], [], [], [], [], [], [], []]",
+   "us": 1821.872249999571,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 12, 11], [1024, 1024, 5, 1], [], [], [], [], [], [], []]",
+   "us": 1818.0249999998778,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 26, 5], [1024, 1024, 5, 1], [], [], [], [], [], [], []]",
+   "us": 1807.8322500000504,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 43, 3], [1024, 1024, 5, 1], [], [], [], [], [], [], []]",
+   "us": 1807.1847500000877,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 64, 2], [1024, 1024, 5, 1], [], [], [], [], [], [], []]",
+   "us": 1805.2647499997984,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 768, 128], [16, 192, 130], [768, 192, 3], [], [], [], [], [], [], [], []]",
+   "us": 1633.904499999684,
+   "calls": 12.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 768, 130], [192, 768, 3], [], [], [], [], [], [], [], []]",
+   "us": 1595.409499999776,
+   "calls": 12.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [384, 192, 1, 5], [], [], [], [], [], [], []]",
+   "us": 1586.3764999999294,
+   "calls": 32.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 19, 7], [16, 512, 55, 7], [1024, 512, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 1448.4242500000328,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 12, 11], [16, 512, 35, 11], [1024, 512, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 1435.5679999998683,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 43, 3], [16, 512, 127, 3], [1024, 512, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 1427.5919999996404,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 26, 5], [16, 512, 76, 5], [1024, 512, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 1426.5845000002591,
+   "calls": 3.0
+  },
+  {
+   "op": "_ZN17cutlass__5x_cudnn6KernelINS_4conv6kernel23ImplicitGemmConvolutionINS1_11threadblock22ImplicitGemmMultistageINS_4gemm9GemmShapeILi64ELi64ELi32EEENS4_52Conv2dWgradOutputGradientTileAccessIteratorOptimizedINS_11MatrixShapeILi64ELi32EEENS_10bfloat16_tENS_9transform29PitchLinearWarpRakedThreadMapINS_16PitchLinearShapeILi64ELi32EEELi128ENSF_ILi8ELi4EEELi8EEENS_12AlignedArrayISC_Li8ELi16EEEEENSD_11threadblock25RegularTileAccessIteratorISB_SC_NS_6layout40ColumnMajorTensorOpMultiplicandCongruousILi16ELi64EEELi1ESI_Li16EEELNS_4arch14CacheOperation4KindE0ENS4_48Conv2dWgradActivationTileAccessIteratorOptimizedINSA_ILi32ELi64EEESC_SI_SK_EENSN_ISW_SC_NSO_37RowMajorTensorOpMultiplicandCongruousILi16ELi64EEELi0ESI_Li16EEELSU_0ENS6_11threadblock9MmaPolicyINS6_4warp11MmaTensorOpINS7_ILi32ELi32ELi32EEESC_SQ_SC_SZ_fNSO_8RowMajorENS13_17MmaTensorOpPolicyINSS_3MmaINS7_ILi16ELi8ELi16EEELi32ESC_S16_SC_NSO_11ColumnMajorEfS16_NSS_13OpMultiplyAddEEENSA_ILi1ELi1EEEEELi1ELb0EbEENSA_ILi0ELi0EEES1G_Li1EEELi10EbEENS_8epilogue11threadblock8EpilogueIS8_S1F_Li1ENS1K_22PredicatedTileIteratorINS1K_26OutputTileOptimalThreadMapINS1K_15OutputTileShapeILi64ELi8ELi2ELi1ELi1EEENS1O_ILi1ELi4ELi1ELi1ELi4EEELi128ELi4ELi32EEEfLb0ENSO_9NoPermuteELb0EEENS1J_4warp24FragmentIteratorTensorOpIS15_S19_fNS_5ArrayIfLi4ELb1EEES16_EENS1U_20TileIteratorTensorOpIS15_S19_fS16_EENS1K_18SharedLoadIteratorINS1R_18CompactedThreadMapEfLi16EEENS1J_6thread17LinearCombinationIfLi4EffLNS24_9ScaleType4KindE0ELNS_15FloatRoundStyleE2EEENSA_ILi0ELi8EEELi2ELi1EEENS11_30GemmIdentityThreadblockSwizzleILi4EEELNS1_8OperatorE2ENS1_17Conv2dProblemSizeELNS1_9GroupModeE0EEEEEvNT_6ParamsE",
+   "shapes": "[]",
+   "us": 1416.0325000003868,
+   "calls": 39.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 1280], [16, 128, 1280], [128, 128, 7], [], [], [], [], [], [], [], []]",
+   "us": 1384.728499999881,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 64, 1, 2560], [256, 4, 1, 41], [], [], [], [], [], [], []]",
+   "us": 1375.4562499999665,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 64, 2], [16, 512, 190, 2], [1024, 512, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 1358.0,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 64, 2560], [64, 64, 11], [], [], [], [], [], [], [], []]",
+   "us": 1296.808000000543,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 16, 10240], [16, 16, 11], [], [], [], [], [], [], [], []]",
+   "us": 1252.7600000007078,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 5120], [16, 32, 5120], [32, 32, 11], [], [], [], [], [], [], [], []]",
+   "us": 1222.6074999999546,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 16, 10240], [16, 16, 7], [], [], [], [], [], [], [], []]",
+   "us": 1138.3767499996611,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1024, 40], [16, 1024, 40], [1024, 1024, 5], [], [], [], [], [], [], [], []]",
+   "us": 1135.8725000003615,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 5120], [16, 32, 5120], [32, 32, 7], [], [], [], [], [], [], [], []]",
+   "us": 1069.6562500004948,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 64, 2560], [64, 64, 7], [], [], [], [], [], [], [], []]",
+   "us": 1035.5290000003151,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 192, 128], [192, 192, 1], [], [], [], [], [], [], [], []]",
+   "us": 1030.7767500009504,
+   "calls": 53.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 512, 35, 11], [1024, 512, 5, 1], [], [], [], [], [], [], []]",
+   "us": 998.0327500003186,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 512, 55, 7], [1024, 512, 5, 1], [], [], [], [], [], [], []]",
+   "us": 994.4002500001079,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 512, 190, 2], [1024, 512, 5, 1], [], [], [], [], [], [], []]",
+   "us": 991.1440000002403,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 512, 127, 3], [1024, 512, 5, 1], [], [], [], [], [], [], []]",
+   "us": 989.9050000000061,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 512, 76, 5], [1024, 512, 5, 1], [], [], [], [], [], [], []]",
+   "us": 989.1604999994961,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 16, 10240], [16, 16, 3], [], [], [], [], [], [], [], []]",
+   "us": 974.1119999996736,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 16, 1, 10240], [64, 4, 1, 41], [], [], [], [], [], [], []]",
+   "us": 973.8005000000339,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 160], [16, 256, 160], [256, 256, 11], [], [], [], [], [], [], [], []]",
+   "us": 947.1765000001469,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 1280], [16, 128, 1280], [128, 128, 3], [], [], [], [], [], [], [], []]",
+   "us": 940.9682499987684,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 256, 1, 640], [1024, 4, 1, 41], [], [], [], [], [], [], []]",
+   "us": 917.0162500000661,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 384, 128], [16, 192, 128], [384, 192, 1], [], [], [], [], [], [], [], []]",
+   "us": 905.5600000005652,
+   "calls": 29.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 1, 1280], [128, 128, 1, 11], [], [], [], [], [], [], []]",
+   "us": 804.4165000003486,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 130], [192, 768, 1, 3], [], [], [], [], [], [], []]",
+   "us": 779.2005000001732,
+   "calls": 12.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 5120], [16, 32, 5120], [32, 32, 3], [], [], [], [], [], [], [], []]",
+   "us": 774.8159999998752,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 64, 2560], [64, 64, 3], [], [], [], [], [], [], [], []]",
+   "us": 739.4962500000402,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 35, 11], [16, 128, 104, 11], [512, 128, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 734.7522500004852,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 1, 40], [1024, 1024, 1, 5], [], [], [], [], [], [], []]",
+   "us": 730.2082500000179,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 55, 7], [16, 128, 163, 7], [512, 128, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 718.1122500002602,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 127, 3], [16, 128, 380, 3], [512, 128, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 714.3764999995619,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 160], [16, 256, 160], [256, 256, 7], [], [], [], [], [], [], [], []]",
+   "us": 700.7199999996956,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 190, 2], [16, 128, 569, 2], [512, 128, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 700.6962500004884,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 76, 5], [16, 128, 228, 5], [512, 128, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 700.1365000001024,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 130], [768, 192, 1, 3], [], [], [], [], [], [], []]",
+   "us": 630.7680000001205,
+   "calls": 12.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 1, 1280], [128, 128, 1, 7], [], [], [], [], [], [], []]",
+   "us": 595.4730000002819,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 16, 1, 10240], [16, 16, 1, 11], [], [], [], [], [], [], []]",
+   "us": 563.720749999964,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 64, 1, 2560], [64, 64, 1, 11], [], [], [], [], [], [], []]",
+   "us": 525.3042500000738,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 160], [16, 256, 160], [256, 256, 3], [], [], [], [], [], [], [], []]",
+   "us": 470.15200000016193,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 16, 1, 10240], [16, 16, 1, 7], [], [], [], [], [], [], []]",
+   "us": 459.49625000028755,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 1, 5120], [32, 32, 1, 11], [], [], [], [], [], [], []]",
+   "us": 422.3917499999807,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 256, 1, 160], [256, 256, 1, 11], [], [], [], [], [], [], []]",
+   "us": 420.8795000003738,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 64, 1, 2560], [64, 64, 1, 7], [], [], [], [], [], [], []]",
+   "us": 419.58400000021356,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [192, 192, 1, 1], [], [], [], [], [], [], []]",
+   "us": 414.54475000018056,
+   "calls": 53.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 163, 7], [512, 128, 5, 1], [], [], [], [], [], [], []]",
+   "us": 397.79174999997485,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 104, 11], [512, 128, 5, 1], [], [], [], [], [], [], []]",
+   "us": 397.35224999982165,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 380, 3], [512, 128, 5, 1], [], [], [], [], [], [], []]",
+   "us": 396.7277500001146,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 569, 2], [512, 128, 5, 1], [], [], [], [], [], [], []]",
+   "us": 396.3117500002263,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 228, 5], [512, 128, 5, 1], [], [], [], [], [], [], []]",
+   "us": 396.2320000001273,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 1, 10240], [16, 1, 15], [], [], [], [], [], [], [], []]",
+   "us": 393.56850000035774,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 128, 1, 1280], [128, 128, 1, 3], [], [], [], [], [], [], []]",
+   "us": 387.51275000003807,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [384, 192, 1, 1], [], [], [], [], [], [], []]",
+   "us": 379.64800000052855,
+   "calls": 29.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 16, 1, 10240], [16, 16, 1, 3], [], [], [], [], [], [], []]",
+   "us": 373.69625000007363,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 1, 5120], [32, 32, 1, 7], [], [], [], [], [], [], []]",
+   "us": 367.57525000019086,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 569, 2], [16, 32, 1707, 2], [128, 32, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 356.96774999993795,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 228, 5], [16, 32, 683, 5], [128, 32, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 356.7920000002632,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 104, 11], [16, 32, 311, 11], [128, 32, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 356.66349999974045,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 163, 7], [16, 32, 488, 7], [128, 32, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 354.6962500000882,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 380, 3], [16, 32, 1138, 3], [128, 32, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 354.5037500003091,
+   "calls": 3.0
+  },
+  {
+   "op": "_ZN17cutlass__5x_cudnn6KernelINS_4conv6kernel23ImplicitGemmConvolutionINS1_11threadblock22ImplicitGemmMultistageINS_4gemm9GemmShapeILi64ELi256ELi32EEENS4_52Conv2dWgradOutputGradientTileAccessIteratorOptimizedINS_11MatrixShapeILi64ELi32EEENS_10bfloat16_tENS_9transform29PitchLinearWarpRakedThreadMapINS_16PitchLinearShapeILi64ELi32EEELi128ENSF_ILi8ELi4EEELi8EEENS_12AlignedArrayISC_Li8ELi16EEEEENSD_11threadblock25RegularTileAccessIteratorISB_SC_NS_6layout40ColumnMajorTensorOpMultiplicandCongruousILi16ELi64EEELi1ESI_Li16EEELNS_4arch14CacheOperation4KindE0ENS4_48Conv2dWgradActivationTileAccessIteratorOptimizedINSA_ILi32ELi256EEESC_NSE_INSF_ILi256ELi32EEELi128ESH_Li8EEESK_EENSN_ISW_SC_NSO_37RowMajorTensorOpMultiplicandCongruousILi16ELi64EEELi0ESY_Li16EEELSU_0ENS6_11threadblock9MmaPolicyINS6_4warp11MmaTensorOpINS7_ILi64ELi64ELi32EEESC_SQ_SC_S11_fNSO_8RowMajorENS15_17MmaTensorOpPolicyINSS_3MmaINS7_ILi16ELi8ELi16EEELi32ESC_S18_SC_NSO_11ColumnMajorEfS18_NSS_13OpMultiplyAddEEENSA_ILi1ELi1EEEEELi1ELb0EbEENSA_ILi0ELi0EEES1I_Li1EEELi4EbEENS_8epilogue11threadblock8EpilogueIS8_S1H_Li1ENS1M_22PredicatedTileIteratorINS1M_26OutputTileOptimalThreadMapINS1M_15OutputTileShapeILi256ELi8ELi1ELi1ELi1EEENS1Q_ILi1ELi8ELi1ELi1ELi8EEELi128ELi4ELi32EEEfLb0ENSO_9NoPermuteELb0EEENS1L_4warp24FragmentIteratorTensorOpIS17_S1B_fNS_5ArrayIfLi4ELb1EEES18_EENS1W_20TileIteratorTensorOpIS17_S1B_fS18_EENS1M_18SharedLoadIteratorINS1T_18CompactedThreadMapEfLi16EEENS1L_6thread17LinearCombinationIfLi4EffLNS26_9ScaleType4KindE0ELNS_15FloatRoundStyleE2EEENSA_ILi0ELi8EEELi2ELi1EEENS13_30GemmIdentityThreadblockSwizzleILi4EEELNS1_8OperatorE2ENS1_17Conv2dProblemSizeELNS1_9GroupModeE0EEEEEvNT_6ParamsE",
+   "shapes": "[]",
+   "us": 343.70400000009977,
+   "calls": 5.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 64, 1, 2560], [64, 64, 1, 3], [], [], [], [], [], [], []]",
+   "us": 316.47150000030524,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 1, 5120], [32, 32, 1, 3], [], [], [], [], [], [], []]",
+   "us": 305.2804999997461,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 256, 1, 160], [256, 256, 1, 7], [], [], [], [], [], [], []]",
+   "us": 291.5365000003294,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 683, 5], [16, 1, 2048, 5], [32, 1, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 207.44024999976682,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 488, 7], [16, 1, 1463, 7], [32, 1, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 205.48825000020588,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 311, 11], [16, 1, 931, 11], [32, 1, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 205.01575000032608,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 12, 11], [16, 1024, 12, 11], [1, 1024, 3, 1], [], [], [], [], [], [], [], []]",
+   "us": 204.04799999982788,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 1, 160], [1024, 4, 1, 41], [], [], [], [], [], [], []]",
+   "us": 202.09574999984034,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 1707, 2], [16, 1, 5120, 2], [32, 1, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 199.9602499999164,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 1138, 3], [16, 1, 3414, 3], [32, 1, 5, 1], [], [], [], [], [], [], [], []]",
+   "us": 199.85600000001432,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 26, 5], [16, 1024, 26, 5], [1, 1024, 3, 1], [], [], [], [], [], [], [], []]",
+   "us": 195.31200000007811,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 19, 7], [16, 1024, 19, 7], [1, 1024, 3, 1], [], [], [], [], [], [], [], []]",
+   "us": 190.32024999962596,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 43, 3], [16, 1024, 43, 3], [1, 1024, 3, 1], [], [], [], [], [], [], [], []]",
+   "us": 186.02400000019406,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 19, 7], [1, 1024, 3, 1], [], [], [], [], [], [], []]",
+   "us": 185.98425000040152,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 12, 11], [1, 1024, 3, 1], [], [], [], [], [], [], []]",
+   "us": 185.16000000025815,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 26, 5], [1, 1024, 3, 1], [], [], [], [], [], [], []]",
+   "us": 184.31174999975337,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 43, 3], [1, 1024, 3, 1], [], [], [], [], [], [], []]",
+   "us": 183.82424999936484,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 64, 2], [16, 1024, 64, 2], [1, 1024, 3, 1], [], [], [], [], [], [], [], []]",
+   "us": 182.92775000049733,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 64, 2], [1, 1024, 3, 1], [], [], [], [], [], [], []]",
+   "us": 179.52000000030966,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 256, 1, 160], [256, 256, 1, 3], [], [], [], [], [], [], []]",
+   "us": 176.27999999999884,
+   "calls": 6.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1024, 1, 40], [1, 1024, 1, 3], [], [], [], [], [], [], []]",
+   "us": 168.4962499999965,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 10240], [16, 16, 10240], [1, 16, 7], [], [], [], [], [], [], [], []]",
+   "us": 167.6882499999483,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 488, 7], [128, 32, 5, 1], [], [], [], [], [], [], []]",
+   "us": 150.85574999982782,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 1707, 2], [128, 32, 5, 1], [], [], [], [], [], [], []]",
+   "us": 150.57600000045932,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 311, 11], [128, 32, 5, 1], [], [], [], [], [], [], []]",
+   "us": 150.54400000030728,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 1138, 3], [128, 32, 5, 1], [], [], [], [], [], [], []]",
+   "us": 150.44850000014412,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 32, 683, 5], [128, 32, 5, 1], [], [], [], [], [], [], []]",
+   "us": 149.60000000015134,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 1280], [16, 1, 10240], [128, 1, 16], [], [], [], [], [], [], [], []]",
+   "us": 143.56799999985378,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 128, 1280], [16, 256, 160], [256, 128, 16], [], [], [], [], [], [], [], []]",
+   "us": 139.32825000036974,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 1, 10240], [64, 1, 8], [], [], [], [], [], [], [], []]",
+   "us": 128.38399999997637,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 64, 2560], [16, 128, 1280], [128, 64, 4], [], [], [], [], [], [], [], []]",
+   "us": 123.26399999982095,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 5120], [16, 1, 10240], [32, 1, 4], [], [], [], [], [], [], [], []]",
+   "us": 114.52000000022235,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 32, 5120], [32, 16, 4], [], [], [], [], [], [], [], []]",
+   "us": 113.9194999999163,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 40], [16, 1024, 40], [1, 1024, 3], [], [], [], [], [], [], [], []]",
+   "us": 112.60024999977031,
+   "calls": 3.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 32, 5120], [16, 64, 2560], [64, 32, 4], [], [], [], [], [], [], [], []]",
+   "us": 110.28824999993958,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 160], [16, 512, 20], [512, 256, 16], [], [], [], [], [], [], [], []]",
+   "us": 108.20774999989953,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 256, 160], [16, 1, 10240], [256, 1, 128], [], [], [], [], [], [], [], []]",
+   "us": 100.62400000008347,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 768, 128], [192, 768, 5], [], [], [], [], [], [], [], []]",
+   "us": 99.72799999988638,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [16, 1, 1, 15], [], [], [], [], [], [], []]",
+   "us": 97.92800000004354,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 96, 128], [192, 96, 1], [], [], [], [], [], [], [], []]",
+   "us": 92.20799999962037,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 128], [192, 768, 1, 5], [], [], [], [], [], [], []]",
+   "us": 90.9439999998292,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 16, 1, 10240], [1, 16, 1, 7], [], [], [], [], [], [], []]",
+   "us": 90.39174999990792,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution_transpose",
+   "shapes": "[[16, 128, 1, 1280], [128, 64, 1, 4], [], [], [], [], [], [], [], []]",
+   "us": 72.28000000009342,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution_transpose",
+   "shapes": "[[16, 32, 1, 5120], [32, 16, 1, 4], [], [], [], [], [], [], [], []]",
+   "us": 69.08825000004435,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 20], [16, 192, 20], [512, 192, 7], [], [], [], [], [], [], [], []]",
+   "us": 66.3037500003411,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 5120, 2], [32, 1, 5, 1], [], [], [], [], [], [], []]",
+   "us": 66.07174999996641,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 2048, 5], [32, 1, 5, 1], [], [], [], [], [], [], []]",
+   "us": 65.96000000012282,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 931, 11], [32, 1, 5, 1], [], [], [], [], [], [], []]",
+   "us": 65.84799999984534,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 3414, 3], [32, 1, 5, 1], [], [], [], [], [], [], []]",
+   "us": 65.6159999999145,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution_transpose",
+   "shapes": "[[16, 256, 1, 160], [256, 128, 1, 16], [], [], [], [], [], [], [], []]",
+   "us": 65.3925000000163,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1463, 7], [32, 1, 5, 1], [], [], [], [], [], [], []]",
+   "us": 61.75200000000768,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution_transpose",
+   "shapes": "[[16, 64, 1, 2560], [64, 32, 1, 4], [], [], [], [], [], [], [], []]",
+   "us": 59.960000000217406,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1536, 1], [16, 768, 1], [1536, 768, 1], [], [], [], [], [], [], [], []]",
+   "us": 58.79199999989942,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 1025, 128], [192, 1025, 1], [], [], [], [], [], [], [], []]",
+   "us": 57.98399999999674,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 192, 128], [192, 192, 3], [], [], [], [], [], [], [], []]",
+   "us": 55.55199999973411,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 96, 128], [16, 192, 128], [96, 192, 1], [], [], [], [], [], [], [], []]",
+   "us": 55.16024999986985,
+   "calls": 4.0
+  },
+  {
+   "op": "void convolve_common_engine_float_NHWC<__nv_bfloat16, __nv_bfloat16, 128, 5, 5, 3, 3, 3, true, false, false, false, false>(int, int, int, __nv_bfloat16 const*, __nv_bfloat16 const*, int, __nv_bfloat16*, conv_kernel_common_params, unsigned long long, unsigned long, float, float, bool, __nv_bfloat16 const*, __nv_bfloat16 const*, bool, bool)",
+   "shapes": "[]",
+   "us": 46.63999999997759,
+   "calls": 2.0
+  },
+  {
+   "op": "aten::cudnn_convolution_transpose",
+   "shapes": "[[16, 512, 1, 20], [512, 256, 1, 16], [], [], [], [], [], [], [], []]",
+   "us": 44.04800000016985,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 6144, 1], [16, 768, 1], [6144, 768, 1], [], [], [], [], [], [], [], []]",
+   "us": 39.1837499999383,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [32, 1, 1, 4], [], [], [], [], [], [], []]",
+   "us": 36.78399999999965,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1025, 1, 128], [192, 1025, 1, 1], [], [], [], [], [], [], []]",
+   "us": 34.936000000052445,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 1], [1536, 768, 1, 1], [], [], [], [], [], [], []]",
+   "us": 33.01600000003964,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 20], [512, 192, 1, 7], [], [], [], [], [], [], []]",
+   "us": 28.98400000003312,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [256, 1, 1, 128], [], [], [], [], [], [], []]",
+   "us": 23.727750000056403,
+   "calls": 1.0
+  },
+  {
+   "op": "void convolve_common_engine_float_NHWC<__nv_bfloat16, __nv_bfloat16, 128, 6, 7, 3, 3, 5, true, false, false, false, false>(int, int, int, __nv_bfloat16 const*, __nv_bfloat16 const*, int, __nv_bfloat16*, conv_kernel_common_params, unsigned long long, unsigned long, float, float, bool, __nv_bfloat16 const*, __nv_bfloat16 const*, bool, bool)",
+   "shapes": "[]",
+   "us": 23.727750000056403,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [64, 1, 1, 8], [], [], [], [], [], [], []]",
+   "us": 23.55199999990873,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [128, 1, 1, 16], [], [], [], [], [], [], []]",
+   "us": 23.08800000006886,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 96, 1, 128], [192, 96, 1, 1], [], [], [], [], [], [], []]",
+   "us": 22.96800000010262,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [96, 192, 1, 1], [], [], [], [], [], [], []]",
+   "us": 22.768000000025495,
+   "calls": 4.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [192, 192, 1, 3], [], [], [], [], [], [], []]",
+   "us": 22.615999999990663,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 128], [16, 1, 128], [192, 1, 3], [], [], [], [], [], [], [], []]",
+   "us": 21.880000000062864,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 16, 10240], [16, 1, 10240], [16, 1, 1], [], [], [], [], [], [], [], []]",
+   "us": 21.583999999973457,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 1, 128], [16, 192, 128], [1, 192, 1], [], [], [], [], [], [], [], []]",
+   "us": 20.584000000322703,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 10240], [16, 1, 1, 1], [], [], [], [], [], [], []]",
+   "us": 16.832250000014028,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 1], [6144, 768, 1, 1], [], [], [], [], [], [], []]",
+   "us": 13.56800000003932,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 512, 1], [16, 768, 1], [512, 768, 1], [], [], [], [], [], [], [], []]",
+   "us": 12.495999999999185,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::convolution_backward",
+   "shapes": "[[16, 192, 1], [16, 768, 1], [192, 768, 1], [], [], [], [], [], [], [], []]",
+   "us": 8.879999999859137,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 1], [512, 768, 1, 1], [], [], [], [], [], [], []]",
+   "us": 7.1120000000082655,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 768, 1, 1], [192, 768, 1, 1], [], [], [], [], [], [], []]",
+   "us": 5.016000000068971,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 1, 1, 128], [192, 1, 1, 3], [], [], [], [], [], [], []]",
+   "us": 4.687999999989415,
+   "calls": 1.0
+  },
+  {
+   "op": "aten::cudnn_convolution",
+   "shapes": "[[16, 192, 1, 128], [1, 192, 1, 1], [], [], [], [], [], [], []]",
+   "us": 3.8559999999197316,
+   "calls": 1.0
+  }
+ ],
+ "decoder": {
+  "label": "decoder Generator fwd+bwd (isolated)",
+  "total_us_per_step": 74931.87500000087,
+  "conv_us": 45125.574500000395,
+  "transpose_us": 8827.462999999843,
+  "glue_us": 20978.83750000063,
+  "conv_share": 0.6022213443878172,
+  "glue_plus_transpose_share": 0.39777865561218273
+ },
+ "discriminator": {
+  "label": "discriminator fwd+bwd (isolated)",
+  "total_us_per_step": 110311.1054999986,
+  "conv_us": 78126.4674999994,
+  "transpose_us": 10134.768249999343,
+  "glue_us": 22049.869749999853,
+  "conv_share": 0.7082375536522966,
+  "glue_plus_transpose_share": 0.29176244634770343
+ }
+}

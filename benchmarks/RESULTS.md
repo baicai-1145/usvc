@@ -683,3 +683,98 @@ python benchmarks/verify_infer.py && python benchmarks/verify_infer_e2e.py
 > Run-to-run variance note: the generator replay time varies 17.5-22.8 ms (fp16) across
 > processes because cudnn autotune picks different conv algorithms at capture time
 > (measurement repeated across 4+ sessions); the ranges above reflect that.
+
+---
+
+# task-20 — Triton fused conv1d+leaky+residual (training estimate DISPROVEN, inference shipped opt-in)
+
+Commit: see git log. All raw artifacts in `.tmp/task20/`.
+
+## Verdict first (honest closure per task details item 1)
+
+The task-3 estimate "Triton fused conv+activation+residual ⇒ 1.2-1.5x training step" is
+**disproven for the resblock scope**: measured end-to-end ceiling at the real training
+config (b48/f128, CUDA-graph replay, bf16) is **1.024x** (2.3% step saving). Below the 1.1x
+bar, so training fusion is NOT enabled. Details below. The inference-forward fusion — the
+task-4-documented lever — IS implemented and shipped opt-in with real gains.
+
+## Why the estimate fails (measured, CUDA-graph replay of exact fwd+bwd pair)
+
+Per-pair fwd+bwd time at real shapes (B=48, segment=10240 samples), fused-vs-eager:
+
+| stage | eager k3/k7/k11 (us) | fused k3/k7/k11 (us) | ratio |
+|---|---|---|---|
+| C256 T640   | 1901/3264/4524 | 2185/4263/6271 | 0.87/0.77/0.72x — cudnn wins |
+| C128 T1280  | 1442/2162/2807 | 1291/2374/3431 | 1.12/0.91/0.82x — mixed |
+| C64 T2560   | 1203/1625/1976 | 891/1480/2044  | 1.35/1.10/0.97x — k3 only |
+| C32 T5120   | 1136/1382/1632 | 721/981/1319   | 1.58/1.41/1.24x — wins |
+| C16 T10240  | 1387/1588/2096 | 925/1209/1796  | 1.50/1.31/1.17x — wins |
+
+Best-shape-routing total saving over the whole decoder resblock chain: **8.6 ms of a 369 ms
+step = 2.3%**. Root causes of the gap vs the 1.2-1.5x estimate:
+
+1. The estimate extrapolated glue share incorrectly: much of the measured step glue is OUTSIDE
+   the decoder resblocks (attention/posterior/mel chain/discriminator). The discriminator
+   (grouped conv1d `Conv1d(256,1024,41,4,groups=64)` chain) is comparable in cost to the whole
+   decoder — measured isolated fwd+bwd 110ms vs decoder 75ms at b16 — and is out of resblock
+   fusion scope.
+2. The compute-bound stages (C256/C128, where most decoder conv time lives) do NOT benefit:
+   cudnn cutlass kernels already saturate tensor cores; Triton implicit-GEMM loses 0.7-0.9x there.
+   Only the cheap memory-bound stages (C16-64) win 1.2-1.6x — but they are the minority of time.
+3. Backward is the bulk of pair time (≈2x fwd) and backward fusion gains are much smaller than
+   forward: wgrad reduction is cudnn's strongest kernel family (measured: naive Triton wgrad
+   0.27-0.55x of cudnn at C32+; even with B/T split-parallelism only C16 wins 2.2x). The shipped
+   hybrid backward (Triton fused leaky-dgrad + cudnn wgrad) is what the fused column measures.
+
+## What IS shipped
+
+`usvc/_triton/fused_conv1d.py` — reusable module (applies to any conv1d chain):
+- `conv1d_fused`: implicit-GEMM conv1d (NCHW native — zero cudnn nchw<->nhwc transpose),
+  prologue-fused leaky_relu on load, epilogue-fused bias/residual/leaky. fp32 accumulate;
+  optional fp16-acc (`acc_fp16=True`, fp16 inputs only) per lead directive — measured no
+  benefit at memory-bound shapes (they are bandwidth-bound, not math-bound), kept for
+  compute-bound future shapes.
+- `conv1d_dgrad` (fused leaky backward at output position — mathematically correct placement),
+  `conv1d_wgrad` (fp32 atomic split-B/T reduction), `ResBlockPairFused` autograd.Function
+  with full fused backward. Correctness: fp16 ULP-level vs fp32-truth autograd
+  (tests/test_triton_fusion.py, 16/16 pass).
+
+`nsf_hifigan.Generator._use_fused` (inference opt-in, engine flag `vocoder_fused`):
+- C<=128 resblocks route to fused Triton conv; C256 stays cudnn.
+- Measured on the real openvpi ckpt, B=1, T=578 frames (296k samples):
+  fp32: eager 30.5ms / CL 30.3ms / **fused 21.7ms (-29% vs both)**
+  fp16 weights: eager 17.9ms / CL 14.3ms / **fused 13.0ms (-8.6% vs CL)**
+- Numerics vs fp32 eager: max rel diff ~2% on tanh waveform output — same magnitude as the
+  existing CL path (1.3-1.7%), both dominated by conv-reorder noise amplification through
+  the 256x upsample chain (documented in task-4: conv kernel shape ULP noise chaos-amplifies).
+  Cosine > 0.999 (test guard).
+- NOTE: `_use_fused` is NCHW-path; `_use_cl` takes precedence if both set. fp32 inference
+  benefits most; fp16 serving keeps CL+graph as the default.
+
+## fp16 tensor-core accumulation experiment (lead directive)
+
+`ACC_FP16` implemented and benchmarked at all inference shapes: differences ≤ measurement
+noise (e.g. C64 K3 96us fp32-acc vs 91us fp16-acc; C32 K3 104 vs 198us — regression! fp16-acc
+can be SLOWER due to extra convert instructions in the epilogue chain). Memory-bound convs
+gain nothing from faster math. Backward stays fp32-acc as directed.
+
+## Residual levers (honest, for future tasks)
+
+1. The real remaining fusion target is the **discriminator** (grouped conv1d chain, ~30-50%
+   of step conv time): grouped convs are exactly where cudnn is weakest (grouped direct kernels)
+   and glue/transposes are proportionally large. Out of task-20's resblock scope; needs its own
+   kernel engineering task with MPD/MSD shape coverage.
+2. VRAM savings of fusion (c-never-materialized, fewer intermediates) may enable larger batch
+   under the 12GB ceiling — potentially more throughput than the 2.3% time saving — but this
+   was not validated within the task budget and requires backward fusion to be worth enabling.
+3. wgrad engineering (two-stage deterministic reduction) would be needed to extend fusion wins
+   to C64+; multi-hour work with uncertain ROI, documented not done.
+
+## Reproduction
+
+```bash
+python .tmp/task20/test_correctness.py        # kernel-level vs torch autograd
+python .tmp/task20/test_pair.py               # pair-level fwd+bwd correctness+speed
+python .tmp/task20/bench_vocoder.py           # real-ckpt vocoder fp32/fp16 paths
+python -m pytest tests/test_triton_fusion.py  # 16/16 pass
+```

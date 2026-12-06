@@ -1,0 +1,282 @@
+{
+ "C256_T640": {
+  "total_us": 7950.929500000002,
+  "conv_us": 3269.8686250000037,
+  "transp_us": 1589.1082500000027,
+  "glue_us": 3091.9526249999954,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15271.21299999999
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2346.470000000003
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2344.998000000016
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    2012.3889999999765
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1743.1409999999578
+   ],
+   [
+    "Memset (Device)",
+    311.4880000000521
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    295.80999999998676
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    216.32000000000835
+   ]
+  ]
+ },
+ "C128_T1280": {
+  "total_us": 6419.609749999994,
+  "conv_us": 1913.018125000002,
+  "transp_us": 1514.3290000000043,
+  "glue_us": 2992.2626249999894,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15096.616999999955
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2358.4220000000123
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2341.37299999999
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1710.8269999999857
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    1709.8719999999926
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    297.5569999999984
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    158.52999999996769
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_bwd_firs",
+    144.046000000013
+   ]
+  ]
+ },
+ "C64_T2560": {
+  "total_us": 5746.635749999992,
+  "conv_us": 1214.4451249999956,
+  "transp_us": 1488.7094999999965,
+  "glue_us": 3043.4811250000002,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15059.988
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2354.8489999999974
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2319.516000000007
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    2236.119999999994
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1696.752000000015
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    296.5529999999949
+   ],
+   [
+    "Memset (Device)",
+    144.51399999997875
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    124.83599999999933
+   ]
+  ]
+ },
+ "C32_T5120": {
+  "total_us": 5525.562000000006,
+  "conv_us": 987.6054999999978,
+  "transp_us": 1519.3642500000028,
+  "glue_us": 3018.592250000007,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15062.551000000018
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2345.433000000002
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2318.2339999999926
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    1998.4289999999892
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1696.6989999999942
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    291.35999999999603
+   ],
+   [
+    "Memset (Device)",
+    209.15200000005825
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    117.72800000000939
+   ]
+  ]
+ },
+ "C16_T10240": {
+  "total_us": 6261.291124999995,
+  "conv_us": 1618.6394999999966,
+  "transp_us": 1664.6122499999942,
+  "glue_us": 2978.039375000008,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15089.133000000038
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2360.776000000014
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2324.395000000006
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1683.0589999999966
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    1648.908000000015
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    303.8710000000078
+   ],
+   [
+    "Memset (Device)",
+    191.6769999999642
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    116.32000000001472
+   ]
+  ]
+ },
+ "k7_C16_T10240": {
+  "total_us": 6844.8322500000095,
+  "conv_us": 2197.567125000005,
+  "transp_us": 1665.4905000000028,
+  "glue_us": 2981.774625000002,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15098.437000000014
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2374.2140000000004
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2325.281999999997
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1685.9789999999884
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    1643.8690000000151
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    291.3949999999977
+   ],
+   [
+    "Memset (Device)",
+    210.66299999998864
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    117.54000000001133
+   ]
+  ]
+ },
+ "k11_C16_T10240": {
+  "total_us": 8328.391374999996,
+  "conv_us": 3676.888749999999,
+  "transp_us": 1668.4486249999952,
+  "glue_us": 2983.0540000000015,
+  "glue_top": [
+   [
+    "void at::native::vectorized_elementwise_kernel<4, at::native",
+    15095.627999999995
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::CUD",
+    2338.2209999999914
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 4, at::native::gpu_",
+    2324.3239999999896
+   ],
+   [
+    "void at::native::unrolled_elementwise_kernel<at::native::dir",
+    1696.039000000008
+   ],
+   [
+    "void at::native::reduce_kernel<512, 1, at::native::ReduceOp<",
+    1623.5269999999846
+   ],
+   [
+    "void at::native::elementwise_kernel<128, 2, at::native::gpu_",
+    296.7400000000016
+   ],
+   [
+    "Memset (Device)",
+    262.0160000000524
+   ],
+   [
+    "void at::native::(anonymous namespace)::weight_norm_fwd_firs",
+    118.7849999999844
+   ]
+  ]
+ }
+}

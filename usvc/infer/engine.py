@@ -123,7 +123,8 @@ class InferenceEngine:
     def __init__(self, config_path, ckpt_path, vocoder_dir=None, device="cuda",
                  half=False, diffusion_ckpt=None, diffusion_config=None,
                  reflow_ckpt=None, reflow_config=None, t_start=0.6,
-                 compile_graph=False, dec_cl=True, vocoder_cl=True, impl=None):
+                 compile_graph=False, dec_cl=True, vocoder_cl=True, impl=None,
+                 vocoder_fused=False):
         from .._device import resolve_impl
         if resolve_impl(impl) == "mlx":  # 委托 MlxInferenceEngine, torch 路径零改动
             from .mlx_engine import MlxInferenceEngine
@@ -203,6 +204,13 @@ class InferenceEngine:
                 from ..nn.cl_helper import clear_wn_cache
                 clear_wn_cache()
                 self.vocoder.generator._use_cl = True
+            if vocoder_fused:
+                # task-20: Triton fused conv1d+leaky+residual resblock 推理路径
+                # （C<=128 stage）。fp32 下比 eager/CL 快 1.28-1.4x（T=578 实测）；
+                # fp16 下与 CL 互有胜负（+8%@长序列）。数值：GEMM 重排 ULP 级，
+                # 余弦 >0.999（tests/test_triton_fusion.py 守卫）。与 vocoder_cl 互斥：
+                # _use_cl 优先级更高（forward 内先判 cl）。
+                self.vocoder.generator._use_fused = True
             if compile_graph:
                 # forward_cl + reduce-overhead 实测 1.80x (30->17ms); 先 _use_cl 再 compile
                 self._try_compile(self.vocoder, "generator", "reduce-overhead")
