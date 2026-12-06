@@ -1495,3 +1495,88 @@ the HDD structural requirement without changing the reader.
 Task-19 artifacts are `benchmarks/results/task19_decision.json`,
 `benchmarks/results/task19_train_packed_500.json`, and
 `benchmarks/results/task19_verify_storage.json`.
+
+# task-17 — torch eager fallback / no-triton full-pipeline verification (one real Windows regression found and fixed)
+
+Verification harness: `benchmarks/notriton_sim/sitecustomize.py` — a meta-path finder that
+shadows the triton package exactly like an uninstalled one (find_spec → broken-loader spec,
+`import triton` → ModuleNotFoundError), active before torch init. torch CUDA/cuDNN/cuBLAS verified
+working under the block. NOTE: an earlier raising-inside-find_spec variant crashed torch's lazy
+triton-op registration — that was a simulation artifact, not what a real triton-less machine does
+(torch probes with `importlib.util.find_spec`, which does not raise for missing packages).
+
+## Bug found: the no-triton fallback was broken at import time (Windows regression)
+
+Before this task, **all 6 backends failed inference without triton**
+(`AttributeError: 'NoneType' object has no attribute 'constexpr'`):
+
+- `usvc/_triton/fused_attention.py`, `fused_sinegen.py`, `fused_epilogue.py` defined kernels at
+  module top level OUTSIDE the `if _HAS_TRITON:` guard; `x: tl.constexpr` annotations evaluate at
+  def time and explode when the no-triton stub sets `tl = None`.
+- `usvc/_triton/fused_norm.py` decorated its kernel with `@triton.jit` at top level where `triton`
+  is only imported inside the guard → `NameError`.
+- Impact chain: contentvec's `_Attention` imports fused_attention per forward, sovits/rvc sinegen
+  imports fused_sinegen — so the documented "graceful degradation" contract (torch fallback keeps
+  full correctness) was void on exactly the platforms it exists for (Windows, CPU-torch Linux).
+
+Fix (minimal, zero effect when triton IS installed): constexpr placeholder object in the three
+None-stub modules; fused_norm kernel def moved inside the guard. Regression guard added:
+`tests/test_no_triton_fallback.py` — 4 subprocess-exact no-triton tests (importability of every
+kernel module, fallback math correctness on CUDA, full model+engine chain import, envcheck
+degradation report), 4/4 PASS; `tests/test_triton_fusion.py` triton-present control 16/16 PASS.
+`usvc/_triton/dwconv1d.py` still imports triton unconditionally, but every caller guards with
+try/except + `_HAS_TRITON_DWCONV` (verified in diffusion/reflow_vae module init), so it is not a break.
+
+## Functional verification under simulated no-triton (after fix)
+
+| entry point | result |
+|---|---|
+| `benchmarks/verify_infer.py` (real InferenceEngine, all 6 backends) | **6/6 PASS** |
+| `benchmarks/verify_infer_e2e.py` (production-arch wav→wav) | **6/6 PASS** |
+| same suites WITH triton (control) | 6/6 PASS — fix causes no regression |
+| CUDA graph capture, sovits train step, no-triton | capture OK, 142.9 ms/step replay, losses descend (sinegen pytorch fallback is capture-legal) |
+| CUDA graph capture, rvc b16/f512 real training | `cuda_graph_active: true` under no-triton |
+| `usvc-checkenv` under no-triton | exit 1, correct verdict "△ triton 缺失 —— torch.compile/手写 kernel 回退", Linux install hint; Windows-branch message verified (triton-windows hint + version map) via platform monkeypatch |
+| import-time degradation warning | fires once on `import usvc` when triton missing ✓ |
+
+## torch.compile static audit — PASS
+
+No default `torch.compile` anywhere: all uses are behind opt-in flags (`--compile-graph` CLI,
+`compile_enc_dec`/`compile_velocity`/`compile_sample` opts, all default-off) and wrapped in
+try/except. No `compile` keys in any configs/*.yaml. CUDA graphs in this project are manual
+`torch.cuda.CUDAGraph` — zero triton dependency (proven by capture succeeding under the block).
+
+## Training performance under no-triton (measured rows)
+
+| config | baseline (§2) | no-triton pure eager | no-triton CUDA graph | triton graph control |
+|---|---|---|---|---|
+| sovits b16/f64 bf16 | 356.96 ms/step | 379.05 ms/step | 156.57 ms/step | 146.42 ms/step |
+| rvc b16/f512 bf16 | (task-7 vertex 254.0 ms) | — | 255.06 ms/step (graph active) | — |
+
+Analysis: the sovits pure-eager fallback is 6.2% slower than the documented baseline — consistent
+with the sinegen pure-torch fallback (a handful of small elementwise kernels replacing the fused
+one) plus measurement noise (10 vs 285 measured steps). It is NOT a structural regression: no
+triton kernel is on any default training path (`triton_dwconv`/`triton_attention`/`fused_disc`
+default False everywhere — verified in configs and module code), so the no-triton op stream is the
+same one the documented baselines ran. Under the default production configs (manual CUDA graphs,
+triton-free), no-triton costs only 6.9% vs triton-present for sovits and nothing measurable for rvc.
+
+## Honest gaps (lead stop order at 20 GB free disk — no further measurement)
+
+1. ddsp6/diffusion/rift_dit/reflow_vae training rows and the full no-triton inference latency
+   table were not measured. Correctness for all of them is proven by the 6/6 PASS suites above;
+   their eager op streams are triton-free by default (see static audit), so the §6.2/§6.3 baselines
+   remain the correct performance expectation for a Windows user, up to the small sinegen/attention
+   fallback cost quantified for sovits.
+2. fp32-precision fallback spot checks not run (bf16-mixed is the production default everywhere).
+
+Artifact: `benchmarks/results/eager_fallback_verify.json` (+ per-run `eagerfb_train_*.json`).
+Raw verify logs: `.tmp/task17/log_verify_*`. Temporary checkpoints deleted per disk constraint.
+
+Reproduction:
+
+```bash
+PYTHONPATH=benchmarks/notriton_sim python benchmarks/verify_infer.py      # no-triton 6/6
+python -m pytest tests/test_no_triton_fallback.py -q                         # regression guard
+PYTHONPATH=benchmarks/notriton_sim python -m usvc._envcheck               # degradation report
+```

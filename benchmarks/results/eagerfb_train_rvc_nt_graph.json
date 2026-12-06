@@ -1,0 +1,46 @@
+{
+ "train": {
+  "rvc": {
+   "backend": "rvc",
+   "dataset": "data/m4s_packed",
+   "n_clips": 8000,
+   "audio_h": 11.044,
+   "is_gan": true,
+   "batch_size": 16,
+   "max_frames": 512,
+   "precision": "bf16-mixed",
+   "global_step": 36,
+   "steps_measured": 7,
+   "warmup_steps_dropped": 8,
+   "ms_per_step_median": 255.06,
+   "ms_per_step_mean": 255.09,
+   "ms_per_step_std": 0.51,
+   "ms_per_step_p10": 254.34,
+   "ms_per_step_p90": 256.03,
+   "samples_per_s": 16442278.3,
+   "audio_realtime_factor": 372.84,
+   "vram_peak_mb": 6956.0,
+   "vram_nvsmi_peak_mb": 10490.0,
+   "vram_pct_of_card": 88.06,
+   "params_total_m": 109.02,
+   "params_generator_m": 37.61,
+   "tf32_matmul": true,
+   "tf32_cudnn": true,
+   "cudnn_benchmark": true,
+   "cuda_graph_requested": false,
+   "cuda_graph_active": true,
+   "cuda_graph_failed": false,
+   "wall_s": 31.1,
+   "gpu": {
+    "n_samples": 44,
+    "gpu_util_mean": 19.07,
+    "gpu_util_p50": 6.0,
+    "gpu_util_p95": 100.0,
+    "mem_util_mean": 8.61,
+    "power_w_mean": 162.7,
+    "power_w_max": 314.85,
+    "mem_used_mb_max": 10490.0
+   }
+  }
+ }
+}

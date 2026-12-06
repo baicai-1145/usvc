@@ -15,7 +15,13 @@ else:
         def jit(fn=None, **kw):
             return fn if fn is not None else (lambda f: f)
     triton = _TritonStub()
-    tl = None
+
+    class _TlStub:
+        # constexpr 占位：注解在 def 时求值（即使 jit 是 no-op），缺失会让整个模块
+        # import 失败，从而连 torch fallback 都用不了（Windows 回归，task-17 修复）。
+        constexpr = object()
+
+    tl = _TlStub()
 
 
 @triton.jit
