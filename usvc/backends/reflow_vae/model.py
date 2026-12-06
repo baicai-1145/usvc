@@ -26,6 +26,13 @@ try:
 except ImportError:  # pragma: no cover - transformers absent
     RoFormerConfig, RoFormerEncoder, _HAS_ROFORMER = None, None, False
 
+try:
+    from ..._triton.dwconv1d import dwconv1d as _triton_dwconv1d
+    _HAS_TRITON_DWCONV = True
+except Exception:
+    _triton_dwconv1d = None
+    _HAS_TRITON_DWCONV = False
+
 
 class Bi_RectifiedFlow(nn.Module):
     def __init__(self, velocity_fn, spec_min=-12, spec_max=2):
@@ -168,9 +175,20 @@ class ConformerConvModule(nn.Module):
             nn.Conv1d(dim, inner * 2, 1), nn.GLU(dim=1),
             nn.Conv1d(inner, inner, kernel_size, padding=pad[0], groups=inner), nn.SiLU(),
             nn.Conv1d(inner, dim, 1), Transpose((1, 2)), nn.Dropout(dropout)))
+        self._use_triton_dwconv = False
+        self._triton_dwconv_failed = False
 
     def forward(self, x):
         for layer in self.net:
+            if (self._use_triton_dwconv and not self._triton_dwconv_failed
+                    and isinstance(layer, nn.Conv1d)
+                    and layer.groups == layer.in_channels and x.is_cuda
+                    and _HAS_TRITON_DWCONV):
+                try:
+                    x = _triton_dwconv1d(x.contiguous(), layer.weight, layer.bias, 1)
+                    continue
+                except Exception:
+                    self._triton_dwconv_failed = True
             x = layer(x)
         return x
 

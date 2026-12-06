@@ -1292,3 +1292,59 @@ backend_opts:
   infer_solver: euler
   infer_cuda_graph: true
 ```
+
+# task-15 — ReFlow-VAE training acceleration
+
+Measurements use the real `baseline_backends.py train` path on the exclusive RTX 3080 Ti,
+`data/m4s_bk`, 172 frames, and 30 total steps with 8 warmup steps dropped. The default
+precision remains bf16 AMP. The opt-in `backend_opts.triton_dwconv` path reuses
+`usvc._triton.dwconv1d` for the six LYNXNet depthwise k=31 convolutions and permanently
+falls back to native grouped `conv1d` if Triton is unavailable or fails at runtime.
+
+## Training throughput
+
+| configuration | batch | precision | ms/step median | step/s | samples/s | VRAM | graph |
+|---|---:|---|---:|---:|---:|---:|---|
+| baseline eager | 384 | bf16-mixed | 232.96 | 4.29 | 145.32 M | 64.55% / 7690 MB | eager |
+| Triton depthwise | 384 | bf16-mixed | **228.98** | **4.37** | **147.63 M** | 66.10% / 7874 MB | eager |
+| Triton depthwise | 512 | bf16-mixed | 306.86 | 3.26 | 146.72 M | 82.79% / 9862 MB | eager |
+| baseline eager | 640 | bf16-mixed | 385.42 | 2.59 | 146.25 M | 97.71% / 11640 MB | eager |
+| Triton depthwise | 640 | bf16-mixed | **379.49** | **2.64** | **148.48 M** | 97.71% / 11640 MB | eager |
+
+Batch 384 is the honest throughput frontier after optimization. It beats the saturated
+batch-640 Triton result by 0.58% samples/s while using 66.10% of VRAM. Batch 640 remains
+the VRAM-saturated comparison and improves samples/s 1.53% over its eager baseline. The
+batch-512 point is retained because it confirms the frontier shape rather than relying on
+one smaller batch. A separate batch-384 fp16 AMP run measured 229.27 ms/step and 147.54 M
+samples/s, so bf16 is the selected precision on this card.
+
+## CUDA graph capture decision and quality gates
+
+Manual capture through the existing `FlowStepGrapher` was attempted on a real ReFlow-VAE
+step at batch 4 with `USVC_GRAPH_DEBUG=1`. After the 45-second bound, capture reported
+`cudaErrorStreamCaptureInvalidated` and no result file was produced. ReFlow-VAE therefore
+keeps the eager path as the active default and permanent fallback. No graph speed claim
+is made.
+
+Seeded native-versus-Triton bf16 comparisons passed exact output, loss, and gradient parity
+on a full two-layer ReFlow-VAE model and on the depthwise block. `pytest -q
+ tests/test_reflow_shallow.py tests/test_reflow_enhancer.py` passed 4 tests with 6
+environment-dependent skips. The repository has no trained ReFlow-VAE checkpoint, so a
+trained-audio mel-L2 and F0-RMSE comparison was unavailable. The numerical parity test and
+real training-path regression are the available quality evidence.
+
+Artifacts are `benchmarks/results/task15_b384_baseline.json`,
+`benchmarks/results/task15_b384_triton.json`, `benchmarks/results/task15_b512_triton.json`,
+`benchmarks/results/task15_b640_baseline.json`, `benchmarks/results/task15_b640_triton.json`,
+and `benchmarks/results/task15_b384_fp16.json`. No checkpoint was written.
+
+Reproduction:
+
+```bash
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend reflow_vae \
+  --steps 30 --batch-size 384 --warmup 8 --out task15_b384_baseline.json
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend reflow_vae \
+  --steps 30 --batch-size 384 --warmup 8 --triton-dwconv --out task15_b384_triton.json
+python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend reflow_vae \
+  --steps 30 --batch-size 640 --warmup 8 --triton-dwconv --out task15_b640_triton.json
+```
