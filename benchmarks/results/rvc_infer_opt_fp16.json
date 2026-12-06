@@ -1,0 +1,88 @@
+{
+ "input_duration_s": 6.755079365079365,
+ "levels": [
+  1,
+  8,
+  32,
+  100
+ ],
+ "e2e_graph": {
+  "ms": 47.195,
+  "rtf": 0.00699,
+  "x_realtime": 143.13,
+  "times_ms": [
+   46.88,
+   47.51
+  ]
+ },
+ "dynamic_batch_model_stage": {
+  "1": {
+   "wall_s": 0.033546,
+   "aggregate_x_realtime": 201.37,
+   "per_stream_rtf": 0.00497,
+   "times_ms": [
+    33.6,
+    33.49
+   ]
+  },
+  "8": {
+   "wall_s": 0.267597,
+   "aggregate_x_realtime": 201.95,
+   "per_stream_rtf": 0.03961,
+   "times_ms": [
+    267.84,
+    267.35
+   ]
+  },
+  "32": {
+   "wall_s": 1.066658,
+   "aggregate_x_realtime": 202.65,
+   "per_stream_rtf": 0.1579,
+   "times_ms": [
+    1065.83,
+    1067.49
+   ]
+  },
+  "100": {
+   "wall_s": 3.337229,
+   "aggregate_x_realtime": 202.42,
+   "per_stream_rtf": 0.49403,
+   "times_ms": [
+    3332.67,
+    3341.79
+   ]
+  }
+ },
+ "eager_sequential": {
+  "1": {
+   "wall_s": 0.117548,
+   "aggregate_x_realtime": 57.47,
+   "per_stream_rtf": 0.0174,
+   "times_ms": [
+    127.37,
+    107.73
+   ]
+  },
+  "8": {
+   "wall_s": 0.852141,
+   "aggregate_x_realtime": 63.42,
+   "per_stream_rtf": 0.12615,
+   "times_ms": [
+    856.0,
+    848.28
+   ]
+  },
+  "32": {
+   "wall_s": 3.445216,
+   "aggregate_x_realtime": 62.74,
+   "per_stream_rtf": 0.51002,
+   "times_ms": [
+    3450.34,
+    3440.09
+   ]
+  },
+  "100": {
+   "skipped": "sequential eager reference capped at 32"
+  }
+ }
+}

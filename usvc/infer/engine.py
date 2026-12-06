@@ -174,18 +174,29 @@ class InferenceEngine:
         # 噪声契约复刻 eager (见 graph_infer.py docstring); 任何失败永久回退 eager。
         # backend_opts.infer_cuda_graph 可关, infer_dtype 可切 fp16。
         self._graphed_infer = None
-        if (self.backend_name == "sovits" and device.startswith("cuda")
+        self._graphed_rvc = None
+        if (self.backend_name in ("sovits", "rvc") and device.startswith("cuda")
                 and opts.get("infer_cuda_graph", True)):
             try:
-                from .graph_infer import GraphedSoVITSInfer
-                _idt = {"fp16": torch.float16, "fp32": None}.get(
-                    str(opts.get("infer_dtype", "fp32")), None)
-                self._graphed_infer = GraphedSoVITSInfer(
-                    self.module.generator, dtype=_idt, device=device,
-                    deterministic=bool(opts.get("infer_deterministic", True)),
-                    max_bucket=int(opts.get("infer_max_bucket", 2048)))
+                _idt_name = str(opts.get("infer_dtype", "fp16" if self.half else "fp32"))
+                _idt = {"fp16": torch.float16, "fp32": None}.get(_idt_name, None)
+                if self.backend_name == "sovits":
+                    from .graph_infer import GraphedSoVITSInfer
+                    self._graphed_infer = GraphedSoVITSInfer(
+                        self.module.generator, dtype=_idt, device=device,
+                        deterministic=bool(opts.get("infer_deterministic", True)),
+                        max_bucket=int(opts.get("infer_max_bucket", 2048)))
+                else:
+                    from .rvc_graph import GraphedRVCInfer
+                    self._graphed_rvc = GraphedRVCInfer(
+                        self.module.generator, dtype=_idt, device=device,
+                        deterministic=bool(opts.get("infer_deterministic", True)),
+                        max_bucket=int(opts.get("infer_max_bucket", 2048)),
+                        batch_sizes=tuple(int(x) for x in str(
+                            opts.get("infer_batch_sizes", "1,2,4,8")).split(",")))
             except Exception:
                 self._graphed_infer = None
+                self._graphed_rvc = None
         spec = get_backend(self.backend_name).feature_spec(
             {k: v for k, v in opts.items() if k in (
                 "units_kind", "units_ckpt", "f0_extractor", "rmvpe_ckpt",
@@ -522,10 +533,21 @@ class InferenceEngine:
                         batch.uv, batch.spk_id.unsqueeze(-1), vol=batch.rms,
                         noice_scale=noice_scale, predict_f0=predict_f0)
             elif self.backend_name == "rvc":
-                wav, *_ = self.module.generator.infer(
-                    batch.units, batch.frame_len,
-                    self.module.generator.f0_to_coarse(batch.f0.float()),
-                    batch.f0, batch.spk_id)
+                pitch_token = self.module.generator.f0_to_coarse(batch.f0.float())
+                gi = getattr(self, "_graphed_rvc", None)
+                if gi is not None:
+                    try:
+                        wav = gi.infer(batch.units, batch.frame_len, pitch_token,
+                                       batch.f0, batch.spk_id)
+                    except (RuntimeError, ValueError):
+                        gi.failed = True
+                        wav = None
+                else:
+                    wav = None
+                if wav is None:
+                    wav, *_ = self.module.generator.infer(
+                        batch.units, batch.frame_len, pitch_token,
+                        batch.f0, batch.spk_id)
             else:  # pragma: no cover
                 raise ValueError(self.backend_name)
         if shallow_diffusion and self.backend_name in ("sovits", "rvc"):
