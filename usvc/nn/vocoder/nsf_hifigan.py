@@ -49,19 +49,26 @@ class ResBlock1(torch.nn.Module):
         for c1, c2 in zip(self.convs1, self.convs2):
             x = c2(F.leaky_relu(c1(F.leaky_relu(x, LRELU_SLOPE)), LRELU_SLOPE)) + x
         return x
+
+    @property
+    def _in_channels(self):
+        return self.convs1[0].in_channels
     def forward_fused(self, x):
         """Triton fused conv1d+leaky+residual 推理路径（task-20，仅 memory-bound 小 channel
         stage 占优时由路由表启用；权重冻结后 weight_norm 已 remove）。数学与 forward 差异
-        仅 conv GEMM 累加顺序（ULP 级），leaky/residual 逐元素单舍入链逐位一致。"""
+        仅 conv GEMM 累加顺序（ULP 级），leaky/residual 逐元素单舍入链逐位一致。
+        _fused_fp16acc=True 且 fp16 输入时启用 fp16 tensor-core 累加（compute-bound
+        C>=128 形状实测 43TF vs cudnn-chain 33TF；精度低于 fp32-acc，默认关）。"""
         from ..._triton.fused_conv1d import conv1d_fused
         x = x.contiguous()
+        acc16 = getattr(self, "_fused_fp16acc", False) and x.dtype == torch.float16
         for c1, c2 in zip(self.convs1, self.convs2):
             d1, p1 = c1.dilation[0], c1.padding[0]
             p2 = c2.padding[0]
             w1t = c1.weight.contiguous()
             w2t = c2.weight.contiguous()
-            b = conv1d_fused(x, w1t, d1, p1, leaky_in=True, bias=c1.bias)
-            x = conv1d_fused(b, w2t, 1, p2, leaky_in=True, residual=x, bias=c2.bias)
+            b = conv1d_fused(x, w1t, d1, p1, leaky_in=True, bias=c1.bias, acc_fp16=acc16)
+            x = conv1d_fused(b, w2t, 1, p2, leaky_in=True, residual=x, bias=c2.bias, acc_fp16=acc16)
         return x
     def forward_cl(self, x):  # channels_last 版（x: [B,C,1,T] CL，等价于 forward）
         for c1, c2 in zip(self.convs1, self.convs2):
@@ -173,9 +180,14 @@ class Generator(torch.nn.Module):
         # fused 路由（task-20）：仅推理态 + C<=_fused_max_ch 的 resblock 启用，每次调用
         # 按当前 flag 重算（关闭时须回落 eager，不能残留旧状态）
         use = getattr(self, "_use_fused", False) and not torch.is_grad_enabled()
+        # fp16-acc 开启时 compute-bound 大 channel stage 也占优（tiling sweep 实测
+        # C256 fp16-acc fused 85us vs cudnn-chain 111us），路由上限放开到全 stage
+        acc16 = getattr(self, "_fused_fp16acc", False)
+        max_ch = 10 ** 9 if acc16 else self._fused_max_ch
         for rb in self.resblocks:
             ch = rb.convs1[0].in_channels if hasattr(rb, "convs1") else rb.convs[0].in_channels
-            rb._use_fused = bool(use) and ch <= self._fused_max_ch and hasattr(rb, "forward_fused")
+            rb._use_fused = bool(use) and ch <= max_ch and hasattr(rb, "forward_fused")
+            rb._fused_fp16acc = acc16
         return self._forward(x, f0, cl=False)
     def forward_cl(self, x, f0):  # channels_last 版（x: [B,M,1,T] CL，等价于 forward）
         return self._forward(x, f0, cl=True)[:, :, 0, :]  # [B,1,T]（view，无拷贝）
