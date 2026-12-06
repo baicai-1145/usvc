@@ -60,6 +60,15 @@ backend_opts:
   # so-vits 特有 (原项目 config.json 字段)
   use_automatic_f0_prediction: true  # [可调] 是否启用 f0 预测头 (lf0 loss)
 
+  # 训练加速（task-3, 不改训练数学语义）：
+  cuda_graph_step: true              # [可调] 全步 CUDA graph 捕获重放 (1.3-2.5x step 时间下降,
+                                     #   G fwd1次+D fwd/bwd/step+G fwd/bwd/step 单图冻结内核序列,
+                                     #   捕获失败自动回退 eager; 配 lr scheduler 时自动禁用)
+  channels_last_disc: false          # [可调] NHWC bf16 conv: 省 cudnn 内部转置(~8% GPU时间)但
+                                     #   NHWC backward workspace 使激活显存 ~2-3x, 12G 卡净负收益;
+                                     #   24G+ 卡可开
+  channels_last_gen: false           # 同上 (NSF decoder)
+
   # mel 提取参数 (原项目 config_template.json data 段, 通常不改)
   filter_length: 2048              # n_fft (原项目 1024? 见注)
   n_mel_channels: 80               # mel bins (原项目 80)
