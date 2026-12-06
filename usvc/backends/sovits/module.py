@@ -31,26 +31,36 @@ class SoVITSModule(BaseGANModule):
             use_automatic_f0_prediction=opts.get("use_automatic_f0_prediction", True),
             vol_embedding=opts.get("vol_embedding", False))
         self.discriminator = MultiPeriodDiscriminator(use_spectral_norm=opts.get("use_spectral_norm", False))
-        # 训练加速（与 rvc 同套策略，不改语义）：disc Conv2d 走 channels_last；
+        # 训练加速（与 rvc 同套策略，不改语义）：disc 走 channels_last 训练路径
+        # （weight_norm 现算+权重显式 CL，消除 cudnn 内部 nchw<->nhwc 转置）；
         # enc_p/dec/flow torch.compile（SineGen 已用 Triton fused kernel 可编译）
         if opts.get("channels_last_disc", False):
-            import torch.nn as _nn
-            for _mod in self.discriminator.modules():
-                if isinstance(_mod, _nn.Conv2d):
-                    _mod.weight.data = _mod.weight.data.to(memory_format=torch.channels_last)
-            from .model import DiscriminatorP as _DP
+            from ...nn.cl_helper import conv2d_cl_train as _c2t
+            from .model import DiscriminatorP as _DP, DiscriminatorS as _DS
 
             def _cl_forward(_self, x):
                 import torch.nn.functional as _F
                 fmap = []; b, c, t = x.shape; period = _self.period
                 if t % period != 0:  # pad first
                     x = _F.pad(x, (0, period - t % period), "reflect"); t = t + period - t % period
-                x = x.view(b, c, t // period, period).to(memory_format=torch.channels_last)
+                x = x.view(b, c, t // period, period).contiguous(memory_format=torch.channels_last)
                 for l in _self.convs:
-                    x = _F.leaky_relu(l(x).to(memory_format=torch.channels_last), 0.1); fmap.append(x)
-                x = _self.conv_post(x); fmap.append(x)
+                    x = _F.leaky_relu(_c2t(x, l), 0.1); fmap.append(x)
+                x = _c2t(x, _self.conv_post); fmap.append(x)
                 return torch.flatten(x, 1, -1), fmap
             _DP.forward = _cl_forward
+
+            def _cls_forward(_self, x):  # DiscriminatorS: Conv1d(grouped) as CL Conv2d
+                import torch.nn.functional as _F
+                fmap = []
+                x = x[:, :, None, :].contiguous(memory_format=torch.channels_last)
+                for l in _self.convs:
+                    x = _F.leaky_relu(_c2t(x, l), 0.1); fmap.append(x)
+                x = _c2t(x, _self.conv_post); fmap.append(x)
+                return torch.flatten(x, 1, -1), fmap
+            _DS.forward = _cls_forward
+        if opts.get("channels_last_gen", False):
+            self.generator.dec._use_cl_train = True
         if opts.get("compile_enc_dec", False):
             mode = opts.get("compile_mode", "default")
             for sub in ("enc_p", "dec", "flow"):
@@ -72,12 +82,13 @@ class SoVITSModule(BaseGANModule):
         # （AdamW step 原地改 weight_norm 参数，第二次 D fwd 若在其后则 autograd version check 报错）
         if out is None: out = self.forward_generator(batch)
         return gan_g_loss(self.discriminator, out, batch, self._mel_args, self.c_mel, self.c_kl,
-                          self._hop, use_lf0=True)
+                          self._hop, use_lf0=True, defer_items=getattr(self, "_defer_items", False))
 
     def discriminator_loss(self, batch: SVCBatch, out=None):
         if out is None:
             with torch.no_grad(): out = self.forward_generator(batch)
-        return gan_d_loss(self.discriminator, out, batch, self._hop)
+        return gan_d_loss(self.discriminator, out, batch, self._hop,
+                          defer_items=getattr(self, "_defer_items", False))
 
     def sample(self, batch: SVCBatch):
         with torch.no_grad():

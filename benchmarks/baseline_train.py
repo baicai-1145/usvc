@@ -29,7 +29,8 @@ from baseline_sovits import GpuSampler, RESULTS  # noqa: E402
 
 def build_and_train(ds: str, steps: int, batch_size: int, max_frames: int,
                     precision: str, num_workers: int, warmup: int = 15,
-                    config: str = None, exp_dir: str = None, save_ckpt: str = None) -> dict:
+                    config: str = None, exp_dir: str = None, save_ckpt: str = None,
+                    backend_opts: dict = None) -> dict:
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
 
@@ -56,6 +57,8 @@ def build_and_train(ds: str, steps: int, batch_size: int, max_frames: int,
     cfg.save_interval = 10**9         # no checkpoint mid-run
     cfg.limit_val_batches = 0
     cfg.exp_dir = exp_dir or str(REPO / ".tmp" / "exp_baseline")
+    if backend_opts:
+        cfg.backend_opts.update(backend_opts)
 
     backend = get_backend(cfg.backend)()
     meta = load_meta(cfg.dataset_dir)
@@ -163,12 +166,14 @@ def main():
     ap.add_argument("--warmup", type=int, default=15)
     ap.add_argument("--config", default=None)
     ap.add_argument("--out", default="train.json")
+    ap.add_argument("--backend-opts", default=None, help="JSON dict merged into cfg.backend_opts")
     ap.add_argument("--save-ckpt", default=None,
                     help="write a real Lightning checkpoint here (needed by the inference bench)")
     a = ap.parse_args()
     RESULTS.mkdir(parents=True, exist_ok=True)
     rep = build_and_train(a.ds, a.steps, a.batch_size, a.max_frames, a.precision,
-                          a.num_workers, a.warmup, a.config, save_ckpt=a.save_ckpt)
+                          a.num_workers, a.warmup, a.config, save_ckpt=a.save_ckpt,
+                          backend_opts=json.loads(a.backend_opts) if a.backend_opts else None)
     print(json.dumps(rep, indent=1))
     out = RESULTS / a.out
     if out.exists() and out.stat().st_size:

@@ -23,6 +23,8 @@ __all__ = [
     "conv2d_cl",
     "convT2d_cl",
     "clear_wn_cache",
+    "conv2d_cl_train",
+    "convT2d_cl_train",
 ]
 
 # key = (conv 对象, weight_v._version, weight_g._version)。
@@ -77,6 +79,48 @@ def convT2d_cl(x4: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
         padding=(0, conv.padding[0]),
         output_padding=(0, conv.output_padding[0]),
         dilation=(1, conv.dilation[0]),
+    )
+
+
+# ---- 训练用变体（grad enabled）：weight_norm 每步重算（权重在变，缓存无意义），且权重显式
+# 转 channels_last——cudnn bf16 tensor-core conv 走 NHWC 内核，输入/权重/激活全程 CL 可消除
+# cudnn 内部 nchwToNhwc/nhwcToNchw 往返（实测占用 b72 步的 ~8% GPU 时间，conv 本身快 1.3-1.6x）。
+# 不用于推理（推理锚点是按 conv2d_cl 缓存路径固化的 bitwise 契约）。
+
+def _wn_weight_train(conv: torch.nn.Module) -> torch.Tensor:
+    g = getattr(conv, "weight_g", None)
+    v = getattr(conv, "weight_v", None)
+    if g is None or v is None:
+        return conv.weight
+    return torch._weight_norm(v, g, 0)  # 与模块 forward compute_weight 同一算子，梯度正确流回 v/g
+
+
+def conv2d_cl_train(x4: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
+    """训练态 channels_last Conv1d-as-Conv2d：权重现算并显式转 CL（激活与权重同布局，无内部转置）。
+    Conv2d 权重（已是 4D）直接转 CL；Conv1d 权重 [co,ci,k] 先扩 [co,ci,1,k]。"""
+    w = _wn_weight_train(conv)
+    if w.dim() == 3: w = w[:, :, None, :]
+    w = w.contiguous(memory_format=torch.channels_last)
+    return F.conv2d(
+        x4, w, conv.bias,
+        stride=(1, conv.stride[0]),
+        padding=(0, conv.padding[0]),
+        dilation=(1, conv.dilation[0]),
+        groups=conv.groups,
+    )
+
+
+def convT2d_cl_train(x4: torch.Tensor, conv: torch.nn.Module) -> torch.Tensor:
+    w = _wn_weight_train(conv)
+    if w.dim() == 3: w = w[:, :, None, :]
+    w = w.contiguous(memory_format=torch.channels_last)
+    return F.conv_transpose2d(
+        x4, w, conv.bias,
+        stride=(1, conv.stride[0]),
+        padding=(0, conv.padding[0]),
+        output_padding=(0, conv.output_padding[0]),
+        dilation=(1, conv.dilation[0]),
+        groups=conv.groups,
     )
 
 
