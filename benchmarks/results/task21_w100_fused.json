@@ -1,0 +1,85 @@
+{
+ "dataset": "data/m4s_packed",
+ "steps": 100,
+ "wall_s": 45.68476054000348,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20,
+   30,
+   40
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss_g": 0.0,
+    "train/loss_d": 0.0,
+    "train/g/gan": 0.0,
+    "train/g/fm": 0.0,
+    "train/g/mel": 0.0,
+    "train/g/kl": 0.0,
+    "train/g/lf0": 0.0,
+    "train/d/gan": 0.0
+   },
+   {
+    "step": 10,
+    "train/loss_g": 92.80213165283203,
+    "train/loss_d": 2.410325765609741,
+    "train/g/gan": 2.3215932846069336,
+    "train/g/fm": 2.6233432292938232,
+    "train/g/mel": 1.4574681520462036,
+    "train/g/kl": 22.170698165893555,
+    "train/g/lf0": 0.10042856633663177,
+    "train/d/gan": 2.410325765609741
+   },
+   {
+    "step": 20,
+    "train/loss_g": 75.2567138671875,
+    "train/loss_d": 3.173125743865967,
+    "train/g/gan": 1.5525801181793213,
+    "train/g/fm": 0.9343923330307007,
+    "train/g/mel": 1.4225187301635742,
+    "train/g/kl": 8.66396427154541,
+    "train/g/lf0": 0.09243762493133545,
+    "train/d/gan": 3.173125743865967
+   },
+   {
+    "step": 30,
+    "train/loss_g": 73.05056762695312,
+    "train/loss_d": 2.6213245391845703,
+    "train/g/gan": 1.6625585556030273,
+    "train/g/fm": 2.329430103302002,
+    "train/g/mel": 1.395668625831604,
+    "train/g/kl": 6.166717529296875,
+    "train/g/lf0": 0.08677849173545837,
+    "train/d/gan": 2.6213245391845703
+   },
+   {
+    "step": 40,
+    "train/loss_g": 73.33879852294922,
+    "train/loss_d": 2.087705135345459,
+    "train/g/gan": 1.8831948041915894,
+    "train/g/fm": 4.067324638366699,
+    "train/g/mel": 1.3715016841888428,
+    "train/g/kl": 5.5716986656188965,
+    "train/g/lf0": 0.09900891780853271,
+    "train/d/gan": 2.087705135345459
+   }
+  ]
+ }
+}

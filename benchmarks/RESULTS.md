@@ -895,3 +895,89 @@ python benchmarks/bench_train_compare.py run --ds data/m4s_packed --out /tmp/g.j
     --backend-opts '{"cuda_graph_step": true}'
 python benchmarks/verify_train_opt_rvc.py --steps 30 --batch 8 --frames 256
 ```
+
+# task-21 — discriminator grouped-conv fusion: 1.07x wall — BELOW 1.15x gate, honest closure with partial delivery
+
+## TL;DR
+
+Full NHWC-native fused implementation of the shared sovits/RVC GAN discriminator chain
+(Triton grouped implicit-GEMM + cudnn channels_last dense convs + weightnorm exo-graph +
+leaky/bias epilogue fusion + fm-loss glue elimination) ships behind `backend_opts.fused_disc`,
+validated correct (bf16-noise-scale grads, loss gate passes) — but the measured wall-time
+gain at the delivery config is **1.07x (317.9→296.7 ms/step at b40/f128 graph replay,
+repeated measurements 296.4/296.8/302.7 vs 317.6/317.9/319.3)**, below the 1.15x gate.
+Per the task discipline this is reported as a **partial result, not a training-default win**:
+the flag stays opt-in (`fused_disc: false` default). One genuinely valuable side effect:
+the fused chain uses LESS memory (8664 vs 8726 MB peak), which lets CUDA-graph capture
+succeed at b48/f128 where the baseline OOMs on this box — a throughput per-config note,
+not a step-time claim.
+
+## Why kernel-time savings don't materialize in wall time
+
+Isolated discriminator cost accounting (b48/f128 kernel-time):
+
+| component | eager | fused | delta |
+|---|---|---|---|
+| full-step kernel sum | 400.8 ms | 346.5 ms | −54 ms |
+| transposes (nchw↔nhwc) | 59.3 | 28.5 | −31 ms |
+| conv kernels | 212.8 | 170.0 | −43 ms |
+| elementwise/copy glue | 89.0 | 109.1 | +20 ms |
+
+yet wall-time graph replay only improves 21 ms (1.07x). Root causes identified by measurement:
+
+1. **cudnn dense convs are already at hardware peak**: 74.5 TFLOPS bf16-fp32acc at the dominant
+   disc-P shapes (B96 k5 s3/s1) — above the nominal 68 TF tensor-core fp32-acc ceiling of the
+   3080 Ti (boost clock). Dense conv time is irreducible; the entire fusion win must come from
+   glue/transposes.
+2. **cudnn's internal transposes do not fully serialize in wall-clock replay**: removing them
+   (−31 ms kernel time) yields much less wall benefit. The conv engines themselves overlap the
+   transpose work better than the kernel-time sum implies.
+3. **Grouped convs (disc-S k41 s4) are memory-bound, not compute-bound**: layer3 fwd moves 76 MB
+   per instance-pass vs 8.6 GFLOP — a ~570 GB/s bandwidth wall. Triton grouped backward wins
+   2.3-2.7x over cudnn's grouped-direct fallback kernels (validated), but absolute savings are
+   bounded by activation traffic.
+4. **Fusion adds its own bandwidth cost**: fm act tensors must materialize (loss contract),
+   leaky_apply/combine passes, weightnorm exo-graph glue — the +20 ms elementwise growth eats
+   a third of the conv-side savings.
+
+## What was validated (quality gates all pass)
+
+- **Numerics**: fwd logits rel-L2 3e-3 (= bf16 input-rounding noise scale, discP fm bitwise
+  identical); grads vs fp32 reference are CLOSER than eager-bf16's own deviation
+  (fused-vs-fp32 ≤ eager-vs-fp32 for 20/23 parameters); kernels validated per-op at noise scale.
+- **300-step loss gate (b48/f128, cuda_graph on)**: fused final loss_g 63.2 vs eager-control
+  63.1 (delta 0.2%); g/fm 3.96 vs 4.77, loss_d 2.16 vs 1.95 — all within the run-to-run noise
+  scale documented in task-3 (3-50% per-subloss).
+- **pytest**: tests/test_fused_disc.py 6/6 (fwd/bwd noise-scale, fp32 bitwise fallback,
+  reflect-pad periods 17/23/37, CUDA-graph capture safety); full suite 115 passed,
+  3 pre-existing failures (test_profiler FileNotFoundError — verified present on clean HEAD).
+- **RVC shared structure**: install works on MultiPeriodDiscriminatorV2 (9 discriminators,
+  periods 2-37 incl. reflect-pad paths) — any future use multiplies across both backends.
+
+## Artifacts
+
+- `usvc/_triton/gdisc_conv.py` — grouped implicit-GEMM fwd/dgrad/wgrad kernels
+  (residue-class GEMM decomposition for strided dgrad; ci-fastest NHWC; fp32 accum;
+  tile-tuned configs). Standalone-validated and fast: grouped bwd 2.3-2.7x cudnn.
+- `usvc/_triton/disc_layers.py` — FusedGroupedConv / DenseConvCL autograd layers
+  (pre-activation chain edges, leaky fusion, convolution_backward memory_format=1
+  zero-transpose backward).
+- `usvc/_triton/disc_chain.py` — chain assembly + eager fallback + installer.
+- `benchmarks/bench_fullstep_fused.py` — the honest wall-clock harness;
+  `bench_disc_chain.py`, `bench_disc_shapes.py` — anatomy measurements.
+- Raw data: `benchmarks/results/task21_*.json`.
+
+## Honest residual levers (not worth it at 1.07x base, documented for completeness)
+
+1. Loss-reconstruction backward (skip fm act usage in D-loss): ~8-10 ms est → 1.10x best case.
+2. fp16 instead of bf16 for disc convs: excluded — numerics contract breach (task-20 rev4).
+3. Generator-side transposes (28 ms/step remain): out of scope, belongs to a generator task.
+
+## Reproduction
+
+```bash
+python benchmarks/bench_fullstep_fused.py --mode fused-disc --batch 40 --frames 128
+python benchmarks/bench_fullstep_fused.py --mode eager-disc --batch 40 --frames 128
+python benchmarks/verify_disc_chain.py   # numerics
+python -m pytest tests/test_fused_disc.py -q
+```
