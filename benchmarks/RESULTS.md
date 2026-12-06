@@ -1090,3 +1090,52 @@ python benchmarks/rvc_infer_opt.py \
   --config .tmp/rvc_fp16_b1.yaml --ckpt .tmp/rvc_graph.ckpt \
   --levels 1,8,32,100 --out rvc_infer_opt_fp16.json
 ```
+
+# task-9 — DDSP6 eager + Triton training acceleration
+
+Commit: `363bb00`. Measurements use the existing 4000-clip
+`data/m4s_bk` corpus on the exclusive RTX 3080 Ti 12 GB card. The default
+precision is bf16 AMP. No checkpoint was written.
+
+## Capture decision
+
+The generic `FlowStepGrapher` was implemented with static SVCBatch buffers,
+manual `torch.cuda.CUDAGraph` capture, and permanent eager fallback. A minimal
+CUDA module captured, replayed, and updated a capturable AdamW correctly.
+DDSP6 forward-only capture fails reproducibly with
+`cudaErrorStreamCaptureInvalidated` in the complex STFT/mel spectral path,
+even with gradient clipping disabled. DDSP6 therefore explicitly keeps its
+eager training path. This avoids an asynchronous capture error and preserves
+correctness. `torch.compile` is absent from the DDSP6 module.
+
+## Training throughput
+
+| configuration | precision | ms/step | step/s | samples/s | VRAM | graph |
+|---|---|---:|---:|---:|---:|---|
+| baseline b224 (§6.2) | fp32 | 301.41 | 3.32 | 48.76 M | 90.49% | eager |
+| task-9 b16 | bf16 AMP | 53.39 median | 18.73 | 18.54 M | 17.88% | eager |
+| task-9 b224 | bf16 AMP | 283.99 median | 3.52 | **51.68 M** | **93.28%** | eager + Triton |
+
+Batch 224 is the VRAM-saturated delivery point and raises samples/s 6.0% over
+the prior fp32 baseline while also improving step/s from 3.32 to 3.52. The b16
+row is retained as the low-memory frontier reference. Reducing batch was not
+used to claim the gain.
+
+## Triton and quality gates
+
+- LYNXNet2 depthwise k=31 convolution uses `usvc._triton.dwconv1d` when CUDA
+  Triton is available and falls back to native grouped `conv1d` on import or
+  runtime failure.
+- Triton versus native bf16 depthwise parity on B2/C32/T64/K31 was exact in
+  this run. Forward max error and relative error were 0.0, input-gradient
+  relative error was 0.0, and weight-gradient relative error was 0.0.
+- Identical seeded tiny DDSP6 models with Triton enabled versus eager depthwise
+  produced 0.0% relative total, DDSP, and reflow loss differences under bf16
+  AMP. The pitch/F0 path is unchanged and remains covered by
+  `tests/test_ddsp6_velocity.py`.
+- `pytest -q tests/test_ddsp6_velocity.py` passed 5 tests.
+
+Artifacts are `benchmarks/results/task9_b16_eager_triton.json` and
+`benchmarks/results/task9_b224_eager_triton.json`. The benchmark did not save
+weights. Any experimental process was stopped before commit and the workspace
+was checked for checkpoint residue.

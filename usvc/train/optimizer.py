@@ -5,9 +5,10 @@ from torch.optim.lr_scheduler import ExponentialLR, LambdaLR, StepLR
 from .config import OptimizerConfig, ScheduleConfig
 
 
-def build_optimizer(params, opt_cfg: OptimizerConfig, sched_cfg: ScheduleConfig | None = None, max_steps=None):
+def build_optimizer(params, opt_cfg: OptimizerConfig, sched_cfg: ScheduleConfig | None = None, max_steps=None,
+                    capturable=False):
     # Lightning 2.4+ rejects the bare (opt, sched) tuple, so return the dict form when a scheduler exists
-    opt = _build_single(params, opt_cfg)
+    opt = _build_single(params, opt_cfg, capturable=capturable)
     sched = _build_scheduler(opt, sched_cfg, max_steps)
     return {"optimizer": opt, "lr_scheduler": sched} if sched is not None else opt
 

@@ -64,12 +64,41 @@ class Transpose(nn.Module):
         return x.transpose(*self.dims)
 
 
+class _TritonDepthwiseConv1d(nn.Module):
+    """Depthwise k=31 conv with an eager fallback when Triton is unavailable."""
+
+    def __init__(self, channels, kernel_size=31):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(channels, 1, kernel_size))
+        self.bias = nn.Parameter(torch.empty(channels))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+        bound = 1 / math.sqrt(channels * kernel_size)
+        nn.init.uniform_(self.bias, -bound, bound)
+        self._triton = None
+
+    def forward(self, x):
+        if self._triton is not False:
+            if self._triton is None:
+                try:
+                    from ..._triton.dwconv1d import dwconv1d
+                    self._triton = dwconv1d
+                except Exception:
+                    self._triton = False
+            if self._triton is not False and x.is_cuda:
+                try:
+                    return self._triton(x, self.weight, self.bias, 1)
+                except Exception:
+                    self._triton = False
+        return F.conv1d(x, self.weight, self.bias, padding=self.weight.shape[-1] // 2, groups=x.shape[1])
+
+
 class LYNXNet2Block(nn.Module):
-    def __init__(self, dim, expansion_factor, kernel_size=31, dropout=0.):
+    def __init__(self, dim, expansion_factor, kernel_size=31, dropout=0., use_triton=True):
         super().__init__(); inner = dim * expansion_factor
+        depthwise = _TritonDepthwiseConv1d(dim, kernel_size) if use_triton else nn.Conv1d(
+            dim, dim, kernel_size, padding=kernel_size // 2, groups=dim)
         self.net = nn.Sequential(
-            nn.LayerNorm(dim), Transpose((1, 2)),
-            nn.Conv1d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim), Transpose((1, 2)),
+            nn.LayerNorm(dim), Transpose((1, 2)), depthwise, Transpose((1, 2)),
             nn.Linear(dim, inner * 2), SwiGLU(), nn.Linear(inner, inner * 2), SwiGLU(), nn.Linear(inner, dim),
             nn.Dropout(dropout) if float(dropout) > 0 else nn.Identity())
 
@@ -78,13 +107,14 @@ class LYNXNet2Block(nn.Module):
 
 
 class LYNXNet2(nn.Module):
-    def __init__(self, in_dims, dim_cond, n_layers=6, n_chans=512, n_dilates=1, dropout=0.):
+    def __init__(self, in_dims, dim_cond, n_layers=6, n_chans=512, n_dilates=1, dropout=0., use_triton=True):
         super().__init__()
         self.input_projection = nn.Linear(in_dims, n_chans)
         self.conditioner_projection = nn.Linear(dim_cond, n_chans)
         self.diffusion_embedding = nn.Sequential(
             SinusoidalPosEmb(n_chans), nn.Linear(n_chans, n_chans * 4), nn.GELU(), nn.Linear(n_chans * 4, n_chans))
-        self.residual_layers = nn.ModuleList([LYNXNet2Block(n_chans, n_dilates, dropout=dropout) for _ in range(n_layers)])
+        self.residual_layers = nn.ModuleList([LYNXNet2Block(n_chans, n_dilates, dropout=dropout,
+                                                             use_triton=use_triton) for _ in range(n_layers)])
         self.norm = nn.LayerNorm(n_chans); self.output_projection = nn.Linear(n_chans, in_dims)
         nn.init.zeros_(self.output_projection.weight)
 
@@ -423,7 +453,7 @@ class MelExtractor:
 class Unit2Wav(nn.Module):
     def __init__(self, sampling_rate, block_size, win_length, n_unit, n_spk, use_norm=False,
                  use_attention=False, use_pitch_aug=False, out_dims=128, n_aux_layers=3, n_aux_chans=256,
-                 n_layers=6, n_chans=512, mel_extractor=None, velocity_net="LYNXNet2"):
+                 n_layers=6, n_chans=512, mel_extractor=None, velocity_net="LYNXNet2", use_triton=True):
         super().__init__()
         self.sampling_rate, self.block_size = sampling_rate, block_size
         self.velocity_net = velocity_net
@@ -437,6 +467,8 @@ class Unit2Wav(nn.Module):
             use_norm, use_attention, use_pitch_aug, conv_block=conv_block)
         velocity_cls = LYNXNet if velocity_net == "LYNXNet" else LYNXNet2
         self.reflow_model = RectifiedFlow(
+            velocity_cls(in_dims=out_dims, dim_cond=out_dims, n_layers=n_layers, n_chans=n_chans,
+                         use_triton=use_triton) if velocity_net == "LYNXNet2" else
             velocity_cls(in_dims=out_dims, dim_cond=out_dims, n_layers=n_layers, n_chans=n_chans), out_dims=out_dims)
         self.mel_extractor = mel_extractor if mel_extractor is not None else MelExtractor(
             sr=sampling_rate, n_mels=out_dims, n_fft=win_length, win_size=win_length, hop_length=block_size)
@@ -476,9 +508,10 @@ class Unit2Wav(nn.Module):
 class DDSP6Model(Unit2Wav):
     def __init__(self, n_units=768, n_spk=1, win_length=2048, sampling_rate=44100, block_size=512,
                  use_norm=True, use_attention=False, use_pitch_aug=True, out_dims=128, n_aux_layers=6,
-                 n_aux_chans=512, n_layers=6, n_chans=1024, t_start=0.0, mel_extractor=None, velocity_net="LYNXNet2"):
+                 n_aux_chans=512, n_layers=6, n_chans=1024, t_start=0.0, mel_extractor=None, velocity_net="LYNXNet2", use_triton=True):
         super().__init__(sampling_rate, block_size, win_length, n_units, n_spk, use_norm, use_attention,
-                         use_pitch_aug, out_dims, n_aux_layers, n_aux_chans, n_layers, n_chans, mel_extractor, velocity_net)
+                         use_pitch_aug, out_dims, n_aux_layers, n_aux_chans, n_layers, n_chans, mel_extractor, velocity_net,
+                         use_triton=use_triton)
         self.t_start = t_start
 
     def forward(self, units, f0, volume, spk_id, gt_spec, aug_shift=None, frame_len=None, lambda_ddsp=1.0, t_start=None):
@@ -492,7 +525,7 @@ class DDSP6Model(Unit2Wav):
                                                  gt_spec=gt_spec, infer=False, t_start=t_start, frame_len=frame_len)
         reflow_loss = reflow_loss.to(ddsp_loss.device)
         total = lambda_ddsp * ddsp_loss + reflow_loss
-        return total, {"ddsp_loss": float(ddsp_loss.item()), "reflow_loss": float(reflow_loss.item())}
+        return total, {"ddsp_loss": ddsp_loss.detach(), "reflow_loss": reflow_loss.detach()}
 
     def sample(self, units, f0, volume, spk_id, aug_shift=None, infer_step=10, method='euler', t_start=None, use_tqdm=False):
         if f0.dim() == 2:

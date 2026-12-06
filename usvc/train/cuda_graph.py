@@ -25,7 +25,79 @@ from __future__ import annotations
 
 import torch
 
-__all__ = ["GANStepGrapher"]
+__all__ = ["GANStepGrapher", "FlowStepGrapher"]
+
+
+class FlowStepGrapher:
+    """Capture one non-GAN SVC optimization step with permanent eager fallback."""
+
+    _FIELDS = ("units", "f0", "mel", "wav", "rms", "spk_id", "uv", "frame_len",
+               "aug_shift", "pitch_token")
+
+    def __init__(self, module, warmup_steps=3):
+        self.module, self.warmup_steps = module, warmup_steps
+        self.static, self.graph, self.loss_tensors, self._sig = {}, None, None, None
+        self.failed = False
+
+    def _signature(self, batch):
+        return tuple((f, tuple(getattr(batch, f).shape) if getattr(batch, f, None) is not None else None)
+                     for f in self._FIELDS)
+
+    def _alloc_static(self, batch):
+        for f in self._FIELDS:
+            t = getattr(batch, f, None)
+            if torch.is_tensor(t):
+                self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
+
+    def _copy_inputs(self, batch):
+        for f, t in self.static.items():
+            t.copy_(getattr(batch, f), non_blocking=True)
+
+    def _batch_view(self, batch):
+        import dataclasses
+        return dataclasses.replace(batch, **self.static)
+
+    def _step_body(self, batch):
+        module = self.module
+        loss, sub = module.forward_loss(batch)
+        module._graph_opt.zero_grad(set_to_none=False)
+        loss.backward()
+        module._graph_clip(module._graph_opt)
+        module._graph_opt.step()
+        return loss, sub
+
+    def try_capture(self, batch):
+        module = self.module
+        self._alloc_static(batch)
+        bstatic = self._batch_view(batch)
+        try:
+            torch.cuda.synchronize()
+            # Keep warmup, parameter AccumulateGrad creation, and capture on the
+            # Lightning default stream. A side stream triggers autograd's stream
+            # mismatch warning and can hide an asynchronous graph-capture error.
+            current = torch.cuda.current_stream()
+            with torch.cuda.stream(current):
+                for _ in range(self.warmup_steps):
+                    self._step_body(bstatic)
+            torch.cuda.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g):
+                self.loss_tensors = self._step_body(bstatic)
+            torch.cuda.synchronize()
+            self.graph, self._sig = g, self._signature(batch)
+            return True
+        except Exception as e:
+            self.failed, self.graph = True, None
+            print(f"[cuda_graph] flow capture failed ({type(e).__name__}: {str(e)[:300]}); falling back to eager")
+            return False
+
+    def step(self, batch):
+        self._copy_inputs(batch)
+        self.graph.replay()
+        return self.loss_tensors
+
+    def matches(self, batch):
+        return self._sig == self._signature(batch)
 
 
 class GANStepGrapher:

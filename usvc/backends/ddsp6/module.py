@@ -26,6 +26,14 @@ class DDSPModule(BaseSVCModule):
     def __init__(self, cfg: TrainConfig):
         super().__init__(cfg)
         opts = _resolve_opts(cfg.backend_opts)
+        # DDSP's complex STFT/mel extraction invalidates CUDA graph capture on this
+        # backend. Keep the generic FlowStepGrapher available for graph-safe modules,
+        # but make DDSP6's normal path deterministic eager with Triton depthwise conv.
+        if self._use_cuda_graph:
+            print("[cuda_graph] DDSP6 spectral STFT is not graph-capture safe; using eager fallback")
+            self._use_cuda_graph = False
+            self.automatic_optimization = True
+
         self.model = DDSP6Model(
             n_units=opts.get("n_units", 768),
             n_spk=opts.get("num_speaker", 1),
@@ -37,19 +45,8 @@ class DDSPModule(BaseSVCModule):
             n_chans=opts.get("n_chans", 1024),
             out_dims=opts.get("out_dims", 128),
             velocity_net=opts.get("velocity_net", "LYNXNet2"),
+            use_triton=opts.get("velocity_triton", True),
         )
-        # torch.compile velocity_fn（LYNXNet2 纯 conv 可安全编译；DDSP 谱路径含 complex STFT 不能编译）。
-        # 实测 83→75ms/step (1.1×)，胶水 41%→28%；由 backend_opts.compile_velocity 开关，默认关
-        # （保持可重现 + 避免 compile 副作用）。
-        if opts.get("compile_velocity", False):
-            try:
-                self.model.reflow_model.velocity_fn = torch.compile(
-                    self.model.reflow_model.velocity_fn,
-                    mode=opts.get("compile_mode", "max-autotune"),
-                    dynamic=False,
-                )
-            except Exception:
-                pass  # compile 失败回退 eager，不影响正确性
 
     def forward_loss(self, batch: SVCBatch):
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)

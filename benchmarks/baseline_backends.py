@@ -157,7 +157,7 @@ def run_one_feature(ds: Path, tag: str, device="cuda", dtype="fp32") -> dict:
 
 def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
                   max_frames: int = None, precision: str = None, num_workers: int = 2,
-                  warmup: int = 15, save_ckpt: str = None) -> dict:
+                  warmup: int = 15, save_ckpt: str = None, cuda_graph: bool = False) -> dict:
     """Real backend module + LightningModule, GAN or flow, exactly as usvc.cli.train wires it."""
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
@@ -174,6 +174,11 @@ def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
     torch.backends.cudnn.benchmark = True
 
     cfg = TrainConfig.from_yaml(str(CFG[backend]))
+    if cuda_graph:
+        cfg.backend_opts["cuda_graph_step"] = True
+        from usvc.train.config import ScheduleConfig
+        cfg.schedule = ScheduleConfig()
+
     cfg.dataset_dir = ds
     if batch_size:
         cfg.batch_size = batch_size
@@ -235,7 +240,7 @@ def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
     trainer = pl.Trainer(
         max_epochs=None, max_steps=steps, accelerator="gpu", devices="auto",
         precision=cfg.precision,
-        gradient_clip_val=(None if is_gan else getattr(cfg, "grad_clip", 1.0)),
+        gradient_clip_val=(None if (is_gan or getattr(module, "_use_cuda_graph", False)) else getattr(cfg, "grad_clip", 1.0)),
         callbacks=[timer], logger=False, enable_checkpointing=False,
         enable_progress_bar=False, num_sanity_val_steps=0, limit_val_batches=0,
         check_val_every_n_epoch=None, enable_model_summary=False, log_every_n_steps=10**9,
@@ -273,6 +278,9 @@ def train_backend(backend: str, ds: str, steps: int, batch_size: int = None,
         "params_generator_m": round(sum(p.numel() for p in gen.parameters()) / 1e6, 2) if gen else None,
         "tf32_matmul": torch.backends.cuda.matmul.allow_tf32,
         "tf32_cudnn": torch.backends.cudnn.allow_tf32, "cudnn_benchmark": torch.backends.cudnn.benchmark,
+        "cuda_graph_requested": bool(cuda_graph),
+        "cuda_graph_active": bool(getattr(module, "_grapher", None)),
+        "cuda_graph_failed": bool(getattr(module, "_graph_failed", False)),
         "wall_s": round(wall, 1), "gpu": getattr(timer, "gpu", None) or timer.sampler.stop(),
     }
     return res
@@ -529,7 +537,8 @@ def main():
     p2.add_argument("--steps", type=int, default=200); p2.add_argument("--batch-size", type=int, default=None)
     p2.add_argument("--max-frames", type=int, default=None); p2.add_argument("--precision", default=None)
     p2.add_argument("--num-workers", type=int, default=2); p2.add_argument("--warmup", type=int, default=15)
-    p2.add_argument("--save-ckpt", default=None); p2.add_argument("--out", default="bk_train.json")
+    p2.add_argument("--save-ckpt", default=None); p2.add_argument("--cuda-graph", action="store_true")
+    p2.add_argument("--out", default="bk_train.json")
 
     p3 = sub.add_parser("infer")
     p3.add_argument("--backend", required=True, choices=BACKENDS); p3.add_argument("--ckpt", required=True)
@@ -583,7 +592,7 @@ def main():
         return
     if a.cmd == "train":
         r = train_backend(a.backend, a.ds, a.steps, a.batch_size, a.max_frames,
-                          a.precision, a.num_workers, a.warmup, a.save_ckpt)
+                          a.precision, a.num_workers, a.warmup, a.save_ckpt, a.cuda_graph)
         _merge(a.out, {"train": {a.backend: r}})
         print(json.dumps(r, indent=1))
         return
