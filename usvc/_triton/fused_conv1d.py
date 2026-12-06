@@ -215,10 +215,13 @@ if _HAS_TRITON:
         tl.atomic_add(ptrs, acc, mask=co_mask[:, None] & ci_mask[None, :])
 
 
-def _pick_cfg(C, T, K, dtype=None):
-    """按 bench_conv1d_triton 实测最优（3080Ti/b48）。小 C 用大 BLOCK_T。
-    fp32 输入 smem 需求翻倍：缩 BLOCK_T/降 stages 防 OutOfResources。"""
+def _pick_cfg(C, T, K, dtype=None, acc_fp16=False):
+    """按 bench_conv1d_triton + tiling sweep 实测最优（3080Ti）。小 C 用大 BLOCK_T。
+    fp32 输入 smem 需求翻倍：缩 BLOCK_T/降 stages 防 OutOfResources。
+    fp16-acc compute-bound 形状（C>=128）：BT64/BC64/BK64/stages2/warps8 实测最优 43TF。"""
     fp32 = dtype == torch.float32
+    if acc_fp16 and C >= 128:
+        return dict(BLOCK_T=64, BLOCK_C=64, BLOCK_K=64, num_warps=8, num_stages=2)
     if C <= 16:
         cfg = dict(BLOCK_T=256, BLOCK_C=16, BLOCK_K=64, num_warps=4)
     elif C <= 64:
@@ -251,7 +254,7 @@ def conv1d_fused(x, w, dil, pad, residual=None, leaky_in=False, leaky_out=False,
     w = w.contiguous().to(x.dtype)
     y = torch.empty_like(x)
     if cfg is None:
-        cfg = _pick_cfg(C, T, K, x.dtype)
+        cfg = _pick_cfg(C, T, K, x.dtype, acc_fp16=acc_fp16)
     BT, BC, BK = cfg["BLOCK_T"], cfg["BLOCK_C"], cfg["BLOCK_K"]
     rp = residual.contiguous() if residual is not None else x  # dummy ptr when unused
     bp = bias.contiguous().to(x.dtype) if bias is not None else w  # dummy ptr when unused

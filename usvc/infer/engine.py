@@ -205,12 +205,14 @@ class InferenceEngine:
                 clear_wn_cache()
                 self.vocoder.generator._use_cl = True
             if vocoder_fused:
-                # task-20: Triton fused conv1d+leaky+residual resblock 推理路径
-                # （C<=128 stage）。fp32 下比 eager/CL 快 1.28-1.4x（T=578 实测）；
-                # fp16 下与 CL 互有胜负（+8%@长序列）。数值：GEMM 重排 ULP 级，
-                # 余弦 >0.999（tests/test_triton_fusion.py 守卫）。与 vocoder_cl 互斥：
-                # _use_cl 优先级更高（forward 内先判 cl）。
+                # task-20: Triton fused conv1d+leaky+residual resblock 推理路径。
+                # fp32 下比 eager/CL 快 1.4x（T=578 实测）；fp16 下 fused 13.0ms vs
+                # CL 14.3ms；fp16-acc 11.65ms vs CL 14.05ms（-17%，cos 0.99987）。
+                # 数值：GEMM 重排 ULP 级，余弦 >0.999（tests/test_triton_fusion.py 守卫）。
+                # 与 vocoder_cl 互斥：_use_cl 优先级更高（forward 内先判 cl）。
+                # vocoder_fused="fp16acc" 启用 fp16 tensor-core 累加（精度略降）。
                 self.vocoder.generator._use_fused = True
+                self.vocoder.generator._fused_fp16acc = vocoder_fused == "fp16acc"
             if compile_graph:
                 # forward_cl + reduce-overhead 实测 1.80x (30->17ms); 先 _use_cl 再 compile
                 self._try_compile(self.vocoder, "generator", "reduce-overhead")

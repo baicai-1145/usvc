@@ -778,3 +778,21 @@ python .tmp/task20/test_pair.py               # pair-level fwd+bwd correctness+s
 python .tmp/task20/bench_vocoder.py           # real-ckpt vocoder fp32/fp16 paths
 python -m pytest tests/test_triton_fusion.py  # 16/16 pass
 ```
+
+### task-20 rev4 addendum — fp16 tensor-core accumulation (lead directive)
+
+`ACC_FP16` implemented in `conv1d_fused`; tiling sweep at compute-bound inference shapes
+(C256 T9250 K3, fp16, B=1): best config BT64/BC64/BK64/stages2/warps8 hits **85us/43TF vs
+cudnn-chain 111us/33TF** — fused fp16-acc WINS even at C256/C128 inference shapes (fp32-acc
+same kernel: 100us). Note Triton peaks at 43TF of the theoretical 142TF fp16-acc tier: the
+tier is a tiling-engineering problem (small K-dim GEMM), not reachable by accumulator dtype
+alone. Memory-bound shapes: fp16-acc zero benefit (bandwidth-bound) or negative.
+
+End-to-end vocoder (real ckpt, fp16 weights, T=578): eager 17.85 / CL 14.05 / fused(fp32-acc)
+13.06 / **fused+fp16acc 11.65 ms (-17% vs CL, -35% vs eager)**. Numerics vs eager fp16:
+rel 6.9%, cosine 0.99987 (vs CL: 0.9%, 1.00000; fused fp32-acc: 2.5%, 0.99998) — fp16-acc
+costs real precision, hence opt-in only: `engine(vocoder_fused="fp16acc")` or
+`generator._fused_fp16acc = True`. fp32 path unaffected (fp16-acc requires fp16 inputs).
+Training side unchanged: bf16 autocast has no fp16-acc tensor-core tier, and training fusion
+remains disproven (1.024x ceiling) — the fp16-acc lever would require fp16 training, a
+separate numerics-validation project.
