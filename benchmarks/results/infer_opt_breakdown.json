@@ -1,0 +1,20 @@
+{
+ "fp32": {
+  "cvec_replay_ms": 6.28,
+  "fcpe_replay_ms": 1.47,
+  "extract_graphed_ms": 6.6,
+  "gen_replay_ms": 38.42,
+  "gen_input_noise_ms": 0,
+  "e2e_ms": 50.67,
+  "e2e_rtf": 0.0075
+ },
+ "fp16": {
+  "cvec_replay_ms": 7.99,
+  "fcpe_replay_ms": 1.92,
+  "extract_graphed_ms": 7.69,
+  "gen_replay_ms": 22.82,
+  "gen_input_noise_ms": 0,
+  "e2e_ms": 37.07,
+  "e2e_rtf": 0.0055
+ }
+}
