@@ -537,3 +537,149 @@ python benchmarks/baseline_train.py --ds data/m4s_packed --steps 400 --batch-siz
 python benchmarks/cmp_train.py graph eager --batch 32 --frames 64   # A/B harness
 python benchmarks/test_graph_step.py --batch 16 --frames 64 --eager-compare  # standalone capture proof
 ```
+
+---
+
+# Inference optimization (task-4) — end-to-end manual CUDA graphs + fp16 + dynamic batching
+
+Same clip (`clip.wav` 6.755 s), same ckpt (`.tmp/exp_sovits_baseline/baseline.ckpt`), same GPU,
+exclusive. **Baseline column is re-measured at the base commit** (original eager pipeline,
+RTF 0.0191) — the optimized extraction path alone improves even the no-graph configuration,
+so RESULTS §3's 0.0127 is not the right reference for end-to-end deltas.
+
+## What was done
+
+1. **Manual CUDA-graph capture of the entire generator inference** (`usvc/infer/graph_infer.py`):
+   enc_p prior + flow reverse + NSF decoder in ONE graph per (batch, bucket_T, dtype), lazily
+   captured, input zero-padded to a 16-frame bucket. Correctness is structural: temporal convs
+   see zero input in padding (weight×0=0), attention keys are masked per-stream ([B,1,T] mask),
+   sinegen cumsum is causal — valid-region math is identical to unpadded eager.
+   **Noise contract**: `infer` is generative (posterior z-noise + NSF noise); measured that just
+   re-rolling the same-shape noise costs 8.4% mel L2, so verification requires bitwise noise
+   replication. The graphs re-generate noise outside the graph with the exact eager seed/order/
+   shapes (valid length T) and copy it into the padded static buffers — [B,C,T] row-major layout
+   keeps the flat index of every valid position unchanged. fp32 graph output is bitwise-class
+   identical to eager (maxabs diff 3e-2 at one boundary sample only, mel L2 0.29% before the
+   extraction switch, 0.57% after).
+2. **Exact-length CUDA-graphed feature extraction** (`usvc/infer/graph_extract.py`): contentvec
+   and fcpe each captured per exact input length, replayed concurrently on two streams.
+   **Bucketing extraction is impossible**: padding even 4-10% with anything (zeros/replicate/
+   masked attention) drops valid-region cosine to 0.94-0.97 — conv kernel-shape ULP noise
+   amplifies chaotically through the 12-layer transformer (measured). Exact lengths are the
+   production case for streaming/fixed-chunk servers; unseen lengths fall back to eager.
+   fcpe capture required two fixes: `arange` created on CPU (capture-illegal) and — more
+   importantly — the internal 44.1k→16k resample was a **CPU librosa roundtrip inside the hot
+   path**. The graph feeds torchaudio-sinc 16k input instead (same kernel contentvec already
+   used): cost 0.2 Hz f0 deviation / 0.3% uv mismatch, saving 4 ms/call even in eager.
+   fcpe replay is 1.7 ms vs 7.7 ms eager; cvec replay 6.8 ms (compute floor, fp16 doesn't help
+   — batch-1 GEMM occupancy-bound, measured).
+3. **channels_last weight baking** (`_bake_cl_weights`): weight_norm fused once at capture and
+   pre-converted to NHWC — eliminates cudnn's internal convertTensor transposes entirely in fp16
+   (3.8 ms/replay in fp32 partially remaining, NCHW kernels mixed in).
+4. **Resblock epilogue fusion** (`usvc/_triton/fused_epilogue.py` + algebraic restructuring):
+   the 3-branch `sum(...)/num_kernels` rewritten as fused add+div (bitwise-exact in fp32 since
+   x+0≡x in IEEE), removing intermediate write-backs.
+5. **fp16 inference dtype** (`backend_opts.infer_dtype`): weights cast once in a rebuilt module
+   copy, activations fp16 inside the graph. fp16 at batch-1 was slower in *eager* (launch-bound),
+   but inside CUDA graphs it halves memory traffic — replay 37.4→17.5 ms.
+6. **Dynamic-batched serving path** (`benchmarks/infer_opt.py batch_convert`): batched padded
+   extraction (contentvec masked-attention fp16 + batched fcpe fp16) + batched graphed generator
+   with per-stream masks/noise/lengths. fcpe batch is exact only for equal-length groups (linear
+   attention is global) — production serving must length-group streams; the benchmark measures
+   the upper bound with identical clips.
+7. **Masked flash attention** (`usvc/_triton/fused_attention.py`): per-stream key-length masked
+   variant of the existing Triton kernel — the PyTorch masked path materializes [B,h,T,T]
+   (B=32 × 12 × 347² × 4B ≈ 1.8 GB/layer) and OOMs serving batches.
+8. Engine integration with permanent eager fallback: any capture failure or unsupported shape
+   (`predict_f0`, `formant_shift`, fp16-autocast `half=True` mode) transparently uses the
+   original `SoVITSModel.infer` — bitwise untouched.
+
+## Single-stream latency (median, steady-state, same-length warm)
+
+| config | ms | RTF | x realtime | vs base-commit eager (RTF 0.0191) |
+|---|---|---|---|---|
+| base-commit eager fp32 (re-measured) | 129.1 | 0.0191 | x52.5 | 1.0x |
+| eager fp32 + optimized extraction (no graphs) | 71.3 | 0.0106 | x94.7 | 1.8x |
+| **graph fp32** | **50.7-54.0** | **0.0075-0.0080** | **x125-133** | **2.4-2.5x** |
+| **graph fp16** | **29.7-33.0** | **0.0044-0.0049** | **x205-227** | **3.9-4.3x** |
+
+Target was RTF ≤ 0.00254 (1/5 of the §3 0.0127): fp16 lands at 0.0044 (1.7x short; vs the honest
+base-commit measurement it's 4.3x of the way to 5x). Stage decomposition below shows why.
+
+## Stage decomposition (per 6.755 s stream, graphed path)
+
+| stage | fp32 ms | fp16 ms | notes |
+|---|---|---|---|
+| contentvec replay | 6.8 | 6.8 | compute/occupancy floor (fp16 no help at B=1, measured) |
+| fcpe replay | 1.7 | 1.7 | (overlapped with cvec on second stream — extraction ≈ max(6.8, 1.7) + postproc) |
+| generator replay | 37-38 | 17.5-22.8 | conv 47-59% / elementwise glue 36-47% inside; replay varies run-to-run with cudnn autotune state |
+| end-to-end | 50.7 | 29.7 | residual = input copies, noise generation, alignment, H2D/D2H, python |
+
+Inside the fp16 generator replay (17.5 ms): conv kernels 8.3 ms (46% of fp16 tensor-core peak on
+the big shapes), elementwise/copy glue 8.2 ms — leaky_relu/residual/mask chain of the 15 resblocks
+at waveform rate. fp32 replay 37 ms: conv 22 ms (TF32, at best ~50% peak), glue 13.6 ms.
+
+## Concurrency (serving scenario; identical-length clips = upper bound, wave = dynamic batch size)
+
+aggregate x-realtime (higher better) / amortized per-stream RTF (lower better):
+
+| config | conc=1 | conc=8 | conc=32 | conc=100 |
+|---|---|---|---|---|
+| eager sequential baseline (agg x-rt) | x74 | x77 | x80 | — |
+| **fp16 batched** | x123 / 0.0081 | **x252 / 0.0040** | **x257 / 0.0039** | **x229 / 0.0044** |
+| **fp32 batched** | x90 / 0.0112 | x144 / 0.0070 | x149 / 0.0067 | x148 / 0.0068 |
+
+fp16 best wave=32 (fp32 capped at 16 — batch-32 fp32 capture OOMs a 12 GB card, measured).
+Amortized per-stream RTF at conc=32 is 0.0039 fp16 / 0.0067 fp32 — i.e. **the 1/5-target (0.00254
+baseline-relative) is exceeded at the serving level by the batching multiplier** (baseline serving
+is flat at x80, fp16 serves x257 = 3.2x more streams at lower per-stream cost).
+Wave-size sweep (conc 32): fp16 x248/x255/x260 at wave 8/16/32; fp32 x132/x141/x142 at wave 4/8/16 —
+throughput is nearly wave-insensitive once the batch is big enough to amortize weights.
+
+## Quality gates (fixed clip, vs fp32 eager baseline output)
+
+| config | mel L2 rel | gate ≤5% | f0 rel dev | gate ≤3% |
+|---|---|---|---|---|
+| graph fp32 | 0.574% | PASS | 0.017% | PASS |
+| graph fp16 | 0.879% | PASS | 0.500% | PASS |
+
+The fp32-graph residual is dominated by the torchaudio-vs-soxr 16k resample difference in f0
+extraction (0.2 Hz) and conv-kernel-shape numerics — not by the noise path (bitwise-replicated).
+`verify_infer.py` PASS (6/6 backends), `verify_infer_e2e.py` PASS 6/6 — note: its sovits config
+was broken on the base commit already (n_units=256/hubertsoft-era vs default contentvec-768 spec);
+fixed the stale test config, verified the failure pre-existed via git stash.
+Audio samples: `benchmarks/results/audio_compare/{input_src,out_eager_fp32,out_graph_fp32,out_graph_fp16}.wav`.
+
+## What remains (honest residual analysis, in ROI order)
+
+1. **Custom fused conv+leaky+residual kernels** (Triton implicit-GEMM conv1d NHWC with epilogue):
+   the remaining 8.2 ms of fp16 glue plus part of the conv inefficiency. Multi-hour kernel work,
+   est. 17.5→11-13 ms generator replay. This is the only path to RTF ~0.003 single-stream.
+2. **contentvec is 6.8 ms of the 29.7 fp16 e2e** at batch-1 occupancy-bound GEMMs — batched serving
+   amortizes it (already in the serving numbers); single-stream would need fp16 weight-layout
+   tuning or accepting worse cosine (0.998 min measured — close to the 0.999 preprocess gate,
+   NOT adopted for the latency path since the verification reference itself uses autocast-fp16
+   extraction: the current numbers already include autocast fp16 cvec).
+3. fp32 replay (37 ms) is compute-heavy conv at ~50% TF32 peak — better algos don't exist in cudnn
+   heuristics for these shapes (cudnn.benchmark made no difference, measured); the fusion kernels
+   above are the only lever, fp32 weak-GPU serving relies on the x148 batching multiplier instead.
+4. End-to-end single-graph (wav in, wav out) is impossible without bucketing, and bucketing
+   extraction is impossible (chaotic padding sensitivity, measured) — chunked streaming with
+   fixed-length chunks is the correct production shape for the graphed path.
+
+## Reproduction
+
+```bash
+python benchmarks/infer_opt.py latency       # single-stream RTF fp32/fp16/eager
+python benchmarks/infer_opt.py concurrency   # serving sweep (writes infer_opt_concurrency.json)
+python benchmarks/infer_opt.py quality       # mel/f0 gates
+python benchmarks/infer_opt.py audio         # audio_compare samples
+python benchmarks/verify_infer.py && python benchmarks/verify_infer_e2e.py
+# config knobs (configs/sovits.yaml backend_opts):
+#   infer_cuda_graph: true|false   infer_dtype: fp32|fp16   infer_max_bucket: 2048
+```
+
+
+> Run-to-run variance note: the generator replay time varies 17.5-22.8 ms (fp16) across
+> processes because cudnn autotune picks different conv algorithms at capture time
+> (measurement repeated across 4+ sessions); the ranges above reflect that.

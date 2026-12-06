@@ -82,3 +82,38 @@ def add_div(a, b, divisor, out=None):
                                                   BLOCK=BLOCK, num_warps=4)
         return out
     return (a + b) / divisor
+
+
+@triton.jit
+def _add3_div_kernel(a_ptr, b_ptr, c_ptr, out_ptr, n, divisor, BLOCK: tl.constexpr):
+    """out = ((a+b)+c)/divisor — bitwise vs the torch op sequence (single rounding each,
+    same association order as sum()/nk)."""
+    pid = tl.program_id(0)
+    offs = pid * BLOCK + tl.arange(0, BLOCK)
+    mask = offs < n
+    a = tl.load(a_ptr + offs, mask=mask, other=0.0)
+    b = tl.load(b_ptr + offs, mask=mask, other=0.0)
+    c = tl.load(c_ptr + offs, mask=mask, other=0.0)
+    tl.store(out_ptr + offs, ((a + b) + c) / divisor, mask=mask)
+
+
+def add3_div(a, b, c, divisor, out=None):
+    """fused ((a+b)+c)/divisor, bitwise vs torch three-op sequence."""
+    for t in (a, b, c):
+        if not t.is_contiguous():
+            t = t.contiguous()
+    if a is not None and not a.is_contiguous():
+        a = a.contiguous()
+    if not b.is_contiguous():
+        b = b.contiguous()
+    if not c.is_contiguous():
+        c = c.contiguous()
+    if out is None:
+        out = torch.empty_like(a)
+    if _HAS_TRITON and a.is_cuda:
+        n = a.numel()
+        BLOCK = 1024
+        _add3_div_kernel[(triton.cdiv(n, BLOCK),)](a, b, c, out, n, float(divisor),
+                                                   BLOCK=BLOCK, num_warps=4)
+        return out
+    return ((a + b) + c) / divisor

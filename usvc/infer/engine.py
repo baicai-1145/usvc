@@ -169,6 +169,22 @@ class InferenceEngine:
         if compile_graph:
             self._compile()
         self._autocast_dtype = torch.float16 if self.half else None
+        # CUDA graph 推理 (task-4): 手动 torch.cuda.CUDAGraph 捕获 enc_p+flow+dec,
+        # 噪声契约复刻 eager (见 graph_infer.py docstring); 任何失败永久回退 eager。
+        # backend_opts.infer_cuda_graph 可关, infer_dtype 可切 fp16。
+        self._graphed_infer = None
+        if (self.backend_name == "sovits" and device.startswith("cuda")
+                and opts.get("infer_cuda_graph", True)):
+            try:
+                from .graph_infer import GraphedSoVITSInfer
+                _idt = {"fp16": torch.float16, "fp32": None}.get(
+                    str(opts.get("infer_dtype", "fp32")), None)
+                self._graphed_infer = GraphedSoVITSInfer(
+                    self.module.generator, dtype=_idt, device=device,
+                    deterministic=bool(opts.get("infer_deterministic", True)),
+                    max_bucket=int(opts.get("infer_max_bucket", 2048)))
+            except Exception:
+                self._graphed_infer = None
         spec = get_backend(self.backend_name).feature_spec(
             {k: v for k, v in opts.items() if k in (
                 "units_kind", "units_ckpt", "f0_extractor", "rmvpe_ckpt",
@@ -477,11 +493,24 @@ class InferenceEngine:
                 mel = self.module.sample(batch, steps=steps)
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name == "sovits":
-                wav, _ = self.module.generator.infer(
-                    batch.units.transpose(1, 2),
-                    interp_unvoiced_f0(batch.f0[0]).unsqueeze(0),
-                    batch.uv, batch.spk_id.unsqueeze(-1), vol=batch.rms,
-                    noice_scale=noice_scale, predict_f0=predict_f0)
+                c_in = batch.units.transpose(1, 2)
+                f0_in = interp_unvoiced_f0(batch.f0[0]).unsqueeze(0)
+                wav = None
+                gi = getattr(self, "_graphed_infer", None)
+                if (gi is not None and not predict_f0 and formant_shift == 0.0
+                        and self._autocast_dtype is None):
+                    try:
+                        wav = gi.infer(c_in.float(), f0_in.float(), batch.uv.float(),
+                                       batch.spk_id.unsqueeze(-1), vol=batch.rms.float(),
+                                       noice_scale=noice_scale)  # [1,1,L]
+                    except Exception:
+                        self._graphed_infer = None  # 永久回退 eager (只试一次)
+                        wav = None
+                if wav is None:
+                    wav, _ = self.module.generator.infer(
+                        c_in, f0_in,
+                        batch.uv, batch.spk_id.unsqueeze(-1), vol=batch.rms,
+                        noice_scale=noice_scale, predict_f0=predict_f0)
             elif self.backend_name == "rvc":
                 wav, *_ = self.module.generator.infer(
                     batch.units, batch.frame_len,
