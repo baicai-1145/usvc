@@ -125,24 +125,52 @@ class MelUnitsDataset(BaseDirDataset):
         stem = fn.rsplit(".", 1)[0] + ".pt" if not fn.endswith(".pt") else fn
 
         base = stem[:-3] if stem.endswith(".pt") else stem
-        mel = self._pt_or_pack(self._mel_dir / spk / stem, "mel", self.feature_hashes.get("mel", ""), spk, base)
+        mel_path = self._mel_dir / spk / stem
+        rms_path = self._rms_dir / spk / stem
+        have_mel = self._feat_avail("mel", spk, base, mel_path)
+        have_rms = self._feat_avail("rms", spk, base, rms_path)
+        mel = self._pt_or_pack(mel_path, "mel", self.feature_hashes.get("mel", ""), spk, base) if have_mel else None
         f0 = self._pt_or_pack(self._f0_dir / spk / stem, "f0", self.feature_hashes.get("f0", ""), spk, base)
-        rms = self._pt_or_pack(self._rms_dir / spk / stem, "rms", self.feature_hashes.get("rms", ""), spk, base)
+        rms = self._pt_or_pack(rms_path, "rms", self.feature_hashes.get("rms", ""), spk, base) if have_rms else None
         units = self._pt_or_pack(self._units_dir / spk / stem, "units", self.feature_hashes.get("units", ""), spk, base)
 
-        # Force-align to mel frame count (units may be off-by-one)
-        T = mel.shape[0]
+        # Phase-1 online layout: mel/rms are absent from the pack — the module
+        # recomputes them on-GPU from the waveform. The dataset therefore must
+        # ship the wav, and the frame count derives from the wav length (same
+        # nvSTFT grid invariant as the offline mel: T = (L - hop) // hop + 1).
+        wav = None
+        if mel is None or rms is None:
+            from ..io.audio import frame_len_for
+            from ..io.pack_read import load_wav, packed_available, get_reader, _FLAC_TAG
+            wav_path = self.dataset_dir / "audio" / spk / (base + ".wav")
+            if (packed_available(self.dataset_dir) and get_reader(self.dataset_dir).exists(_FLAC_TAG, spk, base)) \
+                    or wav_path.exists() or wav_path.is_symlink():
+                wav = load_wav(self.dataset_dir, spk, base, wav_path)
+
+        # Force-align to mel frame count (units may be off-by-one); without stored
+        # mel the count comes from the wav length on the same grid.
+        if mel is not None:
+            T = mel.shape[0]
+        elif wav is not None:
+            from ..io.audio import frame_len_for
+            T = frame_len_for(wav.shape[0], self.meta.hop)
+        else:
+            T = units.shape[0]
         f0 = f0[:T]
-        rms = rms[:T]
+        if rms is not None:
+            rms = rms[:T]
         units = units[:T]
 
-        return {
+        out = {
             "mel": mel,
             "f0": f0,
             "rms": rms,
             "units": units,
             "spk_id": self.spk2idx.get(spk, 0),
         }
+        if wav is not None:
+            out["wav"] = wav
+        return out
 
     def _augment(self, item: dict) -> dict:
         return self._pitch_augment(item) if self._pitch_aug else item

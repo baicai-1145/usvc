@@ -97,6 +97,13 @@ class RVCModule(BaseGANModule):
         self._hop = opts.get("hop_length", 480)
 
     def _prepare_inputs(self, batch: SVCBatch):
+        # Phase-1 online layout: posterior spec (batch.mel slot, [B,C,T]) is
+        # recomputed on-GPU from the wav when the pack no longer stores it.
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        spec={"n_fft": 2048, "win_length": 2048} if batch.mel is None else None,
+                        rms_win=2048, channels_first=True)
         return batch.units, batch.pitch_token, batch.f0, batch.mel, batch.wav, batch.spk_id
 
     def forward_generator(self, batch: SVCBatch):

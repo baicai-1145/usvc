@@ -22,6 +22,8 @@ class SVCBatch:
     aug_shift: torch.Tensor | None = None
     pitch_token: torch.Tensor | None = None  # RVC: quantized f0 token [B, T]
     frame_len: torch.Tensor | None = None
+    frame_start: torch.Tensor | None = None  # [B] crop start frame per item (0 when uncropped)
+    wav_len: torch.Tensor | None = None      # [B] valid wav samples per item (rest of wav is zero-pad)
     key: list[str] = field(default_factory=list)
 
 
@@ -49,6 +51,11 @@ def svc_collate(samples):
         wavs = [s["wav"] for s in samples]
         max_w = max(w.shape[0] for w in wavs)
         batch.wav = torch.stack([F.pad(w, (0, max_w - w.shape[0])) for w in wavs], dim=0)
+        batch.wav_len = torch.tensor([w.shape[0] for w in wavs], dtype=torch.long)
+    if "frame_start" in s0 and s0["frame_start"] is not None:
+        batch.frame_start = torch.tensor([int(s.get("frame_start", 0)) for s in samples], dtype=torch.long)
+    elif batch.frame_len is not None:
+        batch.frame_start = torch.zeros_like(batch.frame_len)
     if "rms" in s0 and s0["rms"] is not None: batch.rms = _pad_stack([s["rms"].unsqueeze(-1) for s in samples]).squeeze(-1)
     if "spk_id" in s0 and s0["spk_id"] is not None: batch.spk_id = torch.tensor([s["spk_id"] for s in samples], dtype=torch.long)
     if "uv" in s0 and s0["uv"] is not None: batch.uv = _pad_stack([s["uv"].unsqueeze(-1) for s in samples]).squeeze(-1)
@@ -92,6 +99,13 @@ class BaseSVCDataset(Dataset):
         # so aug_shift_embed(aug_shift/5) broadcast to x is [B,1,dim].
         if not self.augment or self._aug_mel_dir is None or self._aug_shift_dir is None:
             return item
+        if item.get("mel") is None:
+            # Phase-1 online layout: pitch augmentation substitutes precomputed
+            # aug_mel, which is a stored-feature artifact. With mel computed
+            # online there is nothing to substitute — augmentation degrades to
+            # no-op (use_pitch_aug configs should preprocess with USVC_STORE_SMS=1).
+            item["aug_shift"] = torch.zeros(1, 1)
+            return item
         if torch.rand(1, generator=self._rng).item() >= 0.5:
             item["aug_shift"] = torch.zeros(1, 1); return item  # 50% un-augmented
         spk, fn = item["key"]
@@ -122,8 +136,11 @@ class BaseSVCDataset(Dataset):
         # random temporal crop to max_frames (train: random start; val/test: 0); shorter samples pass through
         T = item["units"].shape[0]
         if T <= self.max_frames:
+            item.setdefault("frame_start", 0)
             return item
         start = int(torch.randint(0, T - self.max_frames + 1, (1,), generator=self._rng).item()) \
             if self.split == "train" else 0
-        return {k: v[start:start + self.max_frames] if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == T
-                else v for k, v in item.items()}
+        out = {k: v[start:start + self.max_frames] if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == T
+               else v for k, v in item.items()}
+        out["frame_start"] = start
+        return out

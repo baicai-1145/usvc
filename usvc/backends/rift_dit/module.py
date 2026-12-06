@@ -33,7 +33,18 @@ class RIFTModule(BaseSVCModule):
         self.infer_solver = str(opts.get("infer_solver", "euler"))
         self.infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
 
+    def _fill_online(self, batch):
+        # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch
+        # when the pack no longer stores them (interior frames bit-match the
+        # offline extractors; quality gated by the loss-curve comparison).
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        mel={"n_fft": 2048, "win_length": 2048, "n_mels": 128, "fmin": 40.0, "fmax": 16000.0} if batch.mel is None else None,
+                        rms_win=2048, channels_first=False)
+
     def forward_loss(self, batch: SVCBatch):
+        self._fill_online(batch)
         spk_id = batch.spk_id
         # speaker dropout for CFG training
         drop_speaker = False
@@ -50,6 +61,7 @@ class RIFTModule(BaseSVCModule):
     def sample(self, batch, ds_cfg_strength=0.0, spk_cfg_strength=0.0,
                skip_cfg_strength=0.0, cfg_rescale=0.7, bad_cvec=None, steps=None,
                solver=None, use_cuda_graph=None):
+        self._fill_online(batch)
         # CFG params passthrough; defaults keep validation CFG-free; bad_cvec
         # required when ds_cfg_strength > 0 (RIFT-SVC semantics)
         with torch.no_grad():

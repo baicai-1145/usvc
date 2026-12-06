@@ -47,12 +47,24 @@ class DiffusionModule(BaseSVCModule):
                 if isinstance(_mod, _WN):
                     _mod._use_cl = True
 
+    def _fill_online(self, batch):
+        # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch
+        # when the pack no longer stores them (interior frames bit-match the
+        # offline extractors; quality gated by the loss-curve comparison).
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        mel={"n_fft": 2048, "win_length": 2048, "n_mels": 128, "fmin": 40.0, "fmax": 16000.0} if batch.mel is None else None,
+                        rms_win=2048, channels_first=False)
+
     def forward_loss(self, batch: SVCBatch):
+        self._fill_online(batch)
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)
         return self.model(units, f0, volume, spk_id, gt_spec,
                           aug_shift=aug_shift, frame_len=batch.frame_len)
 
     def sample(self, batch: SVCBatch, steps: int | None = None):
+        self._fill_online(batch)
         # ``steps`` uses an exact DDIM/PLMS timestep schedule.  A backend
         # default keeps regular inference at 20 evaluations instead of the
         # legacy 100-evaluation interval, while an explicit value overrides it.
