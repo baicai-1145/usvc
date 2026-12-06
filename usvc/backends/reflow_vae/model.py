@@ -39,6 +39,20 @@ class Bi_RectifiedFlow(nn.Module):
         super().__init__()
         self.velocity_fn = velocity_fn
         self.spec_min, self.spec_max = spec_min, spec_max
+        self._cuda_graphs = None
+        self._cuda_graph_failed = False
+
+    def _sample_cuda_graph(self, x, cond, t, dt, infer_step, method):
+        if method not in ("euler", "heun"):
+            return None
+        if self._cuda_graphs is None:
+            from .._reflow_graph import FlowGraphCache
+            self._cuda_graphs = FlowGraphCache(self.velocity_fn)
+        out = self._cuda_graphs.run(x, cond, t, dt, infer_step, method)
+        if out is None:
+            self._cuda_graph_failed = True
+            return None
+        return out
 
     def reflow_loss(self, x_1, x_0, t, cond=None, loss_type='l2_lognorm', mask=None):
         x_t = x_0 + t[:, None, None, None] * (x_1 - x_0)
@@ -91,7 +105,8 @@ class Bi_RectifiedFlow(nn.Module):
         return x, t
 
     def forward(self, infer=True, x_start=None, x_end=None, cond=None, t_start=0.0, t_end=1.0,
-                infer_step=10, method='euler', use_tqdm=True, mask=None):
+                infer_step=10, method='euler', use_tqdm=True, mask=None,
+                use_cuda_graph=False):
         if cond is not None:
             cond = cond.transpose(1, 2)  # [B, H, T]
         if not infer:
@@ -114,9 +129,15 @@ class Bi_RectifiedFlow(nn.Module):
                 'heun': self.sample_heun, 'PECECE': self.sample_PECECE}.get(method)
         if step is None:
             raise NotImplementedError(method)
-        it = tqdm(range(infer_step), desc='sample time step', total=infer_step) if use_tqdm else range(infer_step)
-        for _ in it:
-            x, t = step(x, t, dt, cond=cond)
+        graph_x = None
+        if use_cuda_graph and x_start is not None and x_end is None and dt > 0:
+            graph_x = self._sample_cuda_graph(x, cond, t, dt, infer_step, method)
+        if graph_x is not None:
+            x = graph_x
+        else:
+            it = tqdm(range(infer_step), desc='sample time step', total=infer_step) if use_tqdm else range(infer_step)
+            for _ in it:
+                x, t = step(x, t, dt, cond=cond)
         x = x.squeeze(1).transpose(1, 2)  # [B, T, M]
         return self.denorm_spec(x) if dt > 0 else x
 
@@ -429,7 +450,8 @@ class Unit2Wav_VAE(nn.Module):
             x = self.attention(x)
         x += torch.randn_like(x)  # vae noise
         x = self.reflow_model(infer=infer, x_start=x, x_end=gt_spec, cond=cond, infer_step=infer_step,
-                              method='euler', use_tqdm=True)
+                              method=method, t_start=t_start, use_tqdm=use_tqdm,
+                              use_cuda_graph=bool(infer and getattr(self, "infer_cuda_graph", False)))
         return vocoder.infer(x, f0) if return_wav and infer else x
 
 
@@ -437,10 +459,13 @@ class Unit2Wav_VAE(nn.Module):
 class ReflowVAEModel(Unit2Wav_VAE):
     def __init__(self, n_units=768, n_spk=1, win_length=2048, sampling_rate=44100, block_size=512,
                  use_pitch_aug=False, out_dims=128, n_layers=6, n_chans=512, n_hidden=256,
-                 back_bone="lynxnet", use_attention=True, t_start=0.0):
+                 back_bone="lynxnet", use_attention=True, t_start=0.0,
+                 infer_cuda_graph=False, infer_solver="euler"):
         super().__init__(sampling_rate, block_size, win_length, n_units, n_spk, use_pitch_aug, out_dims,
                          n_layers, n_chans, n_hidden, back_bone, use_attention)
         self.t_start = t_start
+        self.infer_cuda_graph = bool(infer_cuda_graph)
+        self.infer_solver = str(infer_solver)
 
     def _fit_dims(self, f0, volume, spk_id):
         if f0 is not None and f0.dim() == 2:
@@ -463,9 +488,8 @@ class ReflowVAEModel(Unit2Wav_VAE):
         if t_start is None:
             t_start = self.t_start
         f0, volume, spk_id = self._fit_dims(f0, volume, spk_id)
-        # NOTE: t_start/method/use_tqdm are accepted but ignored by the original
-        # Unit2Wav_VAE reflow call (hardcoded 'euler', tqdm always on); kept for
-        # interface parity — do not "fix" without revalidating against upstream.
+        # The base implementation now forwards solver/tqdm options and uses the
+        # graph only for inference. These arguments retain eager defaults.
         with torch.no_grad():
             return super().forward(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift, gt_spec=None,
                                    infer=True, infer_step=infer_step, method=method, t_start=t_start,

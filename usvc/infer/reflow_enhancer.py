@@ -5,6 +5,8 @@
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
+
 import torch
 import yaml
 
@@ -17,7 +19,7 @@ __all__ = ["ReflowEnhancer"]
 
 class ReflowEnhancer:
     def __init__(self, reflow_ckpt, reflow_config, vocoder_dir, device="cuda",
-                 sr=44100, hop=512):
+                 sr=44100, hop=512, half=False):
         self.device = device
         cfg = yaml.safe_load(open(reflow_config)) or {}
         m = cfg.get("model", cfg)  # DDSP6 usvc 配置的参数在 model 下, 裸配置在顶层
@@ -60,6 +62,11 @@ class ReflowEnhancer:
             cfg.get("units_ckpt", "pretrained/contentvec/pytorch_model.bin"),
             self.sr, self.hop, device) if self.units_kind != "contentvec" else None
         self.vocoder = vocoder(NSFHiFiGAN, vocoder_dir, device)
+
+    def _autocast(self):
+        if self.half and str(self.device).startswith("cuda"):
+            return torch.autocast("cuda", dtype=torch.float16)
+        return nullcontext()
 
     def _load_shallow_weights(self, ckpt_path):
         from ..io.ckpt import load_ckpt_state
@@ -129,14 +136,16 @@ class ReflowEnhancer:
         units_b, f0_b, vol_b, spk_b = pack(units, f0, vol_batch(rms, mel, self.device),
                                            spk_id, self.device)
         if self._mode == "shallow":
-            denoised = self.shallow_model.sample(
-                units_b, f0_b, vol_b, mel, t_start=t_start, infer_step=infer_step,
-                method=method, spk_id=spk_b)  # [1,T,M] denormalized dB
+            with self._autocast():
+                denoised = self.shallow_model.sample(
+                    units_b, f0_b, vol_b, mel, t_start=t_start, infer_step=infer_step,
+                    method=method, spk_id=spk_b)  # [1,T,M] denormalized dB
         else:
-            denoised = self._shallow_sample(units_b, f0_b.unsqueeze(-1),
-                                            vol_b.unsqueeze(-1), spk_b, mel,
-                                            t_start=t_start, infer_step=infer_step,
-                                            method=method)
-        with torch.autocast("cuda", dtype=torch.float16):  # conv 跑 tensor core
+            with self._autocast():
+                denoised = self._shallow_sample(units_b, f0_b.unsqueeze(-1),
+                                                vol_b.unsqueeze(-1), spk_b, mel,
+                                                t_start=t_start, infer_step=infer_step,
+                                                method=method)
+        with self._autocast():
             wav = self.vocoder.infer(denoised.float(), f0_b)
         return wav[0, 0].float().cpu().numpy()

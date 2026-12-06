@@ -1,0 +1,11 @@
+{
+ "steps": 4,
+ "len_eager": 218624,
+ "len_graph": 218624,
+ "mel_l2_rel_pct": 0.0,
+ "f0_rel_dev_pct": 0.0,
+ "mel_gate_pass": true,
+ "f0_gate_pass": true,
+ "finite": true,
+ "voiced_frames": 496
+}

@@ -348,6 +348,20 @@ class RectifiedFlow(nn.Module):
         super().__init__()
         self.velocity_fn = velocity_fn
         self.out_dims, self.spec_min, self.spec_max = out_dims, spec_min, spec_max
+        self._cuda_graphs = None
+        self._cuda_graph_failed = False
+
+    def _sample_cuda_graph(self, x, cond, t, dt, infer_step, method):
+        if method not in ("euler", "heun"):
+            return None
+        if self._cuda_graphs is None:
+            from .._reflow_graph import FlowGraphCache
+            self._cuda_graphs = FlowGraphCache(self.velocity_fn)
+        out = self._cuda_graphs.run(x, cond, t, dt, infer_step, method)
+        if out is None:
+            self._cuda_graph_failed = True
+            return None
+        return out
 
     def reflow_loss(self, x_1, t, cond, loss_type='l2_lognorm', mask=None):
         x_0 = torch.randn_like(x_1)
@@ -384,7 +398,7 @@ class RectifiedFlow(nn.Module):
         return x, t
 
     def forward(self, condition, gt_spec=None, infer=True, infer_step=10, method='euler',
-                t_start=0.0, use_tqdm=True, mask=None):
+                t_start=0.0, use_tqdm=True, mask=None, use_cuda_graph=False):
         cond = condition.transpose(1, 2)  # [B, H, T]
         b, device = condition.shape[0], condition.device
         if t_start < 0.0:
@@ -405,9 +419,15 @@ class RectifiedFlow(nn.Module):
         step = {'euler': self.sample_euler, 'rk4': self.sample_rk4}.get(method)
         if step is None:
             raise NotImplementedError(method)
-        it = tqdm(range(infer_step), desc='sample time step', total=infer_step) if use_tqdm else range(infer_step)
-        for _ in it:
-            x, t = step(x, t, dt, cond)
+        graph_x = None
+        if use_cuda_graph and dt > 0:
+            graph_x = self._sample_cuda_graph(x, cond, t, dt, infer_step, method)
+        if graph_x is not None:
+            x = graph_x
+        else:
+            it = tqdm(range(infer_step), desc='sample time step', total=infer_step) if use_tqdm else range(infer_step)
+            for _ in it:
+                x, t = step(x, t, dt, cond)
         x = torch.clamp(x.squeeze(1).transpose(1, 2), -1.0, 1.0)  # clamp before denorm: avoid vocoder overshoot/clip
         return self.denorm_spec(x)
 

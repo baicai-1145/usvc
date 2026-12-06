@@ -25,6 +25,8 @@ class ReflowShallowModule(BaseSVCModule):
             n_units=int(opts.get("n_units", opts.get("n_unit", 768))),
             n_spk=int(opts.get("num_speaker", opts.get("n_spk", 1))),
             n_hidden=int(opts.get("n_hidden", 256)),
+            infer_cuda_graph=opts.get("infer_cuda_graph", False),
+            infer_solver=opts.get("infer_solver", "euler"),
         )
         self.t_start = float(opts.get("t_start", 0.0))  # training t_start lower bound (0.0 = uniform)
         self.infer_t_start = float(opts.get("infer_t_start", 0.5))  # validation ODE start
@@ -55,4 +57,5 @@ class ReflowShallowModule(BaseSVCModule):
             return None
         return self.model.sample(batch.units, batch.f0, batch.rms, batch.mel,
                                  t_start=self.infer_t_start, infer_step=10,
+                                 method=self.model.infer_solver,
                                  spk_id=batch.spk_id)

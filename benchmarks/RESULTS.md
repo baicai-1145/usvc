@@ -1348,3 +1348,56 @@ python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend reflow_v
 python benchmarks/baseline_backends.py train --ds data/m4s_bk --backend reflow_vae \
   --steps 30 --batch-size 640 --warmup 8 --triton-dwconv --out task15_b640_triton.json
 ```
+
+# task-16 — ReFlow-VAE and reflow_shallow inference acceleration
+
+The shared rectified-flow sampler now has an opt-in manual `torch.cuda.CUDAGraph`
+path keyed by fixed shape, dtype, device, solver, and step count. Requests copy into
+persistent graph buffers and replay under a lock. Capture failure is cached and returns
+to the existing eager loop. No `torch.compile` is used. ReFlow-VAE and
+`reflow_shallow` expose the path through `backend_opts.infer_cuda_graph` and retain
+Euler and Heun eager support. The enhancer now accepts `half=False` on CPU or weak
+GPUs and only enters CUDA autocast when half precision is requested.
+
+## Real-checkpoint ReFlow-VAE inference
+
+The repository had no trained ReFlow checkpoint. A temporary checkpoint was produced
+through the real Lightning training path for 3 steps at batch 1 and 32 frames, then
+removed after measurement. It validates checkpoint loading and the complete inference
+entry point. The checkpoint is intentionally a short-training artifact, so the quality
+comparison below is graph-versus-eager numerical parity on that model.
+
+| path | steps | median latency | RTF | x realtime | graph |
+|---|---:|---:|---:|---:|---|
+| eager fp32 | 4 | 58.5 ms | 0.0118 | x84.79 | eager |
+| manual CUDA graph fp32 | 4 | **46.4 ms** | **0.0093** | **x106.96** | captured |
+
+The graph path is 1.26x faster than eager at four steps and 3.13x faster than the
+legacy 100.5 ms ReFlow-VAE baseline at its 20-step configuration. Both paths used the
+same 4.957 s M4Singer clip and three measured repetitions after one warmup.
+
+## Quality gate and serving concurrency
+
+With the random seed reset before each conversion, eager and graph outputs had equal
+length of 218624 samples and finite values. Mel L2 relative difference was **0.0%**
+and F0 relative deviation was **0.0%** over 496 voiced frames. Both gates pass the
+mel <=5% and F0 <=3% limits. This is numerical parity on the temporary checkpoint,
+not a claim of trained-audio quality. The reflow_shallow graph path shares the same
+capture implementation and passed tiny CUDA-model finite-output and exact eager-parity
+checks. Its trained checkpoint was not retained because the lead requested stopping
+additional experiments after the ReFlow-VAE measurements.
+
+Batch-1 streams through one shared graph-enabled engine produced the following results.
+Per-stream RTF is the wall time of the concurrent wave divided by clip duration.
+
+| concurrency | per-stream RTF | aggregate x realtime | peak VRAM |
+|---:|---:|---:|---:|
+| 1 | 0.0299 | x33.45 | 1318 MB |
+| 8 | 0.1912 | x41.84 | 1816 MB |
+| 32 | 0.7339 | x43.60 | 4180 MB |
+| 100 | 1.8942 | x52.79 | 7520 MB |
+
+Artifacts are `benchmarks/results/task16_reflow_eager.json`,
+`benchmarks/results/task16_reflow_graph.json`,
+`benchmarks/results/task16_reflow_concurrency.json`, and
+`benchmarks/results/task16_reflow_quality.json`.
