@@ -1,0 +1,47 @@
+{
+  "task": "task-11",
+  "hardware": "NVIDIA GeForce RTX 3080 Ti 12288 MiB",
+  "dataset": "data/m4s_bk",
+  "segment_frames": 256,
+  "precision": "bf16-mixed",
+  "baseline": {
+    "batch": 192,
+    "ms_per_step_median": 302.01,
+    "ms_per_step_mean": 302.56,
+    "steps_per_s": 3.31,
+    "samples_per_s": 83175424.2,
+    "vram_mb_nvidia_smi": 11718,
+    "vram_pct": 98.37,
+    "gpu_util_mean_pct": 51.56,
+    "steps_measured": 12,
+    "warmup_dropped": 4,
+    "source": "benchmarks/results/task11_baseline.json"
+  },
+  "triton_dwconv": {
+    "batch": 128,
+    "ms_per_step_median": 187.56,
+    "ms_per_step_mean": 187.98,
+    "steps_per_s": 5.33,
+    "samples_per_s": 89251687.6,
+    "vram_mb_nvidia_smi": 8608,
+    "vram_pct": 72.26,
+    "gpu_util_mean_pct": 44.0,
+    "steps_measured": 12,
+    "warmup_dropped": 4,
+    "notes": "batch 192 OOM during training with 72 MiB allocation failure and 22 MiB free, so this is a throughput frontier point rather than a saturated delivery point"
+  },
+  "cuda_graph": {
+    "batch": 128,
+    "status": "unverified-failed",
+    "attempts": 2,
+    "result": "both attempts timed out before debug warmup/capture output and wrote no result file. Process was stopped and eager fallback was not claimed"
+  },
+  "quality": {
+    "tiny_convnext_bf16_native_vs_triton_output_max_abs": 0.0,
+    "tiny_convnext_bf16_native_vs_triton_output_rel_l2": 0.0,
+    "tiny_convnext_bf16_native_vs_triton_loss_rel": 0.0,
+    "tiny_convnext_bf16_native_vs_triton_grad_max_abs": 2.604444659937144e-09,
+    "tests_test_shallow_diffusion": "10 passed"
+  },
+  "checkpoint": "none written"
+}

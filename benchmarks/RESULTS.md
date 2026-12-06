@@ -1139,3 +1139,45 @@ Artifacts are `benchmarks/results/task9_b16_eager_triton.json` and
 `benchmarks/results/task9_b224_eager_triton.json`. The benchmark did not save
 weights. Any experimental process was stopped before commit and the workspace
 was checked for checkpoint residue.
+
+# task-11 — diffusion training acceleration: Triton frontier, saturated baseline, graph closure
+
+Measurements use the real `baseline_backends.py train` path on the exclusive RTX 3080 Ti,
+`data/m4s_bk`, 256 frames, and bf16 AMP. No checkpoint was written.
+
+## Training throughput
+
+| configuration | batch | ms/step | step/s | samples/s | VRAM | graph |
+|---|---:|---:|---:|---:|---:|---|
+| baseline ConvNeXt | 192 | 302.01 | 3.31 | 83.18 M | 98.37% / 11718 MB | eager |
+| Triton depthwise ConvNeXt | 128 | 187.56 | 5.33 | **89.25 M** | 72.26% / 8608 MB | eager |
+
+The b192 baseline is the VRAM-saturated reference. The existing opt-in
+`backend_opts.triton_dwconv` path raises samples/s 7.3% over that reference at its
+honest frontier point while reducing step time 37.9%. Triton at b192 was attempted
+and OOMed during backward with a 72 MiB allocation request and 22 MiB free, so it is
+not enabled as a saturated-batch default. The b128 result is reported beside the
+saturated baseline because the lead-approved frontier rule permits a higher-throughput
+configuration below 90% VRAM only when the saturated comparison is retained.
+
+## CUDA graph capture decision
+
+The existing generic `FlowStepGrapher` was attempted twice on the actual diffusion
+training path at b128. Both attempts exceeded 60 seconds before emitting the existing
+`USVC_GRAPH_DEBUG=1` `warmup start` marker, wrote no result file, and were stopped.
+No capture success or eager fallback was claimed. Diffusion therefore remains eager for
+this delivery. This is a failed/unverified capture attempt, not a graph speed claim.
+
+## Quality gates and validation
+
+- A seeded tiny ConvNeXt bf16 native-versus-Triton comparison produced output max
+  absolute error 0.0, output relative L2 0.0, and loss relative difference 0.0.
+  The largest absolute gradient difference was 2.61e-9, with a 1.00e-8 reference
+  maximum on the affected tiny gradient tensor.
+- `python -m pytest tests/test_shallow_diffusion.py -q` passed **10 tests**.
+- No diffusion checkpoint exists in the workspace, so the requested end-to-end mel-L2
+  and F0-RMSE comparison against trained audio could not be run. The model-level
+  numerical gate above and the diffusion test suite are the available quality evidence.
+
+Artifact: `benchmarks/results/task11_diffusion.json`.
+Raw baseline output remains in `benchmarks/results/task11_baseline.json`.
