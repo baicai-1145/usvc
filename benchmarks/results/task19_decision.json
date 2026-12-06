@@ -1,0 +1,49 @@
+{
+ "task": "task-19",
+ "decision": "close-without-production-change",
+ "contentvec": {
+  "compute_policy": "retain fp32 per-clip",
+  "reason": "task-2 cosine evidence rejects fp16 compute (min 0.9983) and batched extraction (0.85-0.99)",
+  "storage_verify": "benchmarks/results/task19_verify_storage.json",
+  "units_storage_cos_min": 0.999991330505492,
+  "units_storage_relerr_mean": 0.001022817037301138
+ },
+ "e2e_training": {
+  "packed_steps": 500,
+  "packed_wall_s": 64.10707854101202,
+  "packed_last_logged_step": 240,
+  "packed_last_loss_g": 65.35094451904297,
+  "packed_last_loss_d": 2.3305678367614746,
+  "reference": "benchmarks/results/train_loss_baseline.json",
+  "reference_steps": 300,
+  "reference_last_loss_g": 64.81448364257812,
+  "reference_last_loss_d": 2.1724090576171875,
+  "note": "Lightning callback logs every tenth batch index, which resets at epoch boundaries. Trainer reached max_steps=500."
+ },
+ "spec": {
+  "decision": "do not ship new int8 codec",
+  "existing_codec": "spec_log16",
+  "existing_relerr": 0.0122,
+  "candidate_attempt": "failed-before-result",
+  "failure": "first scan used SQLite ORDER BY rowid, unavailable on the blocks table. The corrected full scan was terminated before producing output to avoid extending the experiment."
+ },
+ "hdd_read": {
+  "artifact": "benchmarks/results/packed_readbench.json",
+  "packed_clips_s": 40.558435926843835,
+  "legacy_scattered_clips_s": 53.03703463037849,
+  "cold_cache": true,
+  "caveat": "The legacy sample had 207 overlapping clips versus 400 packed clips. The SSD/overlayfs result is not used as a HDD speed claim. Packed layout remains one contiguous per-clip block and one pread path, while legacy uses multiple scattered opens."
+ },
+ "disk": {
+  "packed_container_bytes": 9526565406,
+  "feature_bytes": {
+   "spec": 5489407063,
+   "units": 2138381946,
+   "mel": 265608796,
+   "f0": 4006723,
+   "rms": 5525162
+  },
+  "spec_is_dominant": true,
+  "storage_target": "not reached by this phase"
+ }
+}

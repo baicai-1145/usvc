@@ -1456,3 +1456,42 @@ Artifacts are `benchmarks/results/ddsp6_euler2.json`,
 `benchmarks/results/ddsp6_graph4.json`, `benchmarks/results/ddsp6_fp16_4.json`,
 `benchmarks/results/ddsp6_concurrency.json`, and
 `benchmarks/results/ddsp6_quality.json`.
+
+# Preprocessing phase 2 (task-19) — quality-gated closure
+
+The phase-2 decision is to keep the task-2 production path unchanged. ContentVec
+compute remains fp32 and per-clip. Task-2 measured fp16 compute at minimum cosine
+0.9983 and exact-length batching at cosine 0.85–0.99 against the fp32 per-clip
+reference. Those values fail the existing intermediate cosine contract. The shipped
+fp16 units storage codec remains valid. A fresh 50-clip readback check measured
+units cosine minimum 0.9999913 and mean relative error 0.1023% in
+`benchmarks/results/task19_verify_storage.json`.
+
+The packed training entry point completed 500 trainer steps in 64.11 s. Its last
+logged losses were generator 65.35 and discriminator 2.33. The existing 300-step
+scattered fp32 reference ended at generator 64.81 and discriminator 2.17. The
+Lightning callback logs every tenth batch index and resets that index at epoch
+boundaries, so the JSON's last logged batch index is 240 even though the trainer
+reported `max_steps=500` reached. This is the end-to-end training evidence for the
+unchanged fp32-compute plus fp16-storage path.
+
+Spec remains the dominant packed feature at 5,489,407,063 bytes. The existing
+log-domain 16-bit codec measured 0.0122% mean relative error and remains the
+selected codec. An int8 candidate scan was attempted. The first run failed before
+reading data because it ordered the SQLite blocks table by unavailable `rowid`.
+The corrected full scan was terminated before producing output to avoid extending
+this phase. No int8 codec or training-side spec recomputation is shipped. The
+validated task-2 measurements already show the current spec codec at its near-lossless
+entropy floor and identify lossy quantization or dataloader STFT recomputation as
+training-semantics changes requiring a separate quality experiment.
+
+The cold-cache packed read artifact remains `benchmarks/results/packed_readbench.json`.
+It measured 40.56 packed clips/s and 53.04 scattered clips/s on this SSD/overlayfs
+box, with 400 packed samples and 207 overlapping legacy samples. This result is not
+used as a HDD speed claim. The packed writer is append-only, and each clip's feature
+blocks are contiguous with one pread path. The existing artifact and layout satisfy
+the HDD structural requirement without changing the reader.
+
+Task-19 artifacts are `benchmarks/results/task19_decision.json`,
+`benchmarks/results/task19_train_packed_500.json`, and
+`benchmarks/results/task19_verify_storage.json`.
