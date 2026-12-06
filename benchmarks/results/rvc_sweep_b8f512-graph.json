@@ -1,0 +1,20 @@
+{
+ "batch": 8,
+ "frames": 512,
+ "graph": true,
+ "ms_per_step_median": 166.44,
+ "ms_per_step_mean": 167.93,
+ "ms_per_step_std": 5.39,
+ "step_per_s": 5.955,
+ "samples_per_s": 12488115.5,
+ "vram_peak_mb": 4713.0,
+ "vram_nvsmi_peak_mb": 9199.0,
+ "vram_pct": 77.4,
+ "gpu_util_mean": 18.84,
+ "gpu_util_p95": 100.0,
+ "steps_measured": 5,
+ "wall_s": 26.0,
+ "graph_active": true,
+ "graph_failed": false,
+ "tag": "b8f512-graph"
+}

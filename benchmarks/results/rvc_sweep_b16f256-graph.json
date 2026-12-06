@@ -1,0 +1,20 @@
+{
+ "batch": 16,
+ "frames": 256,
+ "graph": true,
+ "ms_per_step_median": 213.42,
+ "ms_per_step_mean": 213.39,
+ "ms_per_step_std": 0.18,
+ "step_per_s": 4.686,
+ "samples_per_s": 9827587.1,
+ "vram_peak_mb": 5752.0,
+ "vram_nvsmi_peak_mb": 8678.0,
+ "vram_pct": 73.0,
+ "gpu_util_mean": 24.28,
+ "gpu_util_p95": 85.0,
+ "steps_measured": 5,
+ "wall_s": 28.4,
+ "graph_active": true,
+ "graph_failed": false,
+ "tag": "b16f256-graph"
+}

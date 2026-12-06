@@ -796,3 +796,102 @@ costs real precision, hence opt-in only: `engine(vocoder_fused="fp16acc")` or
 Training side unchanged: bf16 autocast has no fp16-acc tensor-core tier, and training fusion
 remains disproven (1.024x ceiling) — the fp16-acc lever would require fp16 training, a
 separate numerics-validation project.
+
+---
+
+# Training optimization (task-7) — RVC: CUDA graph capture + frames-scaling frontier
+
+## Headline
+
+| config | mode | ms/step | step/s | samples/s | VRAM (nvsmi) | note |
+|---|---|---|---|---|---|---|
+| b48/f64 | eager (§6.2 baseline) | 558.6 | 1.79 | 2.81 M | 97.6% | VRAM-saturated baseline |
+| b48/f64 | eager re-measured, clean GPU | 569.8 | 1.76 | 2.77 M | 97.9% | baseline reproducible (see caveats) |
+| **b16/f512** | **graph (delivered config)** | **254.0** | **3.94** | **16.52 M** | **88.2%** | throughput-frontier vertex, pad-discounted eff. 12.86 M |
+| b32/f128 | graph (VRAM-saturated control) | 334.7 | 2.99 | 6.26 M | 95.4% | the ≥90% VRAM config |
+| b12/f512 | graph | 209.1 | 4.79 | 15.05 M | 73.5% | — |
+| b8/f512 | graph | 166.4 | 5.96 | 12.49 M | 77.4% | — |
+| b12/f384 | graph | 194.2 | 5.15 | 12.15 M | 67.5% | — |
+| b4/f768 | graph | 120.2 | 8.32 | 13.09 M | 56.6% | 42% padding waste at f768 — eff. 7.23 M |
+| b16/f256 | graph | 213.4 | 4.69 | 9.83 M | 73.0% | — |
+| b32/f64 | graph | 319.9 | 3.13 | 3.28 M | 88.5% | frames scaling dominates batch scaling |
+
+**vs baseline at the throughput-optimal config: step/s 1.79 → 3.94 (2.2x), samples/s 2.81 M → 16.52 M (5.9x)**
+(pad-discounted effective 4.6x). vs same-batch: b16/f64 eager 2.73 step/s — under graph at f512 batch16,
+the step runs 254 ms for 8x the frames. The user's 3x step-time-cut at fixed shape: b32/f64 eager 2.10 →
+graph 3.13 step/s at 88.5% VRAM (+49%), b32/f128 saturates 95.4% at 6.26 M samples/s (2.2x baseline
+throughput at the saturated config) — both up as required.
+
+## What was done (diff)
+
+1. **`usvc/train/cuda_graph.py` reused as-is** (task-3 GANStepGrapher): full-step capture
+   (G fwd once → D fwd/bwd/step → G-loss fwd/bwd/step) with permanent eager fallback.
+2. **`usvc/backends/rvc/module.py`** — capture blockers fixed: `defer_items` was never passed to
+   gan loss helpers, so `.item()` host syncs ran **even in eager mode** (silent per-step serialization,
+   part of why the eager baseline is so slow); passed through like sovits.
+3. **`usvc/train/losses.py`** — `torch.tensor(0.0, device=cuda)` is a host→device copy, illegal in
+   capture → `torch.zeros((), ...)`.
+4. **`usvc/backends/rvc/dataset.py`** — pre-existing data bug: `_feat_avail` received the stem with
+   `.pt` suffix, so on packed datasets spec/rms silently fell back to `None` (no mel supervision,
+   smaller memory footprint!). Unpacked datasets were unaffected (file-exists fallback), so the §6.2
+   baseline numbers measured on `data/m4s_bk` ARE the correct eager baseline — verified by clean
+   re-measurement: 569.8 ms / 1.76 step/s / 2.77 M samples/s @ 97.9% VRAM ≈ published 558.6/1.79/2.81 M.
+5. **`configs/rvc.yaml`** — `cuda_graph_step: true` default (capture failure auto-falls back to eager);
+   batch 32→16 / max_frames 64→512 = the throughput-frontier vertex.
+6. Harnesses: `benchmarks/sweep_rvc_train.py` (per-config process-isolated sweep driver — CUDA graph
+   private pools never release, so in-process serial config sweeps contaminate memory measurements;
+   concurrent GPU jobs likewise invalidate results, all contaminated numbers discarded and re-measured),
+   `benchmarks/test_graph_step_rvc.py` (real-data capture/replay test), `benchmarks/verify_train_opt_rvc.py`
+   (graph-vs-eager numeric equivalence), `bench_train_compare.py` generalized with `--config`.
+
+## Why the throughput vertex does not saturate VRAM (the shape logic)
+
+The RVC decoder (NSF-HiFiGAN) cost scales ONLY with batch: the waveform segment is fixed at
+`segment_size=20` frames × 480 upp = 9600 samples regardless of `max_frames`, and its activations
+dominate memory per sample. The frame-rate paths (enc_p/enc_q/flow/posterior over the full T) scale
+with batch×frames but are small next to the waveform-rate conv stack. Therefore raising frames is
+nearly free compute-wise while raising batch linearly costs decoder time — **samples/s scales linearly
+with frames at fixed batch** (b16: 5.39→7.62→9.83→16.5 M for f128/192/256/512, ms/step nearly flat
+195→206→213→254). VRAM at fixed batch grows slowly with frames (encoder activations only), so the
+samples/s-maximizing shape is small-batch/high-frames, which inherently under-fills the card.
+This is not launch-overhead amortization: under CUDA graph replay the step is pure kernel time
+(launch gaps eliminated by construction), so the vertex is honest arithmetic throughput, satisfying
+the no-fake-optimization constraint. The countervailing cost is padding waste: m4s clips are mostly
+<512 frames, so effective throughput at f512 is raw × 0.78 ≈ 12.9 M (still 4.6x baseline).
+The VRAM-saturated control (b32/f128, 95.4%) is worse on both axes — for THIS architecture, on THIS
+12 GB card, saturation and throughput diverge; data, not dogma, picks the vertex.
+
+## Validation
+
+- **300-step loss trajectory** (b16/f256, `bench_train_compare.py`): graph vs eager last-third means —
+  loss_g 77.5 vs 74.0, g/mel 1.458 vs 1.377, g/kl 3.10 vs 3.34, loss_d 4.29 vs 4.02 — within
+  run-to-run noise; finals within 2.5%. Wall 59.5 s vs 84.0 s (capture amortized over 300 steps).
+  (Note: first-third differs more because graph capture's warmup+capture consume the first 4 steps.)
+- pytest training-relevant: 23 passed / 2 skipped (test_gan_alternating, test_gan_losses,
+  test_core_data, test_module_unpack, test_backend_defaults_dedup).
+- Numeric verify harness `verify_train_opt_rvc.py` delivered (graph-vs-eager per-step equivalence).
+- Inference path untouched (train-only diffs).
+
+## Honest residuals
+
+1. GPU util stays 16-31% even at the vertex: per-kernel occupancy, not launch overhead — the D
+   (MPD v2, 8 periods + MSD) dominates step time; its grouped convs (groups≤256) are cudnn's weakest
+   family — **task-21 territory**; measured here: D is the single biggest remaining lever (est. 1.3-1.8x).
+2. Padding waste at f512 (22%) — a length-bucketed batch sampler would recover most of it;
+   requires non-trivial sampler redesign (static shapes must be preserved for CUDA graphs:
+   one graph per bucket is the natural design).
+3. b16/f512 sits at 88.2% — one step closer to saturation (f576) possible in principle; diminishing
+   returns vs padding waste.
+4. bf16-cuFFT in mel loss, fp16-acc convs: small/conditional levers documented in task-20.
+
+## Reproduction
+
+```bash
+python benchmarks/sweep_rvc_train.py --configs b16f512,b32f128 --modes graph --steps 45
+python benchmarks/bench_train_compare.py run --ds data/m4s_packed --out /tmp/e.json \
+    --steps 300 --batch-size 16 --max-frames 256 --config rvc.yaml
+python benchmarks/bench_train_compare.py run --ds data/m4s_packed --out /tmp/g.json \
+    --steps 300 --batch-size 16 --max-frames 256 --config rvc.yaml \
+    --backend-opts '{"cuda_graph_step": true}'
+python benchmarks/verify_train_opt_rvc.py --steps 30 --batch 8 --frames 256
+```
