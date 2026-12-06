@@ -29,6 +29,9 @@ class RIFTModule(BaseSVCModule):
         )
         self.drop_spk_prob = opts.get("drop_spk_prob", 0.0)
         self.eval_sample_steps = opts.get("eval_sample_steps", 50)
+        self.infer_sample_steps = int(opts.get("infer_steps", self.eval_sample_steps))
+        self.infer_solver = str(opts.get("infer_solver", "euler"))
+        self.infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
 
     def forward_loss(self, batch: SVCBatch):
         spk_id = batch.spk_id
@@ -45,14 +48,17 @@ class RIFTModule(BaseSVCModule):
         return loss, {"flow_loss": loss.item()}
 
     def sample(self, batch, ds_cfg_strength=0.0, spk_cfg_strength=0.0,
-               skip_cfg_strength=0.0, cfg_rescale=0.7, bad_cvec=None, steps=None):
+               skip_cfg_strength=0.0, cfg_rescale=0.7, bad_cvec=None, steps=None,
+               solver=None, use_cuda_graph=None):
         # CFG params passthrough; defaults keep validation CFG-free; bad_cvec
         # required when ds_cfg_strength > 0 (RIFT-SVC semantics)
         with torch.no_grad():
             result = self.model.sample(
                 batch.mel, batch.spk_id, batch.f0, batch.rms, batch.units,
                 batch.frame_len,
-                steps=steps if steps is not None else self.eval_sample_steps,
+                steps=steps if steps is not None else self.infer_sample_steps,
+                solver=self.infer_solver if solver is None else solver,
+                use_cuda_graph=self.infer_cuda_graph if use_cuda_graph is None else use_cuda_graph,
                 bad_cvec=bad_cvec, ds_cfg_strength=ds_cfg_strength,
                 spk_cfg_strength=spk_cfg_strength, skip_cfg_strength=skip_cfg_strength,
                 cfg_rescale=cfg_rescale,

@@ -321,12 +321,12 @@ def infer_backend(backend: str, ckpt: str, inp: str, config: str = None,
     sampler = GpuSampler()
     sampler.start()
     for _ in range(warmup):
-        eng.convert(inp, spk=0, trans=0)
+        eng.convert(inp, spk=0, trans=0, **kw)
     times = []
     for _ in range(reps):
         torch.cuda.synchronize()
         t0 = time.perf_counter()
-        out = eng.convert(inp, spk=0, trans=0)
+        out = eng.convert(inp, spk=0, trans=0, **kw)
         torch.cuda.synchronize()
         times.append(time.perf_counter() - t0)
     gpu = sampler.stop()
@@ -334,7 +334,7 @@ def infer_backend(backend: str, ckpt: str, inp: str, config: str = None,
 
     cap = ShapeCapture()
     with cap, profile(activities=[ProfilerActivity.CPU, ProfilerActivity.CUDA], record_shapes=False) as prof:
-        eng.convert(inp, spk=0, trans=0)
+        eng.convert(inp, spk=0, trans=0, **kw)
         torch.cuda.synchronize()
 
     ktab = {}
@@ -567,7 +567,7 @@ def main():
     p6 = sub.add_parser("concurrency")
     p6.add_argument("--backend", required=True, choices=BACKENDS); p6.add_argument("--ckpt", required=True)
     p6.add_argument("--input", required=True); p6.add_argument("--config", default=None)
-    p6.add_argument("--levels", default="1,8,32"); p6.add_argument("--reps", type=int, default=3)
+    p6.add_argument("--levels", default="1,8,32,100"); p6.add_argument("--reps", type=int, default=3)
     p6.add_argument("--half", action="store_true"); p6.add_argument("--out", default="bk_infer.json")
 
     p7 = sub.add_parser("precision")

@@ -153,6 +153,9 @@ class InferenceEngine:
         self.cfg_spk_strength = float(opts.get("spk_cfg_strength", 0.0))
         self.cfg_skip_strength = float(opts.get("skip_cfg_strength", 0.0))
         self.cfg_rescale = float(opts.get("cfg_rescale", 0.7))
+        self.rift_infer_steps = int(opts.get("infer_steps", opts.get("eval_sample_steps", 50)))
+        self.rift_infer_solver = str(opts.get("infer_solver", "euler"))
+        self.rift_infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
         self.module = get_backend(self.backend_name)().build_module(self.cfg)
         self._load_weights(self.module)
         self.module.eval()
@@ -504,9 +507,13 @@ class InferenceEngine:
                 batch.mel = torch.zeros(1, T, self.n_mels, device=self.device, dtype=units.dtype)
                 bad_cvec = (_resample_units(batch.units[0, ::2, :], T).unsqueeze(0)
                             if _ds > 1e-5 else None)
-                mel = self.module.sample(batch, ds_cfg_strength=_ds, spk_cfg_strength=_spk,
-                                         skip_cfg_strength=_skip, cfg_rescale=self.cfg_rescale,
-                                         bad_cvec=bad_cvec, steps=steps)
+                mel = self.module.sample(
+                    batch, ds_cfg_strength=_ds, spk_cfg_strength=_spk,
+                    skip_cfg_strength=_skip, cfg_rescale=self.cfg_rescale,
+                    bad_cvec=bad_cvec,
+                    steps=steps if steps is not None else self.rift_infer_steps,
+                    solver=self.rift_infer_solver,
+                    use_cuda_graph=self.rift_infer_cuda_graph)
                 if isinstance(mel, tuple):
                     mel = mel[0]
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))

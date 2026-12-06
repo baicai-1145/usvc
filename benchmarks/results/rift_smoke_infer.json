@@ -1,0 +1,70 @@
+{
+ "infer": {
+  "rift_dit": {
+   "backend": "rift_dit",
+   "ckpt": "rift_smoke.ckpt",
+   "input": "2001_11.flac",
+   "input_dur_s": 4.957,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "rift_dit",
+   "half": false,
+   "reps": 1,
+   "warmup": 1,
+   "ms_total_median": 58.4,
+   "ms_total_min": 58.4,
+   "ms_total_max": 58.4,
+   "rtf": 0.0118,
+   "x_realtime": 84.86,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 41313.7,
+    "conv_pct_of_gpu": 49.92,
+    "conv_total_gflops": 276.93,
+    "conv_achieved_tflops": 6.7,
+    "conv_pct_of_tf32_peak": 9.41,
+    "elementwise_us": 21971.5,
+    "elementwise_pct": 26.55,
+    "total_gpu_us": 82759.2,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 14728.6,
+      "pct": 17.8
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 8895.0,
+      "pct": 10.75
+     },
+     {
+      "kernel": "void cutlass::Kernel2<cutlass_80_tensorop_s1688gemm_128x128_16x5_tn_align4>(cutlass_80_ten",
+      "us": 6458.8,
+      "pct": 7.8
+     },
+     {
+      "kernel": "fmha_cutlassF_f32_aligned_64x64_rf_sm80(PyTorchMemEffAttention::AttentionKernel<float, cut",
+      "us": 4012.5,
+      "pct": 4.85
+     },
+     {
+      "kernel": "sm86_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x128x16_stage3_",
+      "us": 3430.8,
+      "pct": 4.15
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 208,
+    "gpu_util_mean": 2.85,
+    "gpu_util_p50": 0.0,
+    "gpu_util_p95": 18.0,
+    "mem_util_mean": 1.12,
+    "power_w_mean": 134.0,
+    "power_w_max": 144.78,
+    "mem_used_mb_max": 1440.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_rift_dit.txt"
+  }
+ }
+}

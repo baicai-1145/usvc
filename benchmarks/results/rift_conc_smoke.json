@@ -1,0 +1,33 @@
+{
+ "concurrency": {
+  "rift_dit": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.139,
+    "per_stream_latency_s": 0.139,
+    "per_stream_rtf": 0.028,
+    "aggregate_x_realtime": 35.77,
+    "aggregate_audio_s_per_s": 35.77,
+    "theoretical_min_wall_s": 4.957,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1474.0,
+    "gpu_util_mean": 84.0,
+    "gpu_util_p95": 84.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 1.421,
+    "per_stream_latency_s": 1.421,
+    "per_stream_rtf": 0.2867,
+    "aggregate_x_realtime": 27.91,
+    "aggregate_audio_s_per_s": 27.91,
+    "theoretical_min_wall_s": 4.957,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1514.0,
+    "gpu_util_mean": 87.0,
+    "gpu_util_p95": 100.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  }
+ }
+}

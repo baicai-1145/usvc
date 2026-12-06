@@ -9,6 +9,7 @@ MelNormalizer (-12/2); x_transformers kept (RotaryEmbedding).
 from __future__ import annotations
 
 import math
+import threading
 
 import torch
 import torch.nn.functional as F
@@ -357,6 +358,8 @@ class RIFTDiTModel(nn.Module):
         self.normalizer = MelNormalizer(spec_min=-12, spec_max=2)
         self.objective = FlowMatchingObjective(self.normalizer, time_schedule=time_schedule, loss_type=loss_type)
         self.n_mel_channels = n_mel_channels
+        self._graph_sampler = None
+        self._graph_failed = False
 
     @property
     def device(self):
@@ -387,8 +390,31 @@ class RIFTDiTModel(nn.Module):
     @torch.no_grad()
     def sample(self, src_mel, spk_id, f0, rms, cvec, frame_len=None, steps=32,
                bad_cvec=None, ds_cfg_strength=0.0, spk_cfg_strength=0.0,
-               skip_cfg_strength=0.0, cfg_skip_layers=None, cfg_rescale=0.7):
-        """ODE sample noise -> mel (RIFT-SVC rf.py). Returns (out [b n d], trajectory)."""
+               skip_cfg_strength=0.0, cfg_skip_layers=None, cfg_rescale=0.7,
+               solver="euler", use_cuda_graph=False):
+        """Sample with an optional fixed-shape CUDA graph and eager fallback."""
+        graph_ok = (use_cuda_graph and solver == "euler" and not cfg_skip_layers
+                    and src_mel.is_cuda and src_mel.shape[0] == 1 and not self._graph_failed)
+        if graph_ok:
+            try:
+                if self._graph_sampler is None:
+                    self._graph_sampler = RIFTDiTGraphSampler(self)
+                return self._graph_sampler.sample(
+                    src_mel, spk_id, f0, rms, cvec, frame_len, steps,
+                    bad_cvec, ds_cfg_strength, spk_cfg_strength, cfg_rescale)
+            except Exception:
+                self._graph_failed = True
+                self._graph_sampler = None
+        return self._sample_eager(
+            src_mel, spk_id, f0, rms, cvec, frame_len, steps, bad_cvec,
+            ds_cfg_strength, spk_cfg_strength, skip_cfg_strength, cfg_skip_layers,
+            cfg_rescale, solver)
+
+    def _sample_eager(self, src_mel, spk_id, f0, rms, cvec, frame_len=None, steps=32,
+                      bad_cvec=None, ds_cfg_strength=0.0, spk_cfg_strength=0.0,
+                      skip_cfg_strength=0.0, cfg_skip_layers=None, cfg_rescale=0.7,
+                      solver="euler"):
+        """Eager ODE sampler. ``solver`` controls the fixed-grid integrator."""
         self.eval()
         batch, mel_seq_len, num_mel_channels = src_mel.shape
         device = src_mel.device
@@ -446,7 +472,7 @@ class RIFTDiTModel(nn.Module):
                 pred = pred + (pred - skip_pred) * skip_cfg_strength
             if cfg_rescale > 1e-5 and cfg_flag:
                 std_cfg = pred.std()
-                pred = cfg_rescale * (pred * (std_pred / std_cfg)) + (1 - cfg_rescale) * pred
+                pred = cfg_rescale * (pred * (std_pred / std_cfg.clamp_min(1e-6))) + (1 - cfg_rescale) * pred
             return pred
 
         y0 = torch.randn(batch, mel_seq_len, num_mel_channels, device=self.device, dtype=src_mel.dtype)
@@ -456,9 +482,160 @@ class RIFTDiTModel(nn.Module):
         trajectory = [y0]
         x = y0
         for i in range(steps - 1):
-            x = x + (t[i + 1] - t[i]) * fn(t[i], x)
+            dt = t[i + 1] - t[i]
+            if solver == "euler":
+                x = x + dt * fn(t[i], x)
+            elif solver == "midpoint":
+                mid = x + 0.5 * dt * fn(t[i], x)
+                x = x + dt * fn(t[i] + 0.5 * dt, mid)
+            elif solver == "heun":
+                pred = fn(t[i], x)
+                x = x + 0.5 * dt * (pred + fn(t[i + 1], x + dt * pred))
+            else:
+                raise ValueError(f"unknown RIFT solver: {solver!r}")
             trajectory.append(x)
         trajectory = torch.stack(trajectory)
         out = self.normalizer.denorm(trajectory[-1])
         out = torch.where(mask.unsqueeze(-1), out, src_mel)
+        return out, trajectory
+
+
+class RIFTDiTGraphSampler:
+    """Fixed-shape CUDA graph for the Euler sampling loop.
+
+    Inputs and the initial noise are copied into persistent buffers before replay. A
+    length change only updates the mask, so one graph remains reusable for a stream
+    with stable frame count. Capture failures are intentionally handled by the model
+    wrapper, which permanently returns to the eager sampler.
+    """
+
+    def __init__(self, model):
+        self.model = model
+        self.graph = None
+        self.key = None
+        self._lock = threading.Lock()
+
+    def _capture(self, src_mel, spk_id, f0, rms, cvec, frame_len, steps,
+                 bad_cvec, ds_cfg_strength, spk_cfg_strength, cfg_rescale):
+        if src_mel.shape[0] != 1:
+            raise ValueError("RIFT CUDA graph currently supports batch size 1")
+        device = src_mel.device
+        batch, seq_len, _ = src_mel.shape
+        mask = lens_to_mask(frame_len, length=seq_len)
+        use_ds = ds_cfg_strength > 1e-5
+        use_spk = spk_cfg_strength > 1e-5
+        num_cond = 1 + int(use_ds) + int(use_spk)
+        if use_ds and bad_cvec is None:
+            raise ValueError("bad_cvec is required when ds CFG is enabled")
+        with torch.inference_mode(False):
+            self.src = torch.empty_like(src_mel)
+            self.spk = torch.empty_like(spk_id)
+            self.f0 = torch.empty_like(f0)
+            self.rms = torch.empty_like(rms)
+            self.cvec = torch.empty_like(cvec)
+            self.bad_cvec = torch.empty_like(bad_cvec) if use_ds else None
+            self.mask = torch.empty_like(mask)
+            self.noise = torch.empty_like(src_mel)
+            self.times = torch.linspace(0, 1, steps, device=device, dtype=src_mel.dtype)
+            self.trajectory = torch.empty((steps, *src_mel.shape), device=device,
+                                           dtype=src_mel.dtype)
+        self.src.copy_(src_mel)
+        self.spk.copy_(spk_id)
+        self.f0.copy_(f0)
+        self.rms.copy_(rms)
+        self.cvec.copy_(cvec)
+        if use_ds:
+            self.bad_cvec.copy_(bad_cvec)
+        self.mask.copy_(mask)
+        self.noise.copy_(src_mel)
+
+        def velocity(x, t):
+            if num_cond == 1:
+                pred = self.model.transformer(x=x, spk=self.spk, f0=self.f0,
+                                              rms=self.rms, cvec=self.cvec, time=t,
+                                              mask=self.mask)
+                return pred
+            x_b = x.repeat_interleave(num_cond, dim=0)
+            spk_b = self.spk.repeat_interleave(num_cond, dim=0)
+            f0_b = self.f0.repeat_interleave(num_cond, dim=0)
+            rms_b = self.rms.repeat_interleave(num_cond, dim=0)
+            t_b = t.repeat_interleave(num_cond, dim=0) if t.ndim > 0 else t
+            mask_b = self.mask.repeat_interleave(num_cond, dim=0)
+            if use_ds and use_spk:
+                cvec_b = torch.stack([self.cvec, self.bad_cvec, self.cvec], dim=1)
+                cvec_b = cvec_b.reshape(-1, *self.cvec.shape[1:])
+            elif use_ds:
+                cvec_b = torch.stack([self.cvec, self.bad_cvec], dim=1)
+                cvec_b = cvec_b.reshape(-1, *self.cvec.shape[1:])
+            else:
+                cvec_b = self.cvec.repeat_interleave(num_cond, dim=0)
+            drop = (torch.arange(num_cond, device=device) == (num_cond - 1)) if use_spk else torch.zeros(
+                (num_cond,), dtype=torch.bool, device=device)
+            pred_b = self.model.transformer(x=x_b, spk=spk_b, f0=f0_b, rms=rms_b,
+                                             cvec=cvec_b, time=t_b, mask=mask_b,
+                                             drop_speaker=drop)
+            pred_b = pred_b.reshape(batch, num_cond, *pred_b.shape[1:])
+            pred = pred_b[:, 0]
+            idx = 1
+            std_pred = pred_b[:, 0].std() if cfg_rescale > 1e-5 else None
+            if use_ds:
+                pred = pred + (pred - pred_b[:, idx]) * ds_cfg_strength
+                idx += 1
+            if use_spk:
+                pred = pred + (pred - pred_b[:, idx]) * spk_cfg_strength
+            if cfg_rescale > 1e-5:
+                std_cfg = pred.std()
+                pred = cfg_rescale * (pred * (std_pred / std_cfg.clamp_min(1e-6))) + (1 - cfg_rescale) * pred
+            return pred
+
+        stream = torch.cuda.Stream(device=device)
+        with torch.cuda.stream(stream):
+            x = self.noise
+            self.trajectory[0].copy_(x)
+            for i in range(steps - 1):
+                x = x + (self.times[i + 1] - self.times[i]) * velocity(x, self.times[i])
+                x = torch.where(self.mask.unsqueeze(-1), x, torch.zeros_like(x))
+                self.trajectory[i + 1].copy_(x)
+        torch.cuda.current_stream(device).wait_stream(stream)
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            x = self.noise
+            self.trajectory[0].copy_(x)
+            for i in range(steps - 1):
+                x = x + (self.times[i + 1] - self.times[i]) * velocity(x, self.times[i])
+                x = torch.where(self.mask.unsqueeze(-1), x, torch.zeros_like(x))
+                self.trajectory[i + 1].copy_(x)
+        self.key = (seq_len, steps, src_mel.dtype, float(ds_cfg_strength),
+                    float(spk_cfg_strength), float(cfg_rescale), bool(use_ds), bool(use_spk))
+
+    def sample(self, src_mel, spk_id, f0, rms, cvec, frame_len, steps,
+               bad_cvec, ds_cfg_strength, spk_cfg_strength, cfg_rescale):
+        # Persistent graph buffers are shared by one engine. Serialize replay so
+        # concurrent requests cannot overwrite another request's conditions/noise.
+        with self._lock:
+            return self._sample_locked(src_mel, spk_id, f0, rms, cvec, frame_len, steps,
+                                       bad_cvec, ds_cfg_strength, spk_cfg_strength, cfg_rescale)
+
+    def _sample_locked(self, src_mel, spk_id, f0, rms, cvec, frame_len, steps,
+                       bad_cvec, ds_cfg_strength, spk_cfg_strength, cfg_rescale):
+        key = (src_mel.shape[1], steps, src_mel.dtype, float(ds_cfg_strength),
+               float(spk_cfg_strength), float(cfg_rescale), bad_cvec is not None,
+               spk_cfg_strength > 1e-5)
+        if self.graph is None or self.key != key:
+            self._capture(src_mel, spk_id, f0, rms, cvec, frame_len, steps, bad_cvec,
+                          ds_cfg_strength, spk_cfg_strength, cfg_rescale)
+        self.src.copy_(src_mel)
+        self.spk.copy_(spk_id)
+        self.f0.copy_(f0)
+        self.rms.copy_(rms)
+        self.cvec.copy_(cvec)
+        if bad_cvec is not None:
+            self.bad_cvec.copy_(bad_cvec)
+        self.mask.copy_(lens_to_mask(frame_len, length=src_mel.shape[1]))
+        noise = torch.randn_like(src_mel).masked_fill(~self.mask.unsqueeze(-1), 0)
+        self.noise.copy_(noise)
+        self.graph.replay()
+        trajectory = self.trajectory.clone()
+        out = self.model.normalizer.denorm(trajectory[-1])
+        out = torch.where(self.mask.unsqueeze(-1), out, self.src)
         return out, trajectory
