@@ -1,0 +1,18 @@
+{
+ "fp32": {
+  "mel_l2_rel_pct": 0.574,
+  "mel_gate_pass": true,
+  "f0_rel_dev_pct": 0.017,
+  "f0_gate_pass": true,
+  "len_out": 297472,
+  "len_ref": 297472
+ },
+ "fp16": {
+  "mel_l2_rel_pct": 0.879,
+  "mel_gate_pass": true,
+  "f0_rel_dev_pct": 0.5,
+  "f0_gate_pass": true,
+  "len_out": 297472,
+  "len_ref": 297472
+ }
+}
