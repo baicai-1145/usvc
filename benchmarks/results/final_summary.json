@@ -1,0 +1,195 @@
+{
+  "generated_by": "task-18 final-report",
+  "scope": "Cross-backend optimization campaign summary. Performance engineering only: no converged production checkpoint was trained; all speed numbers use real architectures with short-run or mid-training checkpoints.",
+  "environment": {
+    "gpu": "NVIDIA GeForce RTX 3080 Ti (sm86, 80 SMs)",
+    "vram_mb": 12288,
+    "torch": "2.13.0+cu132",
+    "python": "3.12.11",
+    "cuda_driver": "595.80 / CUDA 13.2 / cuDNN 92000",
+    "triton": "3.7.1 (optional; torch-eager fallback mandatory)",
+    "constraints": [
+      "torch.compile banned project-wide (unavailable on Windows)",
+      "all Triton kernels are opt-in or graph-internal with pure-torch eager fallback",
+      "CUDA graphs are manual torch.cuda.CUDAGraph captures (no triton dependency)"
+    ]
+  },
+  "corpus": {
+    "dataset": "M4Singer flac, 23350 clips, 32.26 h, 44.1 kHz mono",
+    "preprocess_subset": "8000 clips / 11.044 h",
+    "backend_baseline_subset": "4000 clips / 5.571 h"
+  },
+  "preprocessing": {
+    "baseline": {"wall_s": 364.3, "disk_gb": 23.96, "gb_per_audio_hour": 2.17, "x_realtime": 109.1, "small_files": 86650},
+    "final": {"wall_s": 168.4, "disk_gb": 7.92, "gb_per_audio_hour": 0.717, "x_realtime": 236.1, "small_files": 3},
+    "speedup": {"time": 2.16, "disk": 3.03},
+    "targets": {"time_quarter_met": false, "time_ratio": 0.462, "disk_quarter_met": false, "disk_ratio": 0.33},
+    "gates": {"units_cosine_min": 0.99999, "f0_voiced_rmse_degradation_pct": 0.41, "spec_relerr_pct": 0.012, "e2e_train_loss": "comparable within run noise"},
+    "phase2_task19": "closed with no production change: contentvec fp16 compute (cos 0.9983) and batching (cos 0.85-0.99) rejected by cosine evidence; spec int8 scan not completed; fp32-compute + fp16-storage path re-validated by fresh 500-step training",
+    "blockers": [
+      "contentvec fp32 forward amplifies 1e-6 input noise to 2.3e-3 output over 12 transformer layers; fp16 compute and bucketing fail the cosine gate -> per-clip fp32 extraction is a hard GPU kernel floor (~100-110 s)",
+      "spec lossless entropy floor is 0.395x of fp32 (measured zstd/xz/delta variants); hitting 25% total requires lossy quantization or training-side STFT recompute (semantic change, not done)"
+    ]
+  },
+  "training": {
+    "sovits": {
+      "baseline": {"config": "b16/f64 eager", "ms_per_step": 356.96, "step_s": 2.8, "samples_s": 1444279, "vram_mb": 4068},
+      "final": {"config": "b48/f128 full-step CUDA graph", "ms_per_step": 368.5, "step_s": 2.71, "samples_s": 8530000, "vram_mb": 8628},
+      "same_batch_graph": {"config": "b16/f64", "ms_per_step": 144.2, "step_s": 6.93},
+      "speedup_samples_s": 5.9,
+      "notes": "manual full-step CUDA graph capture (G fwd + D fwd/bwd/step + G fwd/bwd/step), math-identical replay, default-on in configs/sovits.yaml; step/s parity at 3x batch. 10+ step/s at >=90% VRAM proven unreachable on this card: conv is 72.5% of pure-kernel step time and cudnn already hits 79% of TF32 peak.",
+      "levers_closed": {"task20_train_fusion": "disproven, 1.024x ceiling", "task21_disc_fusion": "1.07x wall, below 1.15x gate, opt-in only"}
+    },
+    "rvc": {
+      "baseline": {"config": "b48/f64 eager VRAM-saturated", "ms_per_step": 558.59, "step_s": 1.79, "samples_s": 2810100, "vram_pct": 97.6},
+      "final": {"config": "b16/f512 graph throughput-frontier vertex", "ms_per_step": 254.0, "step_s": 3.94, "samples_s": 16520000, "vram_pct": 88.2, "padding_discounted_samples_s": 12860000},
+      "saturated_control": {"config": "b32/f128 graph", "step_s": 2.99, "samples_s": 6260000, "vram_pct": 95.4},
+      "speedup_samples_s": 5.9,
+      "notes": "graph capture default-on in configs/rvc.yaml; fixed pre-existing bugs (defer_items never passed -> per-step .item() host sync even in eager; packed dataset spec/rms never loaded). Vertex under-fills VRAM by architectural necessity: decoder cost is locked to batch axis only; pure-kernel time under graph replay so no launch-amortization fake."
+    },
+    "ddsp6": {
+      "baseline": {"config": "b224 eager fp32", "ms_per_step": 301.41, "step_s": 3.32, "samples_s": 48758000, "vram_pct": 90.49},
+      "final": {"config": "b224 bf16 AMP + Triton dwconv", "ms_per_step": 283.99, "step_s": 3.52, "samples_s": 51676000, "vram_pct": 93.28},
+      "speedup_samples_s": 1.06,
+      "notes": "CUDA graph capture reproducibly fails with cudaErrorStreamCaptureInvalidated in the complex STFT path; eager is the honest default. torch.compile fully removed. Triton dwconv bitwise-exact parity. Modest honest gain; heaviest per-sample compute of the flow backends."
+    },
+    "diffusion": {
+      "baseline": {"config": "b192 eager", "ms_per_step": 302.01, "step_s": 3.31, "samples_s": 83180000, "vram_pct": 98.37},
+      "final": {"config": "b128 Triton dwconv frontier", "ms_per_step": 187.56, "step_s": 5.33, "samples_s": 89250000, "vram_pct": 72.26},
+      "speedup_samples_s": 1.073,
+      "notes": "Triton at saturated b192 OOMs in backward; b128 frontier reported beside saturated baseline per frontier rule. CUDA graph capture attempts timed out (>60 s in warmup) - eager default. No trained diffusion checkpoint exists."
+    },
+    "rift_dit": {
+      "baseline": {"config": "b96 SDPA eager", "ms_per_step": 252.0, "step_s": 3.97, "samples_s": 49910000, "vram_pct": 94.66},
+      "final": {"config": "unchanged (Triton attention 14.6% SLOWER, kept opt-in)", "ms_per_step": 252.0, "step_s": 3.97, "samples_s": 49910000},
+      "speedup_samples_s": 1.0,
+      "notes": "negative result: custom Triton flash attention with SDPA-recompute backward costs more than it saves at these shapes; default remains native SDPA. CUDA graph capture OOMs at b96."
+    },
+    "reflow_vae": {
+      "baseline": {"config": "b640 saturated eager", "ms_per_step": 385.42, "step_s": 2.59, "samples_s": 146250000, "vram_pct": 97.71},
+      "final": {"config": "b384 Triton dwconv frontier / b640 saturated", "ms_per_step": 228.98, "step_s": 4.37, "samples_s": 147630000, "vram_pct": 66.1, "saturated_samples_s": 148480000},
+      "speedup_samples_s": 1.016,
+      "notes": "already near hardware plateau at baseline (b384 plateaus); Triton dwconv adds 1.5-1.8%. Graph capture fails with cudaErrorStreamCaptureInvalidated. fp16 AMP no better than bf16."
+    }
+  },
+  "inference_single_stream": {
+    "clip": "clip.wav 6.755 s (reflow rows used a 4.957 s clip)",
+    "sovits": {
+      "baseline_rtf": 0.0127, "base_commit_eager_rtf": 0.0191,
+      "final_fp32_rtf": 0.0075, "final_fp16_rtf": 0.0044,
+      "speedup_vs_base_commit": {"fp32": 2.5, "fp16": 4.3},
+      "target_fifth_met": false,
+      "notes": "end-to-end manual CUDA graph (enc_p+flow+NSF decoder one graph) + exact-length graphed contentvec/fcpe extraction + channels_last baking + resblock epilogue fusion. 1/5 single-stream target missed (fp16 0.0044 vs 0.00254); exceeded at serving level by dynamic batching. Additional opt-in: vocoder fused Triton fp16acc 11.65 ms vs CL 14.05 ms (-17%, cosine 0.99987, off by default)."
+    },
+    "rvc": {
+      "baseline_rtf": 0.0186, "eager_rerun_rtf": 0.01635,
+      "final_fp32_rtf": 0.01257, "final_fp16_rtf": 0.00699,
+      "speedup_vs_baseline": {"fp32": 1.48, "fp16": 2.66},
+      "notes": "manual CUDA graph enc_p+reverse flow+NSF decoder; batch>=2 graph capture OOMs on 12 GB so serving uses batch-1 graph waves."
+    },
+    "ddsp6": {
+      "baseline_rtf": 0.0142, "final_fp32_rtf": 0.0094,
+      "speedup_vs_baseline": {"fp32": 1.51},
+      "notes": "real pretrained 6.3 checkpoint. FlowGraphCache at 4 Euler steps 63.2 ms vs matched eager 75.5 ms (-16.3%). fp16 not faster end-to-end; fp32 remains default. Heun solver available."
+    },
+    "diffusion": {
+      "baseline_rtf": 0.1548,
+      "final": "INTERFACE ONLY: exact arbitrary-step DDIM/PLMS implemented and unit-tested (default 20 evals vs baseline 100 = projected ~5x eval-count reduction). No end-to-end RTF or quality data exists - no diffusion checkpoint in workspace.",
+      "data_status": "INCOMPLETE - see honest_gaps"
+    },
+    "rift_dit": {
+      "baseline_rtf": 0.1372, "final_fp32_rtf": 0.0303,
+      "speedup_vs_baseline": {"fp32": 4.5},
+      "notes": "measured on a 2-step random smoke checkpoint (RTF path-valid but NOT trained-model quality); 12-step graph 150.2 ms vs eager 246.1 ms (1.64x) plus step reduction 50->12. mel/F0 parity 0.0% graph-vs-eager only."
+    },
+    "reflow_vae": {
+      "baseline_rtf": 0.0149, "final_fp32_rtf": 0.0093,
+      "speedup_vs_baseline": {"fp32": 1.6},
+      "notes": "4-step graph 46.4 ms vs 20-step legacy baseline 100.5 ms (3.13x) on a 3-step smoke ckpt; matched 4-step eager comparison is 1.26x. mel/F0 parity 0.0% graph-vs-eager only, no trained checkpoint."
+    }
+  },
+  "inference_concurrency_aggregate_x_realtime": {
+    "baseline_conc1_conc32": {"rvc": [33.95, 39.47], "ddsp6": [35.35, 37.46], "diffusion": [5.77, 3.17], "rift_dit": [7.26, 2.86], "reflow_vae": [35.7, 36.16]},
+    "final": {
+      "sovits_fp16_batched": {"conc1": 123, "conc8": 252, "conc32": 257, "conc100": 229, "note": "dynamic batching; baseline serving flat x80 -> 3.2x throughput; amortized per-stream RTF 0.0039 at conc32 beats the 1/5 target at serving level"},
+      "sovits_fp32_batched": {"conc32": 149},
+      "rvc_fp16": {"conc1": 201.37, "conc8": 201.95, "conc32": 202.65, "conc100": 202.42, "note": "batch-1 graph waves (batch>=2 capture OOM); vs baseline x39 peak = ~5x serving throughput"},
+      "ddsp6_fp32": {"conc1": 42.58, "conc8": 45.08, "conc32": 42.26, "conc100": 48.7},
+      "reflow_vae_fp32": {"conc1": 33.45, "conc8": 41.84, "conc32": 43.6, "conc100": 52.79},
+      "rift_dit": {"conc1": 35.77, "conc8": 27.91, "note": "smoke ckpt, levels 32/100 not retained; baseline degradation (x7.26->x2.86) NOT structurally fixed - graph replay serialized by lock"}
+    }
+  },
+  "quality_gates": {
+    "thresholds": {"mel_l2_rel_pct": 5.0, "f0_rel_dev_pct": 3.0},
+    "rows": [
+      {"backend": "sovits", "path": "graph fp32", "mel_pct": 0.574, "f0_pct": 0.017, "result": "PASS"},
+      {"backend": "sovits", "path": "graph fp16", "mel_pct": 0.879, "f0_pct": 0.5, "result": "PASS"},
+      {"backend": "rvc", "path": "graph fp32", "mel_pct": 0.939, "f0_pct": 0.034, "result": "PASS"},
+      {"backend": "rvc", "path": "graph fp16", "mel_pct": 1.1, "f0_pct": 0.041, "result": "PASS"},
+      {"backend": "ddsp6", "path": "graph fp32", "mel_pct": 0.0, "f0_pct": 0.0, "result": "PASS (real pretrained ckpt)"},
+      {"backend": "ddsp6", "path": "fp16", "mel_pct": 0.2715, "f0_pct": 0.034, "result": "PASS"},
+      {"backend": "rift_dit", "path": "graph fp32", "mel_pct": 0.0, "f0_pct": 0.0, "result": "PARITY ONLY - smoke ckpt, no trained-audio gate possible"},
+      {"backend": "reflow_vae", "path": "graph fp32", "mel_pct": 0.0, "f0_pct": 0.0, "result": "PARITY ONLY - smoke ckpt"},
+      {"backend": "preprocess", "path": "units fp16 storage", "cosine_min": 0.99999, "result": "PASS"},
+      {"backend": "preprocess", "path": "f0 fp16 storage", "rmse_degradation_pct": 0.41, "result": "PASS"},
+      {"backend": "training", "path": "sovits/rvc 300-step loss curves graph-vs-eager", "result": "within run noise, PASS"}
+    ],
+    "verify_suites": "verify_infer.py 6/6 PASS, verify_infer_e2e.py 6/6 PASS (both with and without triton)"
+  },
+  "audio_compare_samples": [
+    "benchmarks/results/audio_compare/input_src.wav",
+    "benchmarks/results/audio_compare/out_eager_fp32.wav",
+    "benchmarks/results/audio_compare/out_graph_fp32.wav",
+    "benchmarks/results/audio_compare/out_graph_fp16.wav"
+  ],
+  "defaults_state": {
+    "on_by_default": [
+      "sovits train: cuda_graph_step (configs/sovits.yaml)",
+      "rvc train: cuda_graph_step + b16/f512 config (configs/rvc.yaml)",
+      "ddsp6/diffusion/rift_dit/reflow_vae train: eager (graph capture proven broken or unprofitable per-backend)",
+      "diffusion inference: infer_steps 20 exact DDIM/PLMS",
+      "bf16-mixed AMP everywhere in training",
+      "packed preprocessing container format"
+    ],
+    "opt_in_off_by_default": [
+      "inference CUDA graphs: infer_cuda_graph per-backend",
+      "inference fp16: infer_dtype fp16",
+      "vocoder fused Triton: vocoder_fused / fp16acc",
+      "triton_dwconv (ddsp6/diffusion/reflow_vae training)",
+      "triton_attention (rift_dit, negative result)",
+      "fused_disc (1.07x, below gate)",
+      "channels_last training path (VRAM-inflated on 12 GB)"
+    ],
+    "torch_compile": "no default use anywhere; all uses opt-in try/except (static audit PASS)"
+  },
+  "eager_fallback_task17": {
+    "correctness": "no-triton simulated environment: verify_infer + verify_infer_e2e 6/6 PASS for all backends; one real Windows regression found and fixed (triton kernel modules crashed at import without triton)",
+    "performance_rows": "measured for sovits and rvc only: sovits pure-eager no-triton 379 ms/step vs 357 baseline (sinegen fallback cost + noise, not structural); no-triton CUDA graph sovits 156.6 vs 146.4 with triton (6.9%); rvc b16/f512 graph active at 255 ms (= task-7 vertex, no cost)",
+    "scope_note": "ddsp6/diffusion/rift_dit/reflow_vae training rows and full no-triton latency table NOT measured (lead stop order at 20 GB disk); correctness proven 6/6 and their default op streams are triton-free, so baseline numbers stand as Windows expectation"
+  },
+  "honest_gaps": [
+    "task-12 diffusion inference: only the 20-step exact DDIM/PLMS interface exists - NO real-checkpoint end-to-end RTF, mel-L2, F0 or audio data. Baseline RTF 0.1548 remains the only measured end-to-end number. A trained diffusion checkpoint never existed in the workspace.",
+    "rift_dit and reflow_vae inference quality gates are graph-vs-eager numerical parity on short smoke checkpoints, NOT trained-audio quality.",
+    "No converged production checkpoint was trained for any backend: all numbers are speed-valid but not quality-of-trained-model claims.",
+    "single-stream sovits RTF 1/5 target missed (0.0044 fp16 vs 0.00254 target); serving-level target exceeded via batching (0.0039 at conc32).",
+    "preprocessing targets missed: time 2.16x (target 4x, blocked by contentvec fp32 chaos floor), disk 3.03x (target 4x, blocked by spec lossless entropy floor).",
+    "rift_dit concurrency degradation not structurally fixed (graph replay serialized under one lock).",
+    "Triton attention training negative result (-14.6%); discriminator fusion 1.07x below 1.15x gate; both opt-in/off."
+  ],
+  "residual_optimization_priorities": [
+    "1. vocoder fused fp16acc already shipped opt-in (-17% replay); extending fusion coverage is the only path to RTF ~0.003 single-stream sovits",
+    "2. preprocessing time: legalize fp16/batched contentvec via an end-to-end quality gate instead of the cosine proxy (est. 60-100 s savings) - rejected twice on cosine evidence, needs a user-level decision",
+    "3. preprocessing disk: lossy spec quantization or training-side STFT recompute (semantic change, est. to 25-27% of baseline)",
+    "4. discriminator grouped-conv bandwidth wall: loss-reconstruction backward est. brings fusion to ~1.10x - still below gate, low ROI",
+    "5. rvc length-bucketed graph sampler (22% padding waste at f512)",
+    "6. diffusion end-to-end measurement once a real checkpoint exists; concurrency degradation fix for rift_dit serving",
+    "7. kernel methodology note: all fusion evaluation must measure under CUDA-graph replay - wall-clock microbenchmarks give wrong sign due to launch gaps"
+  ],
+  "artifact_checks_task18": {
+    "results_json_valid": "108/108 parse clean",
+    "audio_compare_files": 4,
+    "git_tree": "clean before task-18 commit",
+    "stray_checkpoints": "none outside pretrained/",
+    "disk_free_gb": 25
+  }
+}

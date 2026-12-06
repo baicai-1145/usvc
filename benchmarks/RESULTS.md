@@ -1580,3 +1580,178 @@ PYTHONPATH=benchmarks/notriton_sim python benchmarks/verify_infer.py      # no-t
 python -m pytest tests/test_no_triton_fallback.py -q                         # regression guard
 PYTHONPATH=benchmarks/notriton_sim python -m usvc._envcheck               # degradation report
 ```
+
+---
+
+# FINAL SUMMARY (task-18) — the entry-point chapter; read this first
+
+Machine-readable companion: `benchmarks/results/final_summary.json`.
+Everything below is a condensed, self-contained digest of the chapters above; where a
+number conflicts, the per-task chapter is authoritative.
+
+## What this campaign did and did not do
+
+Performance engineering of the preprocess/train/inference stack for 6 backends
+(sovits, rvc, ddsp6, diffusion, rift_dit, reflow_vae) on one exclusive RTX 3080 Ti
+(12 GB, sm86), with hard constraints: no `torch.compile` (Windows), manual
+`torch.cuda.CUDAGraph` only, every Triton kernel keeps a pure-torch eager fallback,
+no batch-shrinking to fake step/s gains. **No converged production checkpoint was
+trained for any backend** — all speed numbers are real-architecture measurements on
+short-run or mid-training checkpoints; RTFs are speed-valid, not trained-model-quality
+claims. Environment: torch 2.13.0+cu132, triton 3.7.1, CUDA 13.2 driver 595.80.
+
+## 1. Master table — preprocessing
+
+| metric | baseline | final | speedup |
+|---|---|---|---|
+| wall time (8000 clips / 11.04 h) | 364.3 s | 168.4 s | **2.16x** |
+| feature disk | 23.96 GB | 7.92 GB | **3.03x smaller** |
+| small files | ~86 650 | **3** (pack.bin/idx/meta) | HDD-safe container |
+| x-realtime | 109x | 236x | — |
+
+Quarter-targets (4x) honestly **missed on both axes**: time is floored by contentvec's
+chaotic fp32 forward (fp16 compute cos 0.9983 / batching cos 0.85-0.99 fail the cosine
+gate; per-clip fp32 is a hard GPU kernel floor), disk by spec's measured lossless
+entropy floor (0.395x). Both remaining levers are quality-contract decisions, not
+engineering (see priorities below). task-19 re-litigated both and closed with no change.
+
+## 2. Master table — training (saturating batch, samples/s is the honest metric)
+
+| backend | baseline (cfg) | final (cfg) | samples/s speedup | step/s | state |
+|---|---|---|---|---|---|
+| sovits | 1.44 M (b16/f64 eager, 357 ms) | **8.53 M** (b48/f128 full-step CUDA graph, 369 ms) | **5.9x** | 2.80 → 2.71 at 3x batch (same-batch graph 6.93 step/s = 2.5x) | graph default-on |
+| rvc | 2.81 M (b48/f64 eager, 559 ms) | **16.52 M** raw / 12.9 M pad-discounted (b16/f512 graph, 254 ms) | **5.9x** (4.6x eff) | 1.79 → 3.94 | graph default-on |
+| ddsp6 | 48.76 M (b224 fp32 eager, 301 ms) | 51.68 M (b224 bf16 + Triton dwconv, 284 ms) | 1.06x | 3.32 → 3.52 | eager (graph impossible: complex STFT) |
+| diffusion | 83.18 M (b192 eager, 302 ms) | 89.25 M (b128 Triton dwconv frontier, 188 ms) | 1.07x | 3.31 → 5.33 | eager (graph capture timeout) |
+| rift_dit | 49.91 M (b96 SDPA, 252 ms) | unchanged — Triton attention is **14.6% slower** (negative result, opt-in) | 1.0x | 3.97 | eager |
+| reflow_vae | 146.25 M (b640 eager, 385 ms) | 148.48 M saturated / 147.63 M b384 frontier (Triton dwconv) | 1.02x | 2.59 → 4.37 at b384 | eager (graph capture invalid) |
+
+Interpretation: GAN backends (sovits/rvc) won big from manual full-step CUDA-graph
+capture because they were launch/serialization-bound; flow backends were already
+near their compute plateau, so honest gains are single-digit percent. Two further
+training-side kernel campaigns were honestly closed below gate: resblock fusion
+(1.024x ceiling, task-20) and discriminator grouped-conv fusion (1.07x wall vs 1.15x
+gate, task-21 — shipped opt-in, plus a memory-saving side effect enabling b48/f128
+capture). The 10+ step/s-at-saturation aspiration is proven unreachable on this card
+for sovits: conv is 72.5% of pure-kernel step time and cudnn already hits 79% of TF32 peak.
+
+## 3. Master table — inference, single stream (RTF, lower better)
+
+| backend | baseline RTF | final RTF (fp32 / fp16) | speedup vs baseline | notes |
+|---|---|---|---|---|
+| sovits | 0.0127 (base-commit re-measure 0.0191) | **0.0075 / 0.0044** | 1.7x / 2.9x (vs re-measured eager: 2.5x / 4.3x) | end-to-end manual CUDA graph + graphed extraction |
+| rvc | 0.0186 | **0.01257 / 0.00699** | 1.5x / 2.7x | manual CUDA graph; batch>=2 capture OOMs on 12 GB |
+| ddsp6 | 0.0142 | **0.0094** / fp16 not faster | 1.5x | real pretrained 6.3 ckpt; graph -16.3% at 4 Euler steps |
+| diffusion | 0.1548 | **NO END-TO-END DATA** | unknown | only exact 20-step DDIM/PLMS interface + unit tests; no diffusion checkpoint exists (see gaps) |
+| rift_dit | 0.1372 | 0.0303 (fp32 graph, 12 steps) | 4.5x *on smoke ckpt* | path-valid but NOT trained-model quality |
+| reflow_vae | 0.0149 | 0.0093 (fp32 graph, 4 steps) | 1.6x (3.13x incl. step reduction) *smoke ckpt* | same caveat |
+
+The sovits 1/5 single-stream target was **missed** (fp16 0.0044 vs 0.00254) — but at
+serving level the dynamic-batching multiplier exceeds it (below). fp16 only pays off
+inside CUDA graphs at batch 1; in eager it is slower for 4/5 backends (baseline §6.5),
+so fp32 remains the correct default for weak GPUs.
+
+## 4. Serving concurrency (aggregate x-realtime, higher better; baseline → final)
+
+| backend | baseline conc1/32 | final conc1/8/32/100 | verdict |
+|---|---|---|---|
+| sovits fp16 batched | x74 / x80 (flat) | **x123 / x252 / x257 / x229** | 3.2x serving throughput; amortized per-stream RTF 0.0039@32 beats the 1/5 target at server level |
+| sovits fp32 batched | — | x90 / x144 / x149 / x148 | weak-GPU serving path |
+| rvc fp16 | x33.95 / x39.47 | **x201 / x202 / x203 / x202** | ~5x vs baseline peak; batch-1 graph waves |
+| ddsp6 fp32 | x35.35 / x37.46 | x42.6 / x45.1 / x42.3 / x48.7 | modest, stable to 100 |
+| reflow_vae fp32 | x35.7 / x36.16 | x33.5 / x41.8 / x43.6 / x52.8 | scales with concurrency |
+| rift_dit | x7.26 / x2.86 (degrades) | x35.8 / x27.9 (conc 32/100 not measured) | single-stream much better, but degradation NOT structurally fixed (graph replay serialized under one lock) |
+
+## 5. Quality gates — all shipped paths PASS
+
+Gate: mel L2 rel ≤ 5%, F0 rel dev ≤ 3% (vs deterministic fp32 eager reference).
+
+| backend / path | mel L2 | F0 dev | verdict |
+|---|---|---|---|
+| sovits graph fp32 / fp16 | 0.574% / 0.879% | 0.017% / 0.500% | PASS |
+| rvc graph fp32 / fp16 | 0.939% / 1.100% | 0.034% / 0.041% | PASS |
+| ddsp6 graph fp32 / fp16 (real ckpt) | 0.0% / 0.272% | 0.0% / 0.034% | PASS |
+| rift_dit / reflow_vae graph | 0.0% / 0.0% | 0.0% / 0.0% | graph-vs-eager **parity only** — smoke ckpts, no trained-audio gate possible |
+| preprocess units fp16 storage | cosine min 0.99999 (>0.999) | — | PASS |
+| preprocess f0 fp16 | voiced RMSE degradation 0.41% (<1%) | — | PASS |
+| sovits/rvc 300-step loss curves graph-vs-eager | within run noise | — | PASS |
+| verify_infer.py + verify_infer_e2e.py | 6/6 backends PASS, both with and without triton | — | PASS |
+
+Audio comparison samples for human review: `benchmarks/results/audio_compare/`
+(input_src, out_eager_fp32, out_graph_fp32, out_graph_fp16 — sovits).
+
+## 6. What is on by default vs opt-in (triton/eager state)
+
+**Default-on**: sovits + rvc training full-step CUDA graphs; bf16-mixed AMP
+everywhere; packed preprocessing container; diffusion exact 20-step DDIM/PLMS
+inference interface. **Opt-in/off**: inference CUDA graphs (`infer_cuda_graph`),
+fp16 inference (`infer_dtype`), vocoder fused Triton incl. fp16acc mode
+(`vocoder_fused`, -17% replay, cosine 0.99987), `triton_dwconv` (ddsp6/diffusion/
+reflow_vae training), `triton_attention` (negative result), `fused_disc` (below
+gate), channels_last training (VRAM-inflated on 12 GB). **torch.compile is on no
+default path anywhere** (static audit PASS). CUDA graphs here are manual
+`torch.cuda.CUDAGraph` — zero triton dependency, proven by capture succeeding in
+the no-triton simulation.
+
+## 7. Windows / no-triton eager fallback (task-17)
+
+A real regression was found and fixed: the fallback itself crashed **at import
+time** without triton (kernel modules referenced `tl.constexpr`/`@triton.jit`
+outside their guards), voiding the documented contract on exactly the platforms it
+exists for. Post-fix, the simulated no-triton environment passes verify_infer +
+verify_infer_e2e **6/6 for all backends**, CUDA-graph capture works (it is
+triton-free), and `usvc-checkenv` degradation messaging is correct on both Linux
+and Windows branches. **Performance rows were measured for sovits and rvc only**
+(lead stop order at 20 GB free disk): sovits pure-eager no-triton 379 ms/step vs
+357 baseline (+6.2% = sinegen fallback cost + noise, not structural), no-triton
+graph 156.6 vs 146.4 with triton (+6.9%); rvc graph active at 255 ms = task-7
+vertex, no cost. ddsp6/diffusion/rift_dit/reflow_vae correctness is proven by the
+6/6 suites and their default op streams are triton-free, so the §6 baselines stand
+as the Windows performance expectation — but their no-triton latency rows were
+**not** measured.
+
+## 8. Honest gaps and environment limits
+
+1. **task-12 diffusion inference is interface-only**: exact arbitrary-step
+   DDIM/PLMS (default 20 evals vs baseline 100) is implemented and unit-tested,
+   but there is **no real-checkpoint end-to-end RTF, mel-L2, F0, or audio data at
+   all** — no trained diffusion checkpoint exists in the workspace. Baseline RTF
+   0.1548 remains the only measured end-to-end number; the projected ~5x eval-count
+   reduction is unverified end-to-end.
+2. rift_dit / reflow_vae inference numbers come from 2-3-step smoke checkpoints:
+   speed-path valid, quality gates are numerical parity only.
+3. No converged production ckpt for any backend — nothing here is a trained-quality claim.
+4. rift_dit concurrency degradation is not structurally fixed.
+5. Training-side negative results kept off: resblock fusion 1.024x, disc fusion
+   1.07x, Triton attention -14.6%.
+6. Environment limits: single 12 GB card (batch>=2 RVC graph capture OOMs, rift b96
+   graph capture OOMs, channels_last inflated 2-3x); contentvec chaos forbids
+   batching/bucketing/fp16 of the units extractor under the cosine contract; complex
+   STFT invalidates CUDA-stream capture in ddsp6/reflow-style training; disk quota
+   (79 GB total, >=20 GB headroom policy) capped some measurement campaigns.
+
+## 9. Residual optimization space, priority order
+
+1. **Serving-level sovits/rvc is the production answer** — single-stream RTF is
+   near its kernel floor; extend fused conv coverage (vocoder fp16acc already
+   opt-in at -17%) toward RTF ~0.003.
+2. Preprocess time: legalize fp16/batched contentvec via an **end-to-end quality
+   gate** replacing the cosine proxy — est. 60-100 s of the 168 s. Rejected twice
+   on cosine evidence; needs a user-level contract decision.
+3. Preprocess disk: lossy spec quantization or training-side STFT recompute
+   (semantic change) — the only route to the 25% target.
+4. rvc length-bucketed graph sampler (22% padding waste at f512).
+5. rift_dit serving architecture (per-stream graphs or dynamic batching) + a real
+   diffusion checkpoint end-to-end measurement.
+6. Methodology rule for any future kernel work: evaluate fusion under CUDA-graph
+   replay — wall-clock microbenchmarks give the wrong sign because launch gaps
+   contaminate them (proven in task-20/21).
+
+## 10. Artifact index
+
+Raw measurement JSONs: `benchmarks/results/` (108 files, all parse-validated in
+task-18). Key ones: `baseline.json`, `baseline_backends.json`,
+`preprocess_opt_verify.json`, `infer_opt_latency.json`, `rvc_infer_opt_*.json`,
+`ddsp6_*.json`, `task9/11/13/15/16/19/21_*.json`, `eager_fallback_verify.json`,
+`final_summary.json`. Audio: `benchmarks/results/audio_compare/`. Per-task formal
+reports: `.pi/herdr-team/rub9iq/reports/task-*.md`.
