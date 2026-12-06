@@ -144,6 +144,7 @@ class InferenceEngine:
         if device.startswith("cuda") and torch.cuda.get_device_capability(device)[0] < 8:
             dec_cl = vocoder_cl = False
         opts = self.cfg.backend_opts
+        vocoder_fused = opts.get("vocoder_fused", vocoder_fused)
         sr, hop = _DEFAULT_SR_HOP[self.backend_name]
         self.sr = int(opts.get("sampling_rate", opts.get("sr", sr)))
         self.hop = int(opts.get("hop_length", opts.get("block_size", opts.get("hop", hop))))
@@ -156,6 +157,9 @@ class InferenceEngine:
         self.rift_infer_steps = int(opts.get("infer_steps", opts.get("eval_sample_steps", 50)))
         self.rift_infer_solver = str(opts.get("infer_solver", "euler"))
         self.rift_infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
+        self.ddsp_infer_steps = int(opts.get("infer_steps", 10))
+        self.ddsp_infer_solver = str(opts.get("infer_solver", "euler"))
+        self.ddsp_infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
         self.module = get_backend(self.backend_name)().build_module(self.cfg)
         self._load_weights(self.module)
         self.module.eval()
@@ -214,13 +218,12 @@ class InferenceEngine:
             vdir = Path(vocoder_dir)
             self.vocoder = NSFHiFiGAN(vdir / "config.json", vdir / "model.ckpt",
                                       device=device, is_half=False)
-            if vocoder_cl:
+            if vocoder_cl and not vocoder_fused:
                 from ..nn.cl_helper import clear_wn_cache
                 clear_wn_cache()
                 self.vocoder.generator._use_cl = True
             if vocoder_fused:
-                # task-20: Triton fused conv1d+leaky+residual resblock 推理路径。
-                # fp32 下比 eager/CL 快 1.4x（T=578 实测）；fp16 下 fused 13.0ms vs
+                # task-20: Triton fused conv1d+leaky+residual resblock inference path.
                 # CL 14.3ms；fp16-acc 11.65ms vs CL 14.05ms（-17%，cos 0.99987）。
                 # 数值：GEMM 重排 ULP 级，余弦 >0.999（tests/test_triton_fusion.py 守卫）。
                 # 与 vocoder_cl 互斥：_use_cl 优先级更高（forward 内先判 cl）。
@@ -517,7 +520,14 @@ class InferenceEngine:
                 if isinstance(mel, tuple):
                     mel = mel[0]
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
-            elif self.backend_name in ("ddsp6", "diffusion", "reflow_vae"):
+            elif self.backend_name == "ddsp6":
+                mel = self.module.sample(
+                    batch,
+                    steps=steps if steps is not None else self.ddsp_infer_steps,
+                    method=self.ddsp_infer_solver,
+                    use_cuda_graph=self.ddsp_infer_cuda_graph)
+                wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
+            elif self.backend_name in ("diffusion", "reflow_vae"):
                 mel = self.module.sample(batch, steps=steps)
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name == "sovits":

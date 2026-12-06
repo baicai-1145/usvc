@@ -1,0 +1,59 @@
+{
+ "concurrency": {
+  "ddsp6": {
+   "1": {
+    "concurrency": 1,
+    "wall_s": 0.159,
+    "per_stream_latency_s": 0.159,
+    "per_stream_rtf": 0.0235,
+    "aggregate_x_realtime": 42.58,
+    "aggregate_audio_s_per_s": 42.58,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 1618.0,
+    "gpu_util_mean": 50.0,
+    "gpu_util_p95": 50.0
+   },
+   "8": {
+    "concurrency": 8,
+    "wall_s": 1.199,
+    "per_stream_latency_s": 1.199,
+    "per_stream_rtf": 0.1775,
+    "aggregate_x_realtime": 45.08,
+    "aggregate_audio_s_per_s": 45.08,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 2258.0,
+    "gpu_util_mean": 40.5,
+    "gpu_util_p95": 27.0
+   },
+   "32": {
+    "concurrency": 32,
+    "wall_s": 5.116,
+    "per_stream_latency_s": 5.116,
+    "per_stream_rtf": 0.7573,
+    "aggregate_x_realtime": 42.26,
+    "aggregate_audio_s_per_s": 42.26,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 4930.0,
+    "gpu_util_mean": 32.69,
+    "gpu_util_p95": 61.0
+   },
+   "100": {
+    "concurrency": 100,
+    "wall_s": 13.871,
+    "per_stream_latency_s": 13.871,
+    "per_stream_rtf": 2.0534,
+    "aggregate_x_realtime": 48.7,
+    "aggregate_audio_s_per_s": 48.7,
+    "theoretical_min_wall_s": 6.755,
+    "speedup_vs_serial": 1.0,
+    "vram_peak_mb": 9750.0,
+    "gpu_util_mean": 32.95,
+    "gpu_util_p95": 68.0
+   },
+   "note": "batch-1 per stream, one shared engine; per_stream_rtf = wall / clip_duration for the whole concurrent wave, so it grows with concurrency (queuing), while aggregate_x_realtime shows the real serving throughput"
+  }
+ }
+}

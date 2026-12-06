@@ -1,0 +1,70 @@
+{
+ "infer": {
+  "ddsp6": {
+   "backend": "ddsp6",
+   "ckpt": "model.pt",
+   "input": "clip.wav",
+   "input_dur_s": 6.755,
+   "sr": 44100,
+   "hop": 512,
+   "backend_kind": "ddsp6",
+   "half": false,
+   "reps": 2,
+   "warmup": 1,
+   "ms_total_median": 70.0,
+   "ms_total_min": 68.4,
+   "ms_total_max": 71.7,
+   "rtf": 0.0104,
+   "x_realtime": 96.46,
+   "vocoder": "NSFHiFiGAN",
+   "roofline": {
+    "conv_gpu_us": 53142.9,
+    "conv_pct_of_gpu": 54.64,
+    "conv_total_gflops": 383.88,
+    "conv_achieved_tflops": 7.22,
+    "conv_pct_of_tf32_peak": 10.15,
+    "elementwise_us": 27798.3,
+    "elementwise_pct": 28.58,
+    "total_gpu_us": 97258.5,
+    "top5_kernels": [
+     {
+      "kernel": "aten::cudnn_convolution",
+      "us": 20021.0,
+      "pct": 20.59
+     },
+     {
+      "kernel": "void cutlass__5x_cudnn::Kernel<cutlass_tensorop_f16_s16816fprop_analytic_f16_256x128_32x3_",
+      "us": 9010.4,
+      "pct": 9.26
+     },
+     {
+      "kernel": "sm86_xmma_fprop_implicit_gemm_tf32f32_tf32f32_f32_nhwckrsc_nhwc_tilesize128x128x16_stage3_",
+      "us": 4596.4,
+      "pct": 4.73
+     },
+     {
+      "kernel": "void at::native::elementwise_kernel<128, 2, at::native::gpu_kernel_impl_nocast<at::native:",
+      "us": 4446.6,
+      "pct": 4.57
+     },
+     {
+      "kernel": "aten::add",
+      "us": 4074.3,
+      "pct": 4.19
+     }
+    ]
+   },
+   "gpu": {
+    "n_samples": 195,
+    "gpu_util_mean": 3.26,
+    "gpu_util_p50": 0.0,
+    "gpu_util_p95": 20.0,
+    "mem_util_mean": 1.35,
+    "power_w_mean": 131.0,
+    "power_w_max": 148.37,
+    "mem_used_mb_max": 1608.0
+   },
+   "trace_dump": "/root/usvc/benchmarks/results/trace_ddsp6.txt"
+  }
+ }
+}

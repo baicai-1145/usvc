@@ -26,6 +26,9 @@ class DDSPModule(BaseSVCModule):
     def __init__(self, cfg: TrainConfig):
         super().__init__(cfg)
         opts = _resolve_opts(cfg.backend_opts)
+        self._infer_steps = int(opts.get("infer_steps", 10))
+        self._infer_solver = str(opts.get("infer_solver", "euler"))
+        self._infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
         # DDSP's complex STFT/mel extraction invalidates CUDA graph capture on this
         # backend. Keep the generic FlowStepGrapher available for graph-safe modules,
         # but make DDSP6's normal path deterministic eager with Triton depthwise conv.
@@ -56,10 +59,13 @@ class DDSPModule(BaseSVCModule):
         )
         return loss, sub
 
-    def sample(self, batch: SVCBatch, steps: int | None = None):
+    def sample(self, batch: SVCBatch, steps: int | None = None, method: str | None = None,
+               use_cuda_graph: bool | None = None):
         units, f0, volume, spk_id, _, aug_shift = self._unpack(batch)
         with torch.no_grad():
             return self.model.sample(
                 units, f0, volume, spk_id, aug_shift=aug_shift,
-                infer_step=steps if steps is not None else 10,
+                infer_step=steps if steps is not None else self._infer_steps,
+                method=method or self._infer_solver,
+                use_cuda_graph=(self._infer_cuda_graph if use_cuda_graph is None else use_cuda_graph),
             )

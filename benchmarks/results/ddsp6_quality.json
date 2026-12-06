@@ -1,0 +1,21 @@
+{
+ "graph_fp32_vs_eager": {
+  "len_out": 297472,
+  "finite": true,
+  "mel_l2_rel_pct": 0.0,
+  "f0_rel_dev_pct": 0.0,
+  "mel_gate_pass": true,
+  "f0_gate_pass": true,
+  "voiced_frames": 451
+ },
+ "fp16_vs_eager": {
+  "len_out": 297472,
+  "finite": true,
+  "mel_l2_rel_pct": 0.2715,
+  "f0_rel_dev_pct": 0.034,
+  "mel_gate_pass": true,
+  "f0_gate_pass": true,
+  "voiced_frames": 451
+ },
+ "reference_len": 297472
+}
