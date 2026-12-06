@@ -62,6 +62,7 @@ backend_opts:
   # --- 通用参数 ---
   out_dims: 128                    # [可调] mel bins: 128 (Diffusion-SVC) | 80 (so-vits 浅扩散)
   k_step: 1000                     # [可调] 扩散步数上限: 1000 (全扩散) | 300 (so-vits 浅扩散)
+  infer_steps: 20                   # [可调] DDIM/PLMS 推理网络评估次数
   timesteps: 1000                  # [可调] DDPM 总步数 (通常不改)
   n_hidden: 256                    # [可调] condition 隐藏维度 (原项目 256)
   use_pitch_aug: false             # [可调] 音高增强; 置 true 时预处理会生成 aug_mel/aug_shift 并在训练时 50% 使用 (需重新预处理)

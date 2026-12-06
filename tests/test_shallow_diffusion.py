@@ -109,6 +109,29 @@ def _build_enhancer(tmp_path: Path, monkeypatch, **cfg_over):
     )
 
 
+class TestDiffusionSampler:
+    def test_exact_step_schedule(self):
+        """Requested DDIM steps map to exactly that many model evaluations."""
+        from usvc.backends.diffusion.model import GaussianDiffusion
+
+        diffusion = GaussianDiffusion(lambda x, t, cond: torch.zeros_like(x),
+                                      out_dims=2, timesteps=100, k_step=20)
+        seen = []
+
+        def _sample(x, t, interval, cond):
+            seen.append((int(t[0]), int(interval)))
+            return x
+
+        diffusion.p_sample_ddim = _sample
+        out = diffusion.sample(torch.zeros(1, 4, 3), k_step=20,
+                               method="ddim", steps=7)
+        assert out.shape == (1, 4, 2)
+        assert len(seen) == 7
+        assert seen[0][0] == 19
+        assert seen[-1] == (0, 0)
+        assert all(interval > 0 for _, interval in seen[:-1])
+
+
 class TestDiffusionEnhancer:
     def test_enhancer_pipeline_shapes(self, tmp_path, monkeypatch):
         enh = _build_enhancer(tmp_path, monkeypatch)

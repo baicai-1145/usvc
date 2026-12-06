@@ -234,7 +234,7 @@ class GaussianDiffusion(nn.Module):  # DDPM 采样核心（训练 loss 在 DDPMO
 
     @torch.no_grad()
     def sample(self, condition, gt_spec=None, infer_speedup=10, method="ddim",
-               k_step=None, use_tqdm=False):
+               k_step=None, use_tqdm=False, steps=None):
         cond = condition.transpose(1, 2)  # [B,T,C] -> [B,C,T]
         b, device = condition.shape[0], condition.device
         shape = (cond.shape[0], 1, self.out_dims, cond.shape[2])
@@ -244,20 +244,33 @@ class GaussianDiffusion(nn.Module):  # DDPM 采样核心（训练 loss 在 DDPMO
             t = k_step
             x = self.q_sample(x_start=self.norm_spec(gt_spec).transpose(1, 2)[:, None, :, :],
                               t=torch.tensor([t - 1], device=device).long())
+        if steps is not None and method in ("ddim", "plms"):
+            # Uniform-in-time DDIM/PLMS schedule.  A fixed interval silently
+            # rounds arbitrary requests (e.g. 17 -> 18 calls), while this keeps
+            # the requested call count and reaches t=0 exactly.
+            n_steps = max(1, min(int(steps), int(t)))
+            schedule = torch.linspace(t - 1, 0, n_steps, device=device).round().long()
+            intervals = torch.empty_like(schedule)
+            intervals[:-1] = schedule[:-1] - schedule[1:]
+            intervals[-1] = schedule[-1]
+        else:
+            schedule = torch.arange(t - infer_speedup, -1, -infer_speedup,
+                                    device=device, dtype=torch.long)
+            intervals = torch.full_like(schedule, infer_speedup)
         bar = None
         if use_tqdm:
             from tqdm import tqdm
-            bar = tqdm(desc="sample time step", total=t // infer_speedup)
+            bar = tqdm(desc="sample time step", total=len(schedule))
         if method == "plms":
             self.noise_list = deque(maxlen=4)
-            for i in reversed(range(0, t, infer_speedup)):
-                x = self.p_sample_plms(x, torch.full((b,), i, device=device, dtype=torch.long),
-                                       infer_speedup, cond=cond)
+            for i, interval in zip(schedule, intervals):
+                ti = torch.full((b,), i, device=device, dtype=torch.long)
+                x = self.p_sample_plms(x, ti, interval, cond=cond)
                 if bar: bar.update(1)
         elif method == "ddim":
-            for i in reversed(range(0, t, infer_speedup)):
-                x = self.p_sample_ddim(x, torch.full((b,), i, device=device, dtype=torch.long),
-                                       infer_speedup, cond=cond)
+            for i, interval in zip(schedule, intervals):
+                ti = torch.full((b,), i, device=device, dtype=torch.long)
+                x = self.p_sample_ddim(x, ti, interval, cond=cond)
                 if bar: bar.update(1)
         elif method == "ddpm":
             for i in reversed(range(0, t)):
@@ -335,7 +348,9 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
 
     @torch.no_grad()
     def sample(self, units, f0, volume, spk_id, aug_shift=None, gt_spec=None,
-               infer_speedup=10, method="ddim", k_step=None, use_tqdm=False):
+               infer_speedup=10, method="ddim", k_step=None, use_tqdm=False,
+               steps=None):
         return self.decoder.sample(self._embed_condition(units, f0, volume, spk_id, aug_shift),
                                    gt_spec=gt_spec, infer_speedup=infer_speedup,
-                                   method=method, k_step=k_step, use_tqdm=use_tqdm)
+                                   method=method, k_step=k_step, use_tqdm=use_tqdm,
+                                   steps=steps)

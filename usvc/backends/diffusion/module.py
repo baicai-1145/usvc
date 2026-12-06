@@ -14,6 +14,7 @@ class DiffusionModule(BaseSVCModule):
         super().__init__(cfg)
         opts = cfg.backend_opts
         self.k_step = opts.get("k_step", 1000)
+        self.infer_steps = opts.get("infer_steps", 20)
         self.model = DiffusionModel(
             n_units=opts.get("n_units", 768), n_spk=opts.get("num_speaker", 1),
             out_dims=opts.get("out_dims", 128), timesteps=opts.get("timesteps", 1000),
@@ -52,11 +53,11 @@ class DiffusionModule(BaseSVCModule):
                           aug_shift=aug_shift, frame_len=batch.frame_len)
 
     def sample(self, batch: SVCBatch, steps: int | None = None):
-        # steps：总采样步数（默认 k_step//10 即 infer_speedup=10）；换算成 interval
+        # ``steps`` uses an exact DDIM/PLMS timestep schedule.  A backend
+        # default keeps regular inference at 20 evaluations instead of the
+        # legacy 100-evaluation interval, while an explicit value overrides it.
         units, f0, volume, spk_id, _, aug_shift = self._unpack(batch)
-        kwargs = {}
-        if steps is not None:
-            kwargs["infer_speedup"] = max(1, self.k_step // max(1, steps))
+        sample_steps = self.infer_steps if steps is None else steps
         with torch.no_grad():
             return self.model.sample(units, f0, volume, spk_id,
-                                     aug_shift=aug_shift, **kwargs)
+                                     aug_shift=aug_shift, steps=sample_steps)
