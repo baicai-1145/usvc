@@ -1,0 +1,20 @@
+{
+ "fp32": {
+  "len_graph": 324000,
+  "len_eager": 324000,
+  "wave_l2_rel_pct": 0.54416,
+  "mel_l2_rel_pct": 0.93868,
+  "f0_rel_dev_pct": 0.03442,
+  "mel_gate_pass": true,
+  "f0_gate_pass": true
+ },
+ "fp16": {
+  "len_graph": 324000,
+  "len_eager": 324000,
+  "wave_l2_rel_pct": 0.56024,
+  "mel_l2_rel_pct": 1.09995,
+  "f0_rel_dev_pct": 0.04104,
+  "mel_gate_pass": true,
+  "f0_gate_pass": true
+ }
+}

@@ -46,13 +46,14 @@ class SineGen(nn.Module):
         self.dim = harmonic_num + 1
         self.sampling_rate, self.voiced_threshold = samp_rate, voiced_threshold
 
-    def forward(self, f0, upp):
+    def forward(self, f0, upp, noise=None):
         from ..._triton.fused_sinegen import fused_sinegen
         with torch.no_grad():
             f0_in = f0[:, :, 0] if f0.dim() == 3 else f0
             B, T = f0_in.shape
-            # noise 在此生成传入 kernel（fixed seed 可复现）；返回接口与原版一致
-            noise = torch.randn(B, T * upp, self.dim, device=f0_in.device, dtype=torch.float32)
+            # A caller-supplied noise tensor makes eager and graph inference reproducible.
+            if noise is None:
+                noise = torch.randn(B, T * upp, self.dim, device=f0_in.device, dtype=torch.float32)
             sine_waves = fused_sinegen(f0_in, upp, self.dim, self.sampling_rate,
                                        self.sine_amp, self.noise_std, rand_ini=None, noise=noise)
             uv = torch.ones_like(f0_in) * (f0_in > self.voiced_threshold)
@@ -72,8 +73,8 @@ class SourceModuleHnNSF(nn.Module):  # hn-nsf source，返回 (sine_merge, None,
         self.l_linear = nn.Linear(harmonic_num + 1, 1)  # merge source harmonics into one excitation
         self.l_tanh = nn.Tanh()
 
-    def forward(self, x, upp=1):
-        sine_wavs, _, _ = self.l_sin_gen(x, upp)
+    def forward(self, x, upp=1, noise=None):
+        sine_wavs, _, _ = self.l_sin_gen(x, upp, noise=noise)
         return self.l_tanh(self.l_linear(sine_wavs.to(dtype=self.l_linear.weight.dtype))), None, None
 
 
@@ -163,7 +164,7 @@ class GeneratorNSF(nn.Module):
             self.cond = nn.Conv1d(gin_channels, upsample_initial_channel, 1)
         self.upp, self.lrelu_slope = prod(upsample_rates), LRELU_SLOPE
 
-    def _synth(self, x, f0, g, n_res, cnv, tcnv, pck, rblk, uncl):
+    def _synth(self, x, f0, g, n_res, cnv, tcnv, pck, rblk, uncl, noise_sg=None):
         # autocast 下统一输入 dtype：rvc x_mask(fp32) 污染 z 链 → conv_pre/cond 走 tf32
         # （比 fp16 慢 2×）；显式 cast 让首个 conv 走 fp16 tensor core
         if torch.is_autocast_enabled():
@@ -171,7 +172,7 @@ class GeneratorNSF(nn.Module):
             x, f0 = x.to(ac), f0.to(ac)
             if g is not None:
                 g = g.to(ac)
-        har, _, _ = self.m_source(f0, self.upp)
+        har, _, _ = self.m_source(f0, self.upp, noise=noise_sg)
         har = har.transpose(1, 2)
         if n_res is not None:
             n = int(n_res.item()) if isinstance(n_res, torch.Tensor) else int(n_res)
@@ -193,19 +194,19 @@ class GeneratorNSF(nn.Module):
                     self.resblocks[i * self.num_kernels:(i + 1) * self.num_kernels]) / self.num_kernels
         return uncl(torch.tanh(cnv(F.leaky_relu(x), self.conv_post)))
 
-    def forward(self, x, f0, g=None, n_res=None):
+    def forward(self, x, f0, g=None, n_res=None, noise_sg=None):
         if getattr(self, "_use_cl", False):
-            return self.forward_cl(x, f0, g, n_res)
+            return self.forward_cl(x, f0, g, n_res, noise_sg)
         return self._synth(x, f0, g, n_res,
                            lambda t, c: c(t), lambda t, c: c(t),
-                           lambda t: t, lambda r, t: r(t), lambda t: t)
+                           lambda t: t, lambda r, t: r(t), lambda t: t, noise_sg)
 
-    def forward_cl(self, x, f0, g=None, n_res=None):
+    def forward_cl(self, x, f0, g=None, n_res=None, noise_sg=None):
         # pck: [B,C,T] -> [B,C,1,T] channels_last（view，无拷贝）；uncl 收尾变回 [B,1,T]
         return self._synth(x, f0, g, n_res,
                            conv2d_cl, convT2d_cl,
                            lambda t: t[:, :, None, :].to(memory_format=torch.channels_last),
-                           lambda r, t: r.forward_cl(t), lambda t: t[:, :, 0, :])
+                           lambda r, t: r.forward_cl(t), lambda t: t[:, :, 0, :], noise_sg)
 
     def remove_weight_norm(self):
         for l in self.ups:

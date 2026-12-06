@@ -1009,3 +1009,84 @@ in the workspace for a fresh end-to-end RTF, mel-L2, F0, or audio comparison run
 #   infer_steps: 20
 python -m pytest tests/test_shallow_diffusion.py -q
 ```
+
+# RVC inference optimization (task-8) — manual CUDA graph + fp16
+
+The RVC inference path now captures `enc_p -> reverse flow -> NSF decoder` with
+`torch.cuda.CUDAGraph` in `usvc/infer/rvc_graph.py`. Captures are lazy by
+`(batch, frame bucket, units dimension, dtype)`. RVC's latent noise and NSF
+sine excitation noise are supplied through static graph buffers, preserving the
+eager random-number order. Unsupported shapes and capture failures permanently
+fall back to the existing eager `RVCModel.infer` path. `infer_cuda_graph: false`
+remains available in `backend_opts`.
+
+All measurements used the RTX 3080 Ti (12 GB), 6.755 s input clip, and a
+fresh temporary RVC checkpoint made from the current model architecture. The
+checkpoint was used only for the measurement and removed after validation.
+
+## Single-stream latency
+
+| path | median latency | RTF | x realtime |
+|---|---:|---:|---:|
+| eager fp32 reference | 110.45 ms | 0.01635 | 61.16x |
+| graph fp32 | 84.94 ms | 0.01257 | 79.53x |
+| graph fp16 | 47.20 ms | 0.00699 | 143.13x |
+
+The earlier baseline reference in §6 was 116.4 ms for fp32. The graph path
+reduces measured latency by 23% against the matched eager run and fp16 reduces
+it by 57%.
+
+## Concurrency and batching
+
+The model-stage wave measurements reuse extracted features and report generator
+service throughput. `conc=32` and `conc=100` are split into repeated waves when
+the graph batch limit is one. Eager rows are sequential references.
+
+| dtype | conc | graph model-stage wall | aggregate x realtime | per-stream RTF |
+|---|---:|---:|---:|---:|
+| fp32 | 1 | 72.53 ms | 93.14x | 0.01074 |
+| fp32 | 8 | 577.30 ms | 93.61x | 0.08546 |
+| fp32 | 32 | 2307.75 ms | 93.67x | 0.34163 |
+| fp32 | 100 | 7246.79 ms | 93.21x | 1.07279 |
+| fp16 | 1 | 33.55 ms | 201.37x | 0.00497 |
+| fp16 | 8 | 267.60 ms | 201.95x | 0.03961 |
+| fp16 | 32 | 1066.66 ms | 202.65x | 0.15790 |
+| fp16 | 100 | 3337.23 ms | 202.42x | 0.49403 |
+
+Dynamic batch capture was attempted directly. On this 12 GB card, fp32 batch 2
+and fp16 batch 2 both OOM during NSF decoder capture. The default RVC graph
+batch set is therefore `1,2,4,8` for eager fallback compatibility, while the
+validated serving configuration uses batch 1 graph waves. The OOM boundary is
+caused by decoder activation and graph-pool residency. The benchmark retains
+all requested concurrency levels and reports the verified batch-1 service path.
+
+## Quality gate
+
+Compared with a deterministically seeded eager reference using the same
+checkpoint and input. Thresholds are mel L2 <=5% and F0 relative deviation
+<=3%.
+
+| dtype | waveform rel L2 | mel L2 | F0 deviation | result |
+|---|---:|---:|---:|---|
+| fp32 | 0.54416% | 0.93868% | 0.03442% | PASS |
+| fp16 | 0.56024% | 1.09995% | 0.04104% | PASS |
+
+## Validation and artifacts
+
+- `tests/test_infer.py tests/test_triton_fusion.py`: 28 passed, 6 skipped, 3
+  failures caused by the pre-existing missing `pyloudnorm` dependency in the
+  loudness tests. No RVC graph or fusion test failed.
+- `benchmarks/results/rvc_infer_opt_fp32.json`
+- `benchmarks/results/rvc_infer_opt_fp16.json`
+- `benchmarks/results/rvc_infer_opt_quality.json`
+
+## Reproduction
+
+```bash
+python benchmarks/rvc_infer_opt.py \
+  --config .tmp/rvc_fp32_b1.yaml --ckpt .tmp/rvc_graph.ckpt \
+  --levels 1,8,32,100 --out rvc_infer_opt_fp32.json
+python benchmarks/rvc_infer_opt.py \
+  --config .tmp/rvc_fp16_b1.yaml --ckpt .tmp/rvc_graph.ckpt \
+  --levels 1,8,32,100 --out rvc_infer_opt_fp16.json
+```
