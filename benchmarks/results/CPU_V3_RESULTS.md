@@ -376,6 +376,45 @@ usvc-infer ./wavs --batch --cpu-procs 3 --cpu-threads 2 \
 mel 与 spec 确实共用同一 STFT 参数(2048/2048/center=False),但共享只值 ~8 s(3.7%),
 ROI 过低故未做。
 
+## 7j. R10: mel/spec 共享 STFT(逐位等价)+ FCPE OV 原型
+
+### mel/spec 共享 STFT —— 180.9 s → **175.2 s(11.19x → 11.56x)**
+
+三个配置(mel×2 + spec×1)STFT 参数**完全相同**(n_fft=win_length=2048, center=False),
+只是滤波器组(fmin/fmax)与幅度推导方式不同。共享 **复数 STFT**(每 clip 一次而非三次),
+各消费者保留自己的原公式 → **纯去重,非近似**。
+
+逐位验证(4 个真实 clip,单 transform 供三配置):
+
+| 配置 | max abs diff |
+|---|---|
+| mel (fmin=0, fmax=None) | **0.000000** |
+| mel (fmin=40, fmax=16000) | **0.000000** |
+| spec | **0.000000** |
+
+实现:`MelExtractor.stft_complex()`/`mel_from_complex()`、`SpecExtractor.stft_complex()`/
+`mag_from_complex()`、`PreprocessEngine._stft_group()`(带 grid 一致性守卫,
+不一致则回落逐配置路径)。
+
+**顺带修掉一个潜在 bug**:`SpecExtractor.extract` 原本**双重 padding**
+(`extract` 内一次 + `stft_complex` 内又一次),padding 现已收敛到 `stft_complex` 单一来源。
+
+### FCPE OpenVINO fp32 原型(已测,未合入)
+
+`wav2mel` 内部用 numpy(`.numpy() is not supported for tensor subclasses`),
+整条链不可 trace;因此只导出最贵的 **conformer + local_argmax decoder**
+(输入 mel,输出 f0):
+
+| | 结果 |
+|---|---|
+| 精度(OV vs torch) | max abs diff **2.7e-4** |
+| 速度(5 s 音频,2 线程) | torch 56.6 ms → OV **28.8 ms = 1.97x** |
+
+**未合入原因(诚实说明)**:f0 只占 175.2 s 中的 50.2 s(23%),而 wav2mel 必须留在 torch,
+收益被前端稀释;更关键的是合入需要改 f0 推理主路径(含 TTA/解码分支),
+在剩余预算内无法完成**完整**的 f0 ≤1% 门控验证。**留作下一轮首个候选**,
+已记录可直接复用的测量与拆分方式。
+
 ## 8. 验收
 
 | 项 | 结果 |
