@@ -47,7 +47,12 @@ class RIFTModule(BaseSVCModule):
         self._fill_online(batch)
         spk_id = batch.spk_id
         # speaker dropout for CFG training
-        drop_speaker = False
+        # Phase-4-R13: default path must hand a device tensor, not a python bool —
+        # a bool forces torch.full(...) inside forward(), i.e. a pageable H2D copy
+        # (profiled at 8.3% of the whole step) that also breaks graph cleanliness.
+        _dev0 = next(iter(self.parameters())).device
+        _b0 = spk_id.shape[0]
+        drop_speaker = torch.zeros(_b0, dtype=torch.bool, device=_dev0)
         if self.drop_spk_prob > 0 and self.training:
             B = spk_id.shape[0]
             num_drop = int(B * self.drop_spk_prob)

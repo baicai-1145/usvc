@@ -407,3 +407,16 @@ sovits 100/100 @315.2ms 302x
 1. sovits/rift_dit 的 torch.profiler Top-10（独占显存条件下）
 2. reflow_vae 256/344 下 dataloader 是否成为新瓶颈（重测 p90）
 3. rvc b16f512 与 sovits bs16 的显存余量利用（当前仅 4.5-6.7GB）
+
+## 22. R13 GPU 收官里程碑（最终榜单）
+**A: 独占显存 profiler 拿到真数据。** sovits 最大头是 **NCHW↔NHWC 布局转换 9.65%**
+(nchwToNhwc 6.49% + nhwcToNchw 3.16%，42000+21700 次调用) + copy/to 5.4%；实测
+`channels_last_disc: true` 在 12G 卡 **OOM(11.4GB)**，证明原注释正确，保持 false。
+**B: 150ms 缺口根因是 `num_workers: 2`** —— reflow_vae bs256 dataloader p50 从 **1137ms
+降到 49ms**（nw6），长跑 **1696x→1896x**；nw8 反降到 1797x（CPU 核竞争）。全部 6 个 graph
+后端配置改为 `num_workers: 6`。prefetch 与 graph capture 冲突（私有流 invalidate），
+故 prefetcher 在 graph 开启时默认关闭（实测收益 54ms < nw 收益 150ms）。
+**7 后端 100-step 终版（全部精确 max_steps + 零 NaN）**：reflow_vae 1896x/8.34GB ·
+reflow_shallow 1812x/9.24GB · diffusion 1381x/9.79GB · ddsp6 747x/6.71GB · sovits 302x/7.73GB ·
+rvc 364x/6.68GB · rift_dit 933x/7.21GB。门控: e2e 6/6 PASS, quality ALL PASS
+(sovits 0.74%, rvc 0.75% mel L2)。GPU 收官，交棒纯 CPU 阶段。

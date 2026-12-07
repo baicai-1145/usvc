@@ -84,7 +84,15 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
     # takes 78.0ms — the difference is the GPU idling while the next batch is fetched
     # (dataloader p50 23.1ms, p90 167.9ms). A depth-2 double buffer keeps one batch
     # transferring on a copy stream while the current one computes.
-    _pf_depth = int((cfg.backend_opts or {}).get("prefetch_depth", 2))
+    # Phase-4-R13: prefetch defaults OFF when the whole-step CUDA graph is on.
+    # Measured conflict: a depth-2 double buffer keeps a second batch resident and
+    # transfers on a private stream, which invalidates graph capture
+    # (cudaErrorStreamCaptureInvalidated inside _fill_online's allocation). The
+    # overlap it buys (~54ms) is smaller than what raising num_workers buys (~150ms),
+    # and eager (graph-off) training can still opt in via backend_opts.prefetch_depth.
+    _graph_on = bool((cfg.backend_opts or {}).get("cuda_graph_step", False))
+    _pf_default = 0 if _graph_on else 2
+    _pf_depth = int((cfg.backend_opts or {}).get("prefetch_depth", _pf_default))
     if _pf_depth > 0:
         from .prefetch import wrap_prefetcher
         train_dl = wrap_prefetcher(train_dl, device if device else "cuda", depth=_pf_depth)

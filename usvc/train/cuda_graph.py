@@ -53,12 +53,15 @@ class FlowStepGrapher:
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
-                # graph-captured copies must never cross CPU<->CUDA unpinned; the
-                # batch tensors here are already device-resident (Lightning moved
-                # them), so allocate in-place. (diffusion's aug_shift arrives as a
-                # tiny CPU tensor via collation — moving it here, before capture,
-                # keeps the in-graph copy device-to-device.)
-                self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
+                # Phase-4-R13: allocate on the COMPUTE device, not on t.device.
+                # Some fields genuinely arrive CPU-resident (rift_dit's collated
+                # frame_len / diffusion's aug_shift), and using t.device put the
+                # static buffer on the CPU — so every replay's _copy_inputs was a
+                # pageable H2D memcpy. Profiled at 8.3-9.1% of the whole rift_dit
+                # step (483ms / 196 calls). Allocating on `dev` makes the per-replay
+                # copy device-to-device (and keeps capture legal).
+                target = dev if (dev is not None and not t.is_cuda) else t.device
+                self.static[f] = torch.empty_like(t, device=target).copy_(t.to(target) if t.device != target else t)
 
     def _copy_inputs(self, batch):
         for f, t in self.static.items():
@@ -169,12 +172,15 @@ class GANStepGrapher:
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
-                # graph-captured copies must never cross CPU<->CUDA unpinned; the
-                # batch tensors here are already device-resident (Lightning moved
-                # them), so allocate in-place. (diffusion's aug_shift arrives as a
-                # tiny CPU tensor via collation — moving it here, before capture,
-                # keeps the in-graph copy device-to-device.)
-                self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
+                # Phase-4-R13: allocate on the COMPUTE device, not on t.device.
+                # Some fields genuinely arrive CPU-resident (rift_dit's collated
+                # frame_len / diffusion's aug_shift), and using t.device put the
+                # static buffer on the CPU — so every replay's _copy_inputs was a
+                # pageable H2D memcpy. Profiled at 8.3-9.1% of the whole rift_dit
+                # step (483ms / 196 calls). Allocating on `dev` makes the per-replay
+                # copy device-to-device (and keeps capture legal).
+                target = dev if (dev is not None and not t.is_cuda) else t.device
+                self.static[f] = torch.empty_like(t, device=target).copy_(t.to(target) if t.device != target else t)
 
     def _copy_inputs(self, batch):
         for f, t in self.static.items():
