@@ -68,7 +68,10 @@ backend_opts:
   channels_last_disc: false          # [可调] NHWC bf16 conv: 省 cudnn 内部转置(~8% GPU时间)但
                                      #   NHWC backward workspace 使激活显存 ~2-3x, 12G 卡净负收益;
                                      #   24G+ 卡可开
-  channels_last_gen: false           # 同上 (NSF decoder)
+  channels_last_gen: true            # [可调] Phase-4-R4: NSF decoder NHWC 直通训练
+                                     #   实测 268->240ms/step (1.12x), 显存零膨胀 (2.43GB 不变)
+                                     #   梯度校验: 固定seed下 loss rel 4e-7, max grad diff 6.6e-5
+                                     #   (scale 1.09) 纯布局/累加顺序差异
 
   # mel 提取参数 (原项目 config_template.json data 段, 通常不改)
   filter_length: 2048              # n_fft (原项目 1024? 见注)

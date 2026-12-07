@@ -49,7 +49,41 @@
 | 训练收敛对照 | reflow_vae/rift_dit 零 NaN, graph 路线逐位一致 ✅ |
 | fp16-units 等价性 | loss 0.0% 逐位一致 ✅ |
 
-## 6. R4 精确切入点（按 ROI）
+## 6. R4 实测结果（本轮交付）
+### Target 1: GAN 生成器 NHWC 直通（15.6% 布局税）
+| 项目 | 结果 |
+|---|---|
+| sovits 生成器单步 | 268.3 → **239.6 ms/step (1.12x)** |
+| 显存 | 2.43 GB → 2.43 GB **零膨胀** ✅（对比 PyTorch channels_last 2-3x 膨胀） |
+| 梯度校验（固定 seed fp32） | loss rel **4e-7**, max grad diff 6.6e-5 (scale 1.09) ✅ |
+| lightning 端到端整步 | 467 → 483 ms（判别器开销主导，整步收益 ~2%，如实记录） |
+| 默认启用 | configs/sovits.yaml `channels_last_gen: true` ✅ |
+| rvc | 无 `_use_cl_train` 钩子 → 未启用（config 回滚） |
+| 实现 | 复用既有 `usvc/nn/cl_helper.py::conv2d_cl_train`（权重现算+显式 CL，无 2-3x 激活膨胀） |
+
+### Target 2: graph+LR schedule 生产集成 — 诚实负结果
+自动化 bisect 到 4 层根因链（全部实测）：
+1. fp16-units 与无 autocast 的 grapher → dtype mismatch 捕获失败（已修: autocast 包装）
+2. `automatic_optimization=False` + graph 内 optimizer.step() → **Lightning 看不到 step，
+   max_steps=5 实际跑 377 步**（global_step 不推进，这是 R3 "卡顿"的真因）
+3. forward-only graph → 输出无 grad_fn，Lightning backward 失败
+4. fwd+bwd in-graph + Lightning step → GradScaler "No inf checks recorded" 断言
+→ **结论：Lightning 的 AMP/GradScaler/step 记账与整步 graph 存在结构性冲突**。已回滚
+全部 graph 训练改动（配置保持 opt-in false），无一处未验证改动进默认路径。
+
+### Target 2b: 解压优化评估
+| 方案 | 解压耗时 | 体积 | 裁决 |
+|---|---|---|---|
+| zstd-3 (现状) | 0.84 ms/clip | 511 KB | 基线 |
+| zstd-1 | 0.71 ms (-13%) | 523 KB (+2%) | **不采纳**：13% 解压提速在 260ms/批的
+数据周期里 <0.5%，不值得重打包全库 |
+
+## 7. R4 后的真实瓶颈排序
+1. dataloader CPU（260ms/批）远超训练步（reflow_vae 计算 ~28ms）——解压+zstd 是 CPU 硬成本
+2. GAN 整步判别器开销（~460ms 中生成器仅 ~240ms）
+3. Lightning AMP 与整步 graph 的结构性冲突（需绕开 GradScaler 才能闭合）
+
+## 8. 历史 R4 计划切入点
 1. **graph+schedule lightning 集成根因**（30min harness 可定位: pin_memory×capture
    交互嫌疑）——解锁后训练 graph 全额兑现 → 预期再 1.3-1.8x
 2. **rift_dit 真 batching 服务化**: 请求合批走单次 capture，绕开 cross-thread
