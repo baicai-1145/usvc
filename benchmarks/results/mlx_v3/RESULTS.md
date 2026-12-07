@@ -39,3 +39,31 @@ Autograd check (fp32): `dw=4.07e-10`, `db=2.91e-10`, `dx=6.55e-11`.
 - `mel_l2 = 0.0879%` (<= 5.0% PASS)
 - `f0_dev = 0.0009%` (<= 3.0% PASS)
 - `nan = False` (PASS)
+
+---
+
+## Stage 2: Hand-Written Metal Fused ResBlock Kernels + Vectorized SineGen + fp32-Leak Fix
+
+Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling Metal kernels (`mx.fast.metal_kernel`) in `usvc/nn/mlx/_fast_conv.py`:
+- **`fused_resblock_pair_fp16`** (`C in {16, 32}`): fuses `LeakyReLU -> dilated Conv1d + b1 -> LeakyReLU -> Conv1d(d=1) + b2 + residual` into a single kernel with zero intermediate DRAM traffic (up to **4.59x** op speedup; Stage 4 `C=16` drops `27.09ms -> 8.28ms` = **3.27x**).
+- **`fused_lrelu_conv1d_fp16` / `fused_lrelu_conv1d_add_fp16`** (`C % 64 == 0`, `BM=64, BN=64, BK=32`): fuses LeakyReLU + dilated Conv1d + bias (+ residual) with zero inner-K barrier across Stages 0-2 (`C=64, 128, 256`).
+- **Vectorized `SineGen` / `RVCSineGen` / `fastsinegen`**: replaced 8-step harmonic scatter loop and redundant `interpolate_nearest` + transposes with broadcast + `mx.repeat` + `mx.pad`.
+- **Fixed fp32 dtype-leak in `Generator.__call__`** (`nsf_hifigan.py`, `sovits.py`, `rvc.py`): kept phase accumulation in fp32 for accuracy, cast `har_source` / `x` / `g` to `conv_pre.weight.dtype` before conv injection so Stages 1-4 no longer silently upcast to fp32.
+
+### End-to-End Inference (`bench_mlx_phase2.py --dtype fp16 --compile`, 5s audio)
+
+| Component / Backend | Start Baseline | Stage 1 (Polyphase) | Stage 2 (Metal + SineGen + fp16 fix) | Total Speedup vs Start | NaN |
+| :--- | ---: | ---: | ---: | ---: | :---: |
+| NSF-HiFiGAN Vocoder | 207.0 ms (24.2x rt) | 173.64 ms (28.80x rt) | **123.32 ms (40.54x rt)** | **1.68x** | False |
+| SoVITS | 223.0 ms (22.4x rt) | 190.66 ms (26.22x rt) | **137.43 ms (36.38x rt)** | **1.62x** | False |
+| RVC | 396.0 ms (12.6x rt) | 319.61 ms (15.64x rt) | **249.22 ms (20.06x rt)** | **1.59x** | False |
+| DDSP6 | 110.0 ms (45.3x rt) | 110.21 ms (45.37x rt) | 108.68 ms (46.01x rt) | 1.01x | False |
+| Diffusion | 387.0 ms (12.9x rt) | 387.34 ms (12.91x rt) | 387.33 ms (12.91x rt) | 1.00x | False |
+| ReflowVAE | 54.0 ms (92.0x rt) | 54.80 ms (91.24x rt) | 54.73 ms (91.37x rt) | 0.99x | False |
+| RIFT-DiT | 163.0 ms (30.7x rt) | 162.46 ms (30.78x rt) | 162.21 ms (30.82x rt) | 1.00x | False |
+
+### Quality Gate (NSF-HiFiGAN fp16 vs fp32 on real M4Singer `2001_0.flac`)
+- `mel_l2 = 0.6863%` (<= 5.0% PASS)
+- `f0_dev = 0.0092%` (<= 3.0% PASS)
+- `nan = False` (PASS)
+

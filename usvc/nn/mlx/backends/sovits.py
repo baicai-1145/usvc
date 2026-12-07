@@ -476,10 +476,15 @@ class Generator(nn.Module):
         return sines * uv + noise
 
     def __call__(self, x, f0=None, g=None):
+        w_dtype = self.conv_pre.weight.dtype
         har_source = self.m_source.l_tanh(self.m_source.l_linear(self.fast_sinegen(f0)))
+        if har_source.dtype != w_dtype:
+            har_source = har_source.astype(w_dtype)
+        if x.dtype != w_dtype:
+            x = x.astype(w_dtype)
         x = self.conv_pre(x)
         if g is not None:
-            x = x + self.cond(g)  # g [B,T,gin] 或 [B,1,gin]
+            x = x + self.cond(g.astype(w_dtype) if g.dtype != w_dtype else g)  # g [B,T,gin] 或 [B,1,gin]
         for i in range(self.num_upsamples):
             x = nn.leaky_relu(x, LRELU_SLOPE)
             x = self.ups[i](x)
