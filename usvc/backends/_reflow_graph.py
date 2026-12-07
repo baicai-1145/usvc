@@ -74,7 +74,11 @@ class FlowGraphCache:
     def run(self, x, cond, t, dt, steps, method="euler"):
         """Replay a captured fixed-shape flow and return a cloned output tensor."""
         if not (x.is_cuda and cond.is_cuda):
-            raise RuntimeError("CUDA graph sampling requires CUDA tensors")
+            # CPU/MPS: return None so the caller runs its eager sampler. Raising here
+            # made pure-CPU ddsp6/reflow_vae inference crash (the whole step is wrapped
+            # in a try/except at the model level only for SOME call sites). Returning
+            # None is exactly the documented "cannot graph this call" contract.
+            return None
         key = self._key(x, cond, steps, method)
         tid = threading.get_ident()
         with self._lock:

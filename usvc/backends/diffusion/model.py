@@ -244,7 +244,7 @@ class GaussianDiffusion(nn.Module):  # DDPM 采样核心（训练 loss 在 DDPMO
         # into a single graph replay. Only the pure-noise start (gt_spec is None) is
         # capturable, since a caller-supplied x_start would change the captured consts.
         if (getattr(self, "infer_cuda_graph", False) and gt_spec is None and not use_tqdm
-                and method in ("ddim", "plms")):
+                and method in ("ddim", "plms") and condition.is_cuda):
             cached = self._graph_sample(condition, infer_speedup=infer_speedup,
                                         method=method, steps=steps)
             if cached is not None:

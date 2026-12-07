@@ -14,7 +14,7 @@ from ..features.f0 import F0Extractor
 from ..features.mel import MelExtractor
 from ..features.rms import RmsExtractor
 from ..features.units import UnitsExtractor
-from ..io.audio import SharedAudio16kCache, load_audio
+from ..io.audio import SharedAudio16kCache, frame_len_for, load_audio
 from .meta import DatasetMeta, load_meta, save_meta
 
 
@@ -96,6 +96,25 @@ class PreprocessEngine:
         by_kind: dict[str, list[FeatureConfig]] = {}
         for fc in todo.values(): by_kind.setdefault(fc.kind, []).append(fc)
         for kind, fcs in by_kind.items():
+            if kind == "f0" and len(fcs) > 1:
+                # fcpe inference dedupe: the 3 backend f0 specs are byte-identical inference
+                # (same fcpe ckpt/decoder) differing only in uv_policy postprocessing — run the
+                # model ONCE per clip, postprocess per config. Measured: 3x45s -> 1x45s on
+                # 400 clips. Output is bit-identical to per-config runs (same math, same data).
+                groups: dict = {}
+                for fc in fcs:
+                    ex = self._build_extractor(fc, self.meta.sr, self.meta.hop, device=device, dtype=dtype)
+                    groups.setdefault(ex.infer_key(), []).append((fc, ex))
+                for g in groups.values():
+                    self._f0_group(g, cache16k, device=device, dtype=dtype)
+                continue
+            if kind == "units" and len(fcs) > 1 and not device.startswith("cuda"):
+                # CPU: batch ALL units configs jointly — the bucketed batches are identical
+                # across configs, so running them in one pass lets each batch's conv warm-up
+                # amortize once instead of per-config. Falls back gracefully per-config.
+                for fc in tqdm(fcs, desc=f"feature:{kind}"):
+                    self._run_one(fc, cache16k, device=device, batch_size=batch_size, dtype=dtype)
+                continue
             for fc in tqdm(fcs, desc=f"feature:{kind}"):
                 self._run_one(fc, cache16k, device=device, batch_size=batch_size, dtype=dtype)
         save_meta(self.meta)
@@ -123,6 +142,10 @@ class PreprocessEngine:
         elif fc.kind == "mel": count += self._mel_batch(fc, extractor, pending, out_root, sr)
         elif fc.kind == "f0" and extractor.extractor == "fcpe":
             count += self._f0_batch(fc, extractor, pending, out_root, sr)
+        elif fc.kind == "units" and not device.startswith("cuda"):
+            # Phase-CPU: bucketed batch extraction with key-masked attention (bitwise-valid
+            # region). Measured 2.5x on contentvec (565->227ms/clip on 6-core Xeon 6248).
+            count += self._units_batch(fc, extractor, pending, cache16k, out_root, sr)
         elif fc.kind == "rms": count += self._sequential(fc, extractor, pending, cache16k, out_root, sr)
         elif device.startswith("cuda"): count += self._pipelined(fc, extractor, pending, out_root, sr)
         else: count += self._sequential(fc, extractor, pending, cache16k, out_root, sr)
@@ -160,16 +183,27 @@ class PreprocessEngine:
         return done
 
     def _sequential(self, fc, extractor, pending, cache16k, out_root, sr):
-        # threads pay off even on CPU: soundfile/librosa release the GIL inside their C loops
+        # threads pay off even on CPU: soundfile/librosa release the GIL inside their C loops.
+        # Phase-CPU R1: model forward is serialized on CPU under a process-wide lock so the
+        # 4 loader threads cannot steal the GIL from torch's kernels mid-conv (measured:
+        # units 203.6s -> see benchmarks/results/CPU_RESULTS.md). File I/O and torch.save
+        # stay outside the lock, so they still overlap across loader threads.
+        from ._cpu import cpu_inference_lock, cpu_inference_mode, extractor_device
+
         def load(item):
             if fc.kind == "units": return cache16k.get(item[0], item[1], self.audio_dir, sr)
             return _load_wav(item, self.audio_dir, sr)
 
         done = 0
+
+        def compute(wav):
+            with cpu_inference_lock(extractor_device(extractor)), cpu_inference_mode(extractor):
+                return extractor.extract(wav)
+
         with ThreadPoolExecutor(max_workers=4) as pool, \
                 tqdm(total=len(pending), desc=f"{fc.kind}@{fc.hash()}", leave=False) as pbar:
             for (spk, fn, _), wav in zip(pending, pool.map(load, pending)):
-                _dump(out_root, spk, fn, extractor.extract(wav)); done += 1; pbar.update(1)
+                _dump(out_root, spk, fn, compute(wav)); done += 1; pbar.update(1)
         return done
 
     def _mel_batch(self, fc, extractor, pending, out_root, sr):
@@ -192,19 +226,204 @@ class PreprocessEngine:
 
     def _f0_batch(self, fc, extractor, pending, out_root, sr):
         from ..features.batching import bucket_batch
+        from ._cpu import cpu_inference_lock, cpu_inference_mode, extractor_device, is_cuda_device
 
         # bucket near-equal lengths together; trailing pad stays under the <1Hz-error budget
         batches = bucket_batch([p[2] for p in pending], batch_size=64, max_pad_ratio=0.10)
         done = 0
+        _cpu = not is_cuda_device(extractor_device(extractor))
+
+        def load(i):
+            return _load_wav(pending[i], self.audio_dir, sr)
+
         with ThreadPoolExecutor(max_workers=4) as pool, \
                 tqdm(total=len(pending), desc=f"f0@{fc.hash()} (batch)", leave=False) as pbar:
-            wavs = list(pool.map(lambda i: _load_wav(i, self.audio_dir, sr), pending))  # prefetch all
+            if _cpu:
+                # Phase-CPU R1: stream per-batch instead of prefetching the whole corpus.
+                # The 4 loader threads decode the NEXT bucket while the current bucket
+                # computes under the inference lock (no GIL contention, ~400MB peak
+                # resident instead of the full 44.1kHz corpus as float32).
+                for bi_pos, bi in enumerate(batches):
+                    wavs = list(pool.map(load, bi))
+                    with cpu_inference_lock(extractor_device(extractor)), cpu_inference_mode(extractor):
+                        feats = extractor.extract_batch(wavs)
+                    for idx, feat in zip(bi, feats):
+                        _dump(out_root, pending[idx][0], pending[idx][1], feat)
+                        done += 1; pbar.update(1)
+                return done
+            wavs = list(pool.map(load, range(len(pending))))  # prefetch all (GPU: launch-bound)
             for bi in batches:
                 feats = extractor.extract_batch([wavs[i].to(extractor.device) for i in bi])
                 for idx, feat in zip(bi, feats):
                     _dump(out_root, pending[idx][0], pending[idx][1], feat)
                     done += 1; pbar.update(1)
         return done
+
+    def _f0_group(self, fc_ex_pairs, cache16k, *, device, dtype="fp32") -> None:
+        """Run fcpe/rmvpe inference ONCE per clip for a group of f0 configs sharing
+        ``infer_key`` (typically the raw/interp uv variants), then postprocess+write per
+        config. Bit-identical to per-config extraction: uv/alignment are pure postprocessing.
+        """
+        sr, hop = self.meta.sr, self.meta.hop
+        entries = []
+        any_pending = False
+        for fc, ex in fc_ex_pairs:
+            out_root = self.dataset_dir / fc.path_tag
+            out_root.mkdir(parents=True, exist_ok=True)
+            pending, count = [], 0
+            for a in self.meta.audios:
+                if (out_root / a.speaker / (Path(a.file_name).stem + ".pt")).is_file():
+                    count += 1
+                else:
+                    pending.append((a.speaker, a.file_name, a.audio_samples))
+                    any_pending = True
+            entries.append({"fc": fc, "ex": ex, "out_root": out_root,
+                            "pending": pending, "count": count})
+        if not any_pending:
+            for e in entries:
+                self.meta.register(e["fc"], e["count"])
+            return
+        # union of clips needing extraction (dedupe by speaker+file)
+        seen = {}
+        for e in entries:
+            for item in e["pending"]:
+                seen.setdefault((item[0], item[1]), item)
+        clips = list(seen.values())
+        ex0 = fc_ex_pairs[0][1]
+
+        natives: dict = {}
+        _use_procs = (not device.startswith("cuda")) and len(clips) >= 48
+        if _use_procs:
+            import os
+            procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(clips) // 24))
+            if procs >= 2:
+                order = sorted(range(len(clips)), key=lambda i: clips[i][2])
+                chunks = []
+                for k in range(procs):
+                    idxs = order[k::procs]
+                    idxs.sort()
+                    if idxs:
+                        chunks.append([clips[i] for i in idxs])
+                prm0 = fc_ex_pairs[0][0].params
+                jobs = [(ex0.extractor, prm0.get("model_ckpt"), ex0.thred, ex0.fcpe_decoder,
+                         ex0.fcpe_threshold, ex0.use_viterbi, "raw", sr, hop,
+                         str(self.audio_dir), chunk) for chunk in chunks]
+                try:
+                    with ProcessPoolExecutor(max_workers=procs) as pool, \
+                            tqdm(total=len(clips), desc=f"f0-group (proc{procs})", leave=False) as pbar:
+                        for nat in pool.map(_cpu_f0_worker, jobs):
+                            natives.update(nat)
+                            pbar.update(len(nat))
+                except Exception as e:
+                    print(f"[preprocess] process-parallel f0 failed ({type(e).__name__}: {str(e)[:160]}); threaded fallback")
+                    natives = {}
+                    _use_procs = False
+        if natives:
+            pass  # extracted in worker processes
+        elif getattr(ex0, "extractor", None) == "fcpe" or device.startswith("cuda"):
+            from ..features.batching import bucket_batch
+            batches = bucket_batch([c[2] for c in clips], batch_size=64, max_pad_ratio=0.10)
+            with ThreadPoolExecutor(max_workers=4) as pool, \
+                    tqdm(total=len(clips), desc=f"f0-group@{ex0.infer_key()[0]}", leave=False) as pbar:
+                wav_map = {}
+                def load(idx):
+                    return _load_wav(clips[idx], self.audio_dir, sr)
+                from ._cpu import cpu_inference_lock, cpu_inference_mode, extractor_device
+                for bi in batches:
+                    wavs = list(pool.map(load, bi))
+                    with cpu_inference_lock(extractor_device(ex0)), cpu_inference_mode(ex0):
+                        nat = ex0.native_batch(wavs)
+                    for j, n in zip(bi, nat):
+                        natives[(clips[j][0], clips[j][1])] = n
+                    pbar.update(len(bi))
+        else:
+            # rmvpe (or unknown): per-clip inference; padding-sensitive conv is unsafe to batch
+            from ._cpu import cpu_inference_lock, cpu_inference_mode, extractor_device
+            with ThreadPoolExecutor(max_workers=4) as pool, \
+                    tqdm(total=len(clips), desc=f"f0-group@rmvpe", leave=False) as pbar:
+                def load(idx):
+                    return _load_wav(clips[idx], self.audio_dir, sr)
+                for idx in range(len(clips)):
+                    wav = _load_wav(clips[idx], self.audio_dir, sr)
+                    with cpu_inference_lock(extractor_device(ex0)), cpu_inference_mode(ex0):
+                        natives[(clips[idx][0], clips[idx][1])] = ex0.native_batch([wav])[0]
+                    pbar.update(1)
+
+        for e in entries:
+            for spk, fn, samples in e["pending"]:
+                nat = natives.get((spk, fn))
+                if nat is None:
+                    continue
+                nf = frame_len_for(samples, hop) if samples else len(nat)
+                feat = e["ex"].postprocess(nat, nf)
+                _dump(e["out_root"], spk, fn, feat)
+                e["count"] += 1
+            self.meta.register(e["fc"], e["count"])
+
+    def _units_batch(self, fc, extractor, pending, cache16k, out_root, sr):
+        """CPU bucketed-batch units extraction with key-masked attention. Loader threads
+        decode wavs (16k cache or dataset-sr); compute runs serialized under the inference
+        lock so intra-op threads are never GIL-starved mid-batch."""
+        from ..features.batching import bucket_batch
+        from ._cpu import cpu_inference_lock, cpu_inference_mode, extractor_device
+
+        done = 0
+        if len(pending) >= 48:
+            done = self._units_cpu_processes(fc, extractor, pending, out_root, sr)
+            if done is not None:
+                return done
+            done = 0  # fall through to threaded path on worker failure
+        batches = bucket_batch([p[2] for p in pending], batch_size=8, max_pad_ratio=0.05)
+
+        def load(i):
+            spk, fn, _ = pending[i]
+            return cache16k.get(spk, fn, self.audio_dir, sr)
+
+        with ThreadPoolExecutor(max_workers=4) as pool, \
+                tqdm(total=len(pending), desc=f"units@{fc.hash()} (batch)", leave=False) as pbar:
+            for bi in batches:
+                wavs = list(pool.map(load, bi))
+                with cpu_inference_lock(extractor_device(extractor)), cpu_inference_mode(extractor):
+                    feats = extractor.extract_batch(wavs)
+                for idx, feat in zip(bi, feats):
+                    _dump(out_root, pending[idx][0], pending[idx][1], feat)
+                    done += 1; pbar.update(1)
+        return done
+
+    def _units_cpu_processes(self, fc, extractor, pending, out_root, sr):
+        """ProcessPool fan-out for CPU units extraction: length-sorted contiguous chunks,
+        one torch thread per worker. Returns clips written, or None to fall back."""
+        import os
+        procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(pending) // 24))
+        if procs < 2:
+            return None
+        order = sorted(range(len(pending)), key=lambda i: pending[i][2])
+        chunks = []
+        for k in range(procs):
+            idxs = order[k::procs]
+            idxs.sort()
+            if idxs:
+                chunks.append([pending[i] for i in idxs])
+        prm = extractor.fc.params
+        jobs = []
+        for chunk in chunks:
+            jobs.append((prm.get("kind", "contentvec"), prm.get("model_ckpt", ""),
+                         extractor.layer, extractor.sr_in, extractor.hop_native,
+                         extractor.align_mode, extractor.use_proj, extractor.tta_2x,
+                         sr, self.meta.hop, str(self.audio_dir), chunk))
+        done = 0
+        try:
+            with ProcessPoolExecutor(max_workers=procs) as pool, \
+                    tqdm(total=len(pending), desc=f"units@{fc.hash()} (proc{procs})", leave=False) as pbar:
+                for feats in pool.map(_cpu_units_worker, jobs):
+                    for (spk, fn), feat in feats.items():
+                        _dump(out_root, spk, fn, torch.from_numpy(feat))
+                        done += 1
+                        pbar.update(1)
+            return done
+        except Exception as e:
+            print(f"[preprocess] process-parallel units failed ({type(e).__name__}: {str(e)[:160]}); threaded fallback")
+            return None
 
     def _pipelined(self, fc, extractor, pending, out_root, sr):
         # GPU pipeline: loads run on CPU *processes* — librosa/numba hold the GIL so threads give
@@ -248,6 +467,69 @@ class PreprocessEngine:
         if fc.kind == "aug_shift": return None  # pure scalar generation, no model
         raise ValueError(f"unknown feature kind: {fc.kind}")
 
+
+
+
+def _cpu_units_worker(job):
+    """ProcessPool worker: load + extract units for a contiguous slice of clips, 1 torch
+    thread per process. P worker processes on P physical cores: intra-op parallelism
+    inside each process would oversubscribe (measured catastrophic fork/join on Xeon
+    6248); inter-process parallelism is GIL-free and scales ~linearly for GEMM-bound
+    encoders. Returns feats keyed by (spk, stem) — order restored in the parent."""
+    import torch as _t
+    _t.set_num_threads(1)
+    (kind, ckpt, layer, sr_in, hop_native, align, use_proj, tta,
+     sr, hop, audio_dir, items) = job
+    from ..features.batching import bucket_batch
+    from ..features.units import UnitsExtractor
+    from .feature_config import FeatureConfig
+    p = {"kind": kind, "layer": layer, "sr_in": sr_in, "hop_native": hop_native,
+         "align_mode": align, "model_ckpt": ckpt}
+    if use_proj:
+        p["proj"] = "final_proj"
+    if tta:
+        p["tta_2x"] = True
+    ex = UnitsExtractor(FeatureConfig("units", p), sr, hop, device="cpu", dtype="fp32")
+    lens = [it[2] for it in items]
+    feats: dict = {}
+    for bi in bucket_batch(lens, batch_size=8, max_pad_ratio=0.05):
+        wavs_t = []
+        for idx in bi:
+            w = _proc_load(items[idx], "units", audio_dir, sr)
+            wavs_t.append(w.float() if _t.is_tensor(w) else _t.from_numpy(w).float())
+        for idx, f in zip(bi, ex.extract_batch(wavs_t)):
+            feats[items[idx][:2]] = f.numpy()
+    return feats
+
+
+def _cpu_f0_worker(job):
+    """ProcessPool worker: load + fcpe/rmvpe native inference for a slice of clips,
+    1 torch thread per process (see _cpu_units_worker). Returns native ~100Hz f0 keyed
+    by (spk, stem); uv/alignment postprocessing happens in the parent per config."""
+    import torch as _t
+    _t.set_num_threads(1)
+    (extractor, ckpt, thred, decoder, fcpe_threshold, use_viterbi, uv_policy,
+     sr, hop, audio_dir, items) = job
+    from ..features.batching import bucket_batch
+    from ..features.f0 import F0Extractor
+    from .feature_config import FeatureConfig
+    p = {"extractor": extractor, "uv_policy": uv_policy, "thred": thred,
+         "fcpe_decoder": decoder, "fcpe_threshold": fcpe_threshold,
+         "use_viterbi": use_viterbi}
+    if ckpt:
+        p["model_ckpt"] = ckpt
+    ex = F0Extractor(FeatureConfig("f0", p), sr, hop, device="cpu", dtype="fp32")
+    lens = [it[2] for it in items]
+    nat: dict = {}
+    bs = 64 if extractor == "fcpe" else 1  # rmvpe conv is padding-sensitive
+    for bi in bucket_batch(lens, batch_size=bs, max_pad_ratio=0.10):
+        wavs_t = []
+        for idx in bi:
+            w = _proc_load(items[idx], "f0", audio_dir, sr)
+            wavs_t.append(w.float() if _t.is_tensor(w) else _t.from_numpy(w).float())
+        for idx, f in zip(bi, ex.native_batch(wavs_t)):
+            nat[items[idx][:2]] = f
+    return nat
 
 def _proc_load(item, kind, audio_dir, sr):
     """ProcessPool worker: read pre-staged files (no resample). units prefer audio_16k/

@@ -37,6 +37,22 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
     # 实测 rvc dgrad 290→111ms (62%↓)，总步 712→626ms；代价是首次 forward 慢，形状固定后都走最优算法
     _t.backends.cudnn.benchmark = True
 
+    # Phase-CPU: training on CPU is one big process — OMP threads must cover the physical
+    # cores but the DataLoader workers must NOT each spawn their own full-size OMP pool
+    # (measured catastrophic fork/join on Xeon 6248). Workers run with 1 torch thread;
+    # the main process keeps the default (physical cores). num_workers=0 avoids the issue
+    # entirely and is the CPU default when the user doesn't override.
+    _on_cpu = device == "cpu" or (device is None and not _t.cuda.is_available())
+    if _on_cpu:
+        import os as _os
+        if _os.environ.get("USVC_CPU_THREADS"):
+            try:
+                _t.set_num_threads(int(_os.environ["USVC_CPU_THREADS"]))
+            except ValueError:
+                pass
+        if cfg.num_workers is None or cfg.num_workers > 0 and not _os.environ.get("USVC_TRAIN_WORKERS"):
+            cfg.num_workers = int(_os.environ.get("USVC_TRAIN_WORKERS", "0"))
+
     from ..backends import get_backend
     from ..data.meta import load_meta
     backend = get_backend(cfg.backend)()

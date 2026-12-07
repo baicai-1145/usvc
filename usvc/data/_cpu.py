@@ -1,0 +1,133 @@
+"""纯 CPU 预处理线程预算与 GIL 纪律(Phase-CPU R1)。
+
+背景(实测,400 clips / 0.56 音频小时, Xeon Gold 6248 6c12t AVX-512):
+
+- 旧 CPU 路径把所有 feature 交给 ``ThreadPoolExecutor(max_workers=4)`` 并行加载 +
+  主线程做模型 forward。soundfile 在 C 循环里释放 GIL,但 **torch 的每一层卷积/
+  注意力都会先释放、再重新抢 GIL 回主线程**——于是 4 个 loader 线程和主线程对
+  GIL 反复抢占,模型 forward 被拖慢;同时 torch intra-op 线程数 = 6,而
+  进程里跑着 5 个活跃 python 线程,OpenMP 池被超额订阅。
+  实测结果:units(contentvec) 203.6s / f0(fcpe) 132s,合起来占 690s 的 77%。
+
+- 修复:模型 forward 全程在**一把进程级锁**里跑(torch 内部线程池满血、
+  没有 GIL 抢答),文件 I/O(读 wav / torch.save)与 numpy 索引留在锁外,
+  仍由 loader 线程重叠。torch intra-op 线程数按"活跃 python 线程数"降到
+  物理核数,避免 OMP 超额订阅。
+
+设计红线:只用环境变量 + torch API,零 torch.compile,Windows 纯 CPU 兼容。
+"""
+from __future__ import annotations
+
+import contextlib
+import os
+import threading
+
+__all__ = [
+    "is_cuda_device",
+    "cuda_available",
+    "extractor_device",
+    "cpu_inference_lock",
+    "cpu_thread_budget",
+    "cpu_inference_mode",
+    "cl_readonly_ok",
+]
+
+# 进程级推理锁:CPU 上的模型 forward 串行(见模块 docstring)。
+_CPU_LOCK = threading.RLock()
+
+
+def is_cuda_device(device) -> bool:
+    """device 字符串/对象是否落在 CUDA 上(``cuda`` / ``cuda:0`` / cuda device)。"""
+    if device is None:
+        return False
+    return str(device).split(":", 1)[0] == "cuda"
+
+
+def cuda_available() -> bool:
+    """torch 是否真的能用 CUDA(``CUDA_VISIBLE_DEVICES=""`` 时恒为 False)。"""
+    try:
+        import torch
+
+        return bool(torch.cuda.is_available())
+    except Exception:
+        return False
+
+
+@contextlib.contextmanager
+def cpu_inference_lock(device):
+    """CPU 上串行化模型 forward;CUDA 上是零成本的 nullcontext(GPU 路径逐字节不变)。"""
+    if is_cuda_device(device):
+        yield
+        return
+    with _CPU_LOCK:
+        yield
+
+
+def cpu_thread_budget(active_python_threads: int = 1) -> int:
+    """给 CPU 工作进程算一个不超额订阅的 torch intra-op 线程数。
+
+    规则:``物理核数 // 活跃 python 线程数``(至少 1),不超过 6 个上限。
+    ``OMP_NUM_THREADS`` / ``USVC_CPU_THREADS`` 显式设置时优先(用户可覆盖)。
+    """
+    env = os.environ.get("USVC_CPU_THREADS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    env = os.environ.get("OMP_NUM_THREADS")
+    if env:
+        try:
+            return max(1, int(env))
+        except ValueError:
+            pass
+    phys = _physical_cores()
+    return max(1, min(phys // max(1, int(active_python_threads)), 6))
+
+
+def _physical_cores() -> int:
+    try:
+        import torch
+
+        return int(torch.get_num_threads())  # 已由 torch 按物理核数初始化
+    except Exception:
+        return os.cpu_count() or 1
+
+
+def extractor_device(extractor, default="cpu"):
+    """取 extractor 的 device。各 extractor 字段名不统一:RMS/F0/Units 用 ``device``,
+    Mel/Spec 用 ``_device``(老接口)。缺失时回退 ``default``。"""
+    d = getattr(extractor, "device", None)
+    if d is None:
+        d = getattr(extractor, "_device", None)
+    return default if d is None else d
+
+
+@contextlib.contextmanager
+def cpu_inference_mode(extractor):
+    """extractor 跑在 CPU 上时套 ``torch.inference_mode``。
+
+    理由:推理期把 autograd 元数据整体关掉,卷积/矩阵乘走更短的 dispatch。
+    CUDA 上不切——为了**逐字节保持 GPU 路径**。
+
+    ``inference_mode`` 产出的 tensor 是 inference tensor,不能参与 autograd;
+    写盘前 ``_dump`` 会 ``.clone()``,所以安全。
+    """
+    import torch
+
+    if is_cuda_device(extractor_device(extractor)):
+        yield
+        return
+    with torch.inference_mode():
+        yield
+
+
+def cl_readonly_ok() -> bool:
+    """channels_last 只读推理开关(``USVC_CPU_NO_CL=1`` 可关,便于 A/B)。
+
+    纯 CPU 上 channels_last(NHWC) 让 oneDNN 走 ``conv2d`` 的 NHWC 快路径,
+    实测 conv1d 19.45ms -> 13.77ms(1.41x)。仅推理(冻结权重)安全:训练时
+    权重更新与 NHWC 无关,但 CL 输入布局会让 autograd 多插 transpose,故只在
+    推理路径启用。
+    """
+    return os.environ.get("USVC_CPU_NO_CL", "") == ""
