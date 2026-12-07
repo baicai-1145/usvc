@@ -15,6 +15,7 @@ __all__ = [
     "PolyphaseConvTranspose1d",
     "FastDepthwiseConv1d",
     "fused_add_dwconv1d",
+    "fused_add_gated_act",
     "fused_instancenorm_gelu_fp16",
     "fast_conv1d_with_vjp",
     "fused_resblock_pair_fp16",
@@ -679,6 +680,51 @@ def fused_add_dwconv1d(
         threadgroup=(64, tg_y, 1),
         output_shapes=[x.shape],
         output_dtypes=[x.dtype],
+    )[0]
+
+
+# ---------------------------------------------------------------------------
+# Fused WaveNet Gated Activation: sigmoid(a[:C]+b[:C]) * tanh(a[C:]+b[C:])
+# ---------------------------------------------------------------------------
+
+_SRC_ADD_GATED_ACT = """
+uint idx = thread_position_in_grid.x;
+uint total = (uint)(a_shape[0] * a_shape[1] * C);
+if (idx >= total) return;
+uint c = idx % C;
+uint bt = idx / C;
+size_t base = (size_t)bt * (2 * C);
+float g = (float)a[base + c] + (float)b[base + c];
+float f = (float)a[base + C + c] + (float)b[base + C + c];
+float sig = 1.0f / (1.0f + exp(-clamp(g, -20.0f, 20.0f)));
+float th = tanh(clamp(f, -15.0f, 15.0f));
+out[idx] = (T)(sig * th);
+"""
+
+_K_ADD_GATED_ACT = None
+
+
+def fused_add_gated_act(a: mx.array, b: mx.array) -> mx.array:
+    """Fused sigmoid(a[..., :C] + b[..., :C]) * tanh(a[..., C:] + b[..., C:]) for WaveNet."""
+    global _K_ADD_GATED_ACT
+    if _K_ADD_GATED_ACT is None:
+        _K_ADD_GATED_ACT = mx.fast.metal_kernel(
+            name="usvc_fused_add_gated_act",
+            input_names=["a", "b"],
+            output_names=["out"],
+            source=_SRC_ADD_GATED_ACT,
+            compile_options={"math_mode": "fast"},
+        )
+    B, T, C2 = a.shape
+    C = C2 // 2
+    total = B * T * C
+    return _K_ADD_GATED_ACT(
+        inputs=[a, b],
+        template=[("T", a.dtype), ("C", C)],
+        grid=(((total + 255) // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, T, C)],
+        output_dtypes=[a.dtype],
     )[0]
 
 
