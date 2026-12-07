@@ -109,9 +109,10 @@ class PreprocessEngine:
                     self._f0_group(g, cache16k, device=device, dtype=dtype)
                 continue
             if kind == "units" and len(fcs) > 1 and not device.startswith("cuda"):
-                # CPU: batch ALL units configs jointly — the bucketed batches are identical
-                # across configs, so running them in one pass lets each batch's conv warm-up
-                # amortize once instead of per-config. Falls back gracefully per-config.
+                # Phase CPU-v3 R2: one contentvec pass serves BOTH the plain and the tta2x
+                # config (tta2x's "orig" stream == plain hidden), cutting 3 passes to 2.
+                if self._units_group(fcs, cache16k, device=device, dtype=dtype):
+                    continue
                 for fc in tqdm(fcs, desc=f"feature:{kind}"):
                     self._run_one(fc, cache16k, device=device, batch_size=batch_size, dtype=dtype)
                 continue
@@ -390,6 +391,81 @@ class PreprocessEngine:
                     done += 1; pbar.update(1)
         return done
 
+    def _units_group(self, fcs, cache16k, *, device, dtype="fp32"):
+        """Joint plain+tta2x units extraction (one model pass, two configs). Returns True
+        when it handled the group, False to let the caller fall back per-config."""
+        import os
+        plain = next((fc for fc in fcs if fc.params.get("kind") == "contentvec"), None)
+        tta = next((fc for fc in fcs if fc.params.get("tta_2x")), None)
+        if plain is None and tta is None:
+            return False
+        # only group when both configs share the same encoder checkpoint/layer
+        if plain is not None and tta is not None:
+            pk = (plain.params.get("model_ckpt"), plain.params.get("layer"))
+            tk = (tta.params.get("model_ckpt"), tta.params.get("layer"))
+            if pk != tk:
+                return False
+        sr, hop = self.meta.sr, self.meta.hop
+        targets = {}
+        need = []
+        for fc in fcs:
+            root = self.dataset_dir / fc.path_tag
+            root.mkdir(parents=True, exist_ok=True)
+            pend, cnt = [], 0
+            for a in self.meta.audios:
+                if (root / a.speaker / (Path(a.file_name).stem + ".pt")).is_file():
+                    cnt += 1
+                else:
+                    pend.append((a.speaker, a.file_name, a.audio_samples))
+            targets[fc.hash()] = {"fc": fc, "root": root, "pending": pend, "count": cnt}
+            need.extend(pend)
+        if not targets:
+            return False
+        if not need:
+            for t in targets.values():
+                self.meta.register(t["fc"], t["count"])
+            return True
+        clips = list({(c[0], c[1]): c for c in need}.values())
+        procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(clips) // 24))
+        if procs < 2:
+            return False
+        order = sorted(range(len(clips)), key=lambda i: clips[i][2])
+        chunks = []
+        for k in range(procs):
+            idxs = order[k::procs]
+            idxs.sort()
+            if idxs:
+                chunks.append([clips[i] for i in idxs])
+        pparams = dict(plain.params) if plain is not None else None
+        tparams = dict(tta.params) if tta is not None else None
+        jobs = [(pparams, tparams, sr, hop, str(self.audio_dir), chunk, True, tta is not None)
+                for chunk in chunks]
+        got = {"plain": {}, "tta": {}}
+        try:
+            with ProcessPoolExecutor(max_workers=procs) as pool, \
+                    tqdm(total=len(clips), desc=f"units-group (proc{procs})", leave=False) as pbar:
+                for res in pool.map(_cpu_units_group_worker, jobs):
+                    for key in got:
+                        got[key].update(res.get(key, {}))
+                    pbar.update(sum(len(v) for v in res.values()) // max(1, len(res)))
+        except Exception as e:
+            print(f"[preprocess] units-group failed ({type(e).__name__}: {str(e)[:160]}); per-config fallback")
+            return False
+        slot = {"plain": plain, "tta": tta}
+        for name, fc in (("plain", plain), ("tta", tta)):
+            if fc is None:
+                continue
+            t = targets[fc.hash()]
+            arrs = got[name]
+            for spk, fn, _s in t["pending"]:
+                arr = arrs.get((spk, fn))
+                if arr is None:
+                    continue
+                _dump(t["root"], spk, fn, torch.from_numpy(arr))
+                t["count"] += 1
+            self.meta.register(fc, t["count"])
+        return True
+
     def _units_cpu_processes(self, fc, extractor, pending, out_root, sr):
         """ProcessPool fan-out for CPU units extraction: length-sorted contiguous chunks,
         one torch thread per worker. Returns clips written, or None to fall back."""
@@ -530,6 +606,47 @@ def _cpu_f0_worker(job):
         for idx, f in zip(bi, ex.native_batch(wavs_t)):
             nat[items[idx][:2]] = f
     return nat
+
+def _cpu_units_group_worker(job):
+    """ProcessPool worker: ONE contentvec pass producing BOTH units configs' features.
+
+    ``contentvec_tta2x``'s "orig" stream is the plain ``contentvec`` hidden state, so a
+    joint pass (orig + shifted) replaces three forward passes with two (-33% units time).
+    Returns {config_key: {clip: np.array}} for every requested config key.
+    """
+    import torch as _t
+    _t.set_num_threads(1)
+    (plain_params, tta_params, sr, hop, audio_dir, items, want_plain, want_tta) = job
+    from ..features.batching import bucket_batch
+    from ..features.units import extract_units_group, UnitsExtractor
+    from .feature_config import FeatureConfig
+
+    def build(params):
+        if params is None:
+            return None
+        p = dict(params)
+        p.pop("kind", None)
+        return UnitsExtractor(FeatureConfig("units", {**{"kind": params["kind"]}, **p}),
+                              sr, hop, device="cpu", dtype="fp32")
+
+    plain_ex = build(plain_params) if want_plain else None
+    tta_ex = build(tta_params) if want_tta else None
+    lens = [it[2] for it in items]
+    out: dict = {}
+    for bi in bucket_batch(lens, batch_size=8, max_pad_ratio=0.05):
+        wavs = []
+        for idx in bi:
+            w = _proc_load(items[idx], "units", audio_dir, sr)
+            wavs.append(w.float() if _t.is_tensor(w) else _t.from_numpy(w).float())
+        plain, tta = extract_units_group(plain_ex, tta_ex, wavs)
+        for j, idx in enumerate(bi):
+            key = items[idx][:2]
+            if plain is not None:
+                out.setdefault("plain", {})[key] = plain[j].numpy()
+            if tta is not None:
+                out.setdefault("tta", {})[key] = tta[j].numpy()
+    return out
+
 
 def _proc_load(item, kind, audio_dir, sr):
     """ProcessPool worker: read pre-staged files (no resample). units prefer audio_16k/

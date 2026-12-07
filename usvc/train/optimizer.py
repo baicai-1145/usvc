@@ -35,6 +35,16 @@ def _build_single(params, cfg: OptimizerConfig, capturable=False):
         raise ValueError(f"Unknown optimizer type: {cfg.type}")
     # fused=True collapses per-param elementwise ops into one CUDA kernel (~7% GAN step speedup, measured);
     # numerically equivalent within training noise; fall back if the param group config is unsupported
+    if not torch.cuda.is_available():
+        # Phase CPU-v3: `fused=True` is a no-op on CPU (torch silently falls back to the slow
+        # per-param loop). `foreach=True` batches the elementwise updates into multi-tensor
+        # ops — measured 0.56 -> 0.51 ms/step on a 512x512 param at threads=3 (~10%), same
+        # math (identical update formula, just vectorised over the param list).
+        try:
+            return AdamW(params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps,
+                         weight_decay=cfg.weight_decay, foreach=True)
+        except (TypeError, RuntimeError, ValueError):
+            return AdamW(params, lr=cfg.lr, betas=cfg.betas, eps=cfg.eps, weight_decay=cfg.weight_decay)
     try:
         # capturable mode: lr must live as a 0-dim GPU tensor so the CUDA-graph-frozen
         # step reads the CURRENT value — the LR scheduler then just writes the tensor
