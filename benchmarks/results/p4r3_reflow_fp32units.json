@@ -1,0 +1,95 @@
+{
+ "dataset": ".tmp/phase1/p8k10",
+ "steps": 100,
+ "wall_s": 15.331737256987253,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss": 1.4731121063232422,
+    "train/reflow_loss": 1.4731121063232422
+   },
+   {
+    "step": 10,
+    "train/loss": 1.2940871715545654,
+    "train/reflow_loss": 1.2940871715545654
+   },
+   {
+    "step": 20,
+    "train/loss": 1.4850037097930908,
+    "train/reflow_loss": 1.4850037097930908
+   },
+   {
+    "step": 30,
+    "train/loss": 1.459505319595337,
+    "train/reflow_loss": 1.459505319595337
+   },
+   {
+    "step": 40,
+    "train/loss": 1.4907448291778564,
+    "train/reflow_loss": 1.4907448291778564
+   },
+   {
+    "step": 50,
+    "train/loss": 1.4083360433578491,
+    "train/reflow_loss": 1.4083360433578491
+   },
+   {
+    "step": 60,
+    "train/loss": 1.3665618896484375,
+    "train/reflow_loss": 1.3665618896484375
+   },
+   {
+    "step": 70,
+    "train/loss": 1.4116674661636353,
+    "train/reflow_loss": 1.4116674661636353
+   },
+   {
+    "step": 80,
+    "train/loss": 1.4062492847442627,
+    "train/reflow_loss": 1.4062492847442627
+   },
+   {
+    "step": 90,
+    "train/loss": 1.3759820461273193,
+    "train/reflow_loss": 1.3759820461273193
+   }
+  ]
+ }
+}
