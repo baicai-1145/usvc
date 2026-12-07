@@ -448,8 +448,32 @@ class InferenceEngine:
             units = apply_cluster(centers.to(self.device), units, ratio=cluster_ratio)
         return units
 
+    def _tune_cpu_threads(self, input_wav):
+        """Pick the OMP thread count from the input length (Phase CPU-v3 R4).
+
+        Measured on sovits, 10 s audio: t1 10208 ms, t2 5567, t3 4485, **t4 4014**, t5 4657
+        — oneDNN's fork-join cost is amortised only when each conv is big enough, and conv
+        size scales with audio length. On 2 s clips the crossover is at t2 (t1 already loses
+        badly there). So the right setting is a function of length, not a constant:
+            threads = clamp(mel_frames // 200, 2, 4)
+        An explicit USVC_CPU_THREADS / OMP_NUM_THREADS still wins (user override).
+        """
+        if str(self.device) != "cpu":
+            return
+        if _os2.environ.get("USVC_CPU_THREADS") or _os2.environ.get("OMP_NUM_THREADS"):
+            return
+        try:
+            import soundfile as sf
+            frames = int(sf.info(str(input_wav)).frames / max(1, self.hop))
+        except Exception:
+            return
+        n = max(2, min(4, frames // 200))
+        if torch.get_num_threads() != n:
+            torch.set_num_threads(n)
+
     @torch.no_grad()
     def convert(self, input_wav, spk=0, trans=0, **kwargs):
+        self._tune_cpu_threads(input_wav)
         if self.device == "cpu" and not _os2.environ.get("USVC_CPU_NO_INFER_MODE"):
             # inference_mode skips autograd metadata creation entirely (shorter dispatch,
             # measurable on CPU where op count is high); numerically identical to no_grad.
