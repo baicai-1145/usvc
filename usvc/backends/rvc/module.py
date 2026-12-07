@@ -85,6 +85,9 @@ class RVCModule(BaseGANModule):
                     fr.append([f[:B] for f in fmap]); fg.append([f[B:] for f in fmap])
                 return rs, gs, fr, fg
             _MPD.forward = _batched_forward
+        if opts.get("channels_last_gen", False):
+            self.generator.dec._use_cl_train = True   # Phase-4-R5: RVC NSF decoder NHWC 直通
+
         self.c_mel, self.c_kl = opts.get("c_mel", 45.0), opts.get("c_kl", 1.0)
         # RVC mel_processing：clip_val=2e-6, eps=2e-7（与 so-vits 1e-5/1e-6 不同）
         self._mel_args = (

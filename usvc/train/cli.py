@@ -58,8 +58,24 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
         return ds
 
     train_ds, val_ds = _ds(cfg.dataset_dir, "train"), _ds(cfg.val_dir or cfg.dataset_dir, "val")
-    train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
-                          persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
+    # Phase-4-R5: offset-locality bucketing. The pack container makes each item's
+    # two blocks land at unrelated offsets; plain shuffle turned a 48-item batch
+    # into 48 random seeks (disk I/O dominated the dataloader: 172ms/batch).
+    # Shuffle-then-sort-windows (TF-Data "shuffle buffer" style) keeps global
+    # epoch-level randomness while coalescing reads — measured 172 -> 102 ms/batch.
+    _use_bucket = bool((cfg.backend_opts or {}).get("bucket_sampler", True)) and cfg.num_workers > 0
+    if _use_bucket:
+        from .sampler import OffsetBucketSampler, offsets_for_dataset
+        _offs = offsets_for_dataset(train_ds)
+        if len(set(_offs)) > 1:  # pack-backed and offsets meaningful
+            _samp = OffsetBucketSampler(_offs, window=max(cfg.batch_size, 48), seed=cfg.seed if hasattr(cfg, "seed") else 0)
+            train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, sampler=_samp, num_workers=cfg.num_workers,
+                                  persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
+        else:
+            _use_bucket = False
+    if not _use_bucket:
+        train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
+                              persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
     val_dl = DataLoader(val_ds, batch_size=max(1, cfg.batch_size // 4), shuffle=False, num_workers=cfg.num_workers,
                         persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, pin_memory=True)
 
