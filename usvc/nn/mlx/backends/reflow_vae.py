@@ -325,7 +325,7 @@ class ReflowVAEModel(Unit2Wav_VAE):
                      frame_len=None):
         mel = self(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift,
                    gt_spec=gt_spec, infer=False)
-        return mel, {"reflow_loss": float(mel.item())}
+        return mel, {"reflow_loss": mel}
 
     def sample(self, units, f0, volume, spk_id, aug_shift=None, frame_len=None,
                infer_step=10, method="euler", t_start=None, use_tqdm=False):

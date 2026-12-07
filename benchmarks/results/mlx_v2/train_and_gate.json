@@ -1,0 +1,104 @@
+{
+  "quality_gate": {
+    "vocoder": {
+      "mel_l2_pct": 0.168,
+      "nan": false,
+      "pass": true
+    },
+    "sovits": {
+      "mel_l2_pct": 0.007,
+      "nan": false,
+      "pass": true
+    },
+    "rvc": {
+      "mel_l2_pct": 0.014,
+      "nan": false,
+      "pass": true
+    }
+  },
+  "train": {
+    "reflow_vae": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 213.42,
+        "x_rt": 111.41,
+        "loss_start": 1.9308,
+        "loss_end": 0.7053,
+        "nan": false
+      },
+      "opt_bf16_compile_b16": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 174.36,
+        "x_rt": 136.37,
+        "loss_start": 1.8897,
+        "loss_end": 0.8604,
+        "nan": false
+      },
+      "opt_bf16_compile_b32": {
+        "bs": 32,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 404.51,
+        "x_rt": 117.56,
+        "loss_start": 1.431,
+        "loss_end": 1.0021,
+        "nan": false
+      }
+    },
+    "reflow_shallow": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 271.63,
+        "x_rt": 87.53,
+        "loss_start": 1.1863,
+        "loss_end": 0.3772,
+        "nan": false
+      },
+      "opt_bf16_compile_b32": {
+        "bs": 32,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 583.75,
+        "x_rt": 81.46,
+        "loss_start": 1.2098,
+        "loss_end": 0.285,
+        "nan": false
+      }
+    },
+    "rift_dit": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 535.35,
+        "x_rt": 44.41,
+        "loss_start": 37.3304,
+        "loss_end": 5.7495,
+        "nan": false
+      },
+      "opt_bf16_compile_b16": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 489.25,
+        "x_rt": 48.6,
+        "loss_start": 35.7433,
+        "loss_end": 4.6232,
+        "nan": false
+      }
+    }
+  }
+}
