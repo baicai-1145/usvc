@@ -61,7 +61,9 @@ backend_opts:
   use_automatic_f0_prediction: true  # [可调] 是否启用 f0 预测头 (lf0 loss)
 
   # 训练加速（task-3, 不改训练数学语义）：
-  cuda_graph_step: true              # [可调] 全步 CUDA graph 捕获重放 (1.3-2.5x step 时间下降,
+  cuda_graph_step: true              # [可调] Phase-4-R8: GAN 全步 CUDA graph (bf16 免 GradScaler +
+                                     #   双优化器 step 记账归一化 + tensor-lr scheduler)
+                                     #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                      #   G fwd1次+D fwd/bwd/step+G fwd/bwd/step 单图冻结内核序列,
                                      #   捕获失败自动回退 eager; 配 lr scheduler 时自动禁用)
   fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:

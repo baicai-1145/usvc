@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R7 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R8 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -145,3 +145,39 @@ HiFiGAN decoder 的 up+resblock 链与反向是固有成本，非布局税）。
    需针对 decoder 实际形状重测并做形状路由白名单）
 2. GAN 整步 CUDA Graph（G/D 双优化器 + 多判别器，需 GradScaler-free bf16 + 双 step 记账）
 3. rift_dit/ddsp6 残余 capture 障碍（ddsp6 需实数矩阵 NSF）
+
+## 10. R8 本轮结果
+
+### Target 1 ✅ GAN 生产级全步 CUDA Graph 打通（默认开启）
+复用 R6/R7 流系方案到 GAN 双优化器路径，解决三个 GAN 特有问题:
+1. **frozen-lr 互斥解除**: G/D 优化器改 capturable AdamW（tensor lr），scheduler 原地写入
+2. **GAN manual 模式步记账**: grapher 内部两次 LightningOptimizer.step() 各触发一次
+   before/after hook（+2/batch）+ capture warmup 额外累加 → max_steps 严重失真
+   （实测 20 步预算只跑 7 步）。修复: `_mark_graph_step()` 把计数**归一化为 batch 数**
+   （`prog.total.completed = self._graph_batches_done`）→ **20/20、100/100 精确匹配**
+3. **bf16 免 GradScaler**: 与流系一致
+
+| 后端 | eager 基线 | R8 graph | 提速 | 300/100-step 门控 |
+|---|---|---|---|---|
+| **sovits** | 475 ms/step | **165.9 ms** | **2.86x** | 100/100 精确, 零 NaN |
+| **rvc** | 269 ms/step | **201.6 ms** | **1.33x** | 100/100 精确, 零 NaN |
+sovits 100-step wall 43.46s; rvc 47.95s。configs 默认 `cuda_graph_step: true`。
+
+### Target 2 ⚠️ 诚实负结果：decoder Triton 白名单无净收益
+R1 铁律复测（真实 decoder stage 形状, bf16 fwd+bwd）:
+| stage | nchw | CL-train | 比值 |
+|---|---|---|---|
+| C256 K3/K7/K11 T344 | 1.06/1.22/1.18 | 1.03/0.92/1.06 | 1.03x/**1.32x**/1.11x |
+| C128 K3/K7/K11 T172 | 1.01/1.13/1.01 | 1.06/1.12/1.02 | 0.96x/1.01x/0.99x |
+| C64 K3/K7/K11 T86 | 1.33/1.20/1.19 | 0.88/1.23/1.07 | **1.51x**/0.97x/1.10x |
+| C32 K3/K7/K11 T43 | 1.06/1.95/1.12 | 1.02/1.30/1.36 | 1.04x/**1.50x**/0.82x |
+**关键:** 全部 stage **已经在 CL-train 路径上运行**（R4/R5 已启用 channels_last_gen），
+这些微差异（±20%）已被吸收；单 stage 绝对值仅 ~1ms，白名单路由的复杂度不抵收益。
+Triton fused ResBlock 在 R1 已实测 0.90-1.26x 混合，结论不变：**不启用**。
+
+## 11. R9 靶点（基于 R8 实测）
+1. **GAN graph 再压榨**: 165.9ms 中 fwd+bwd 为主体，可评估 decoder CL-train 白名单
+   精细路由（收益 <1ms/stage，ROI 低）；更高 ROI 是**生成器 fwd 92ms 中的
+   `rand_slice_segments` + NSF m_source 链**
+2. rift_dit / ddsp6 残余 capture 障碍（ddsp6 需实数矩阵 NSF — R1 已验证路径）
+3. 推理端 vocoder_fused fp16acc 评估（本轮未展开）
