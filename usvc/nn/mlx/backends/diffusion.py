@@ -13,7 +13,7 @@ import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
 
-from .._fast_conv import FastDepthwiseConv1d
+from .._fast_conv import FastDepthwiseConv1d, fused_add_dwconv1d
 from .._ops import denorm_spec as _denorm_spec, norm_spec as _norm_spec
 
 __all__ = [
@@ -84,9 +84,19 @@ class ConvNeXtBlock(nn.Module):
     def __call__(self, x, condition, diffusion_step, cond_proj=None):
         residual = x
         c = cond_proj if cond_proj is not None else self.condition_projection(condition)
-        x = x + self.diffusion_step_projection(diffusion_step) + c
-        x = self.dwconv(x)
-        x = self.norm(x)
+        # diffusion_step is [B, 1, dim]: linear matmul avoids k=1 Conv1d dispatch overhead
+        dw = self.diffusion_step_projection.weight[:, 0, :]
+        step_p = diffusion_step @ dw.T + self.diffusion_step_projection.bias
+        if (
+            not self.training
+            and x.dtype == self.dwconv.weight.dtype
+            and c.dtype == x.dtype
+            and step_p.dtype == x.dtype
+        ):
+            x = fused_add_dwconv1d(x, c, step_p, self.dwconv.weight, self.dwconv.bias, self.dwconv.dilation)
+        else:
+            x = self.dwconv(x + step_p + c)
+        x = mx.fast.layer_norm(x, self.norm.weight, self.norm.bias, 1e-6)
         x = self.pwconv1(x)
         x = self.act(x)
         x = self.pwconv2(x)
