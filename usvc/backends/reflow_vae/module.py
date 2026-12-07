@@ -35,7 +35,7 @@ class ReflowVAEModule(BaseSVCModule):
             back_bone=opts.get("back_bone", "lynxnet"),
             use_attention=opts.get("use_attention", True),
             t_start=opts.get("t_start", 0.0),
-            infer_cuda_graph=opts.get("infer_cuda_graph", False),
+            infer_cuda_graph=opts.get("infer_cuda_graph", True),
             infer_solver=opts.get("infer_solver", "euler"),
         )
         if opts.get("triton_dwconv", False):
@@ -43,7 +43,18 @@ class ReflowVAEModule(BaseSVCModule):
                 if hasattr(layer, "_use_triton_dwconv"):
                     layer._use_triton_dwconv = True
 
+    def _fill_online(self, batch):
+        # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch
+        # when the pack no longer stores them (interior frames bit-match the
+        # offline extractors; quality gated by the loss-curve comparison).
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        mel={"n_fft": 2048, "win_length": 2048, "n_mels": 128, "fmin": 40.0, "fmax": 16000.0} if batch.mel is None else None,
+                        rms_win=2048, channels_first=False)
+
     def forward_loss(self, batch: SVCBatch):
+        self._fill_online(batch)
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)
         loss, sub = self.model(
             units, f0, volume, spk_id, gt_spec, aug_shift=aug_shift,
@@ -52,6 +63,7 @@ class ReflowVAEModule(BaseSVCModule):
         return loss, sub
 
     def sample(self, batch: SVCBatch, steps: int | None = None):
+        self._fill_online(batch)
         units, f0, volume, spk_id, _, aug_shift = self._unpack(batch)
         with torch.no_grad():
             return self.model.sample(

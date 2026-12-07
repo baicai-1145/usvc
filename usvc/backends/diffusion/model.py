@@ -110,7 +110,11 @@ class ConvNext(nn.Module):  # ConvNeXt denoiser；输入/输出 [B,M,T]（支持
         x = F.gelu(self.input_projection(spec))
         # diffusion_step 为 long；embedding 固定 f32 计算 → 显式 cast 到 x.dtype，
         # 让后续 Linear 保持 half/bf16 推理 dtype
-        ds = self.diffusion_embedding(diffusion_step.to(x.dtype)).unsqueeze(-1)
+        # Phase-4-R6: dtype cast on the timestep must not happen inside a captured
+        # graph (int64->bf16 on a CPU-resident tensor is an unpinned host->device
+        # copy). Cast the module's embedding input instead, which stays device-local.
+        ts = diffusion_step if diffusion_step.device == x.device else diffusion_step.to(x.device)
+        ds = self.diffusion_embedding(ts.to(x.dtype)).unsqueeze(-1)
         cond = self.conditioner_projection(cond)
         for l in self.residual_layers:
             if self.training and self.gradient_checkpointing:
@@ -235,11 +239,84 @@ class GaussianDiffusion(nn.Module):  # DDPM 采样核心（训练 loss 在 DDPMO
     @torch.no_grad()
     def sample(self, condition, gt_spec=None, infer_speedup=10, method="ddim",
                k_step=None, use_tqdm=False, steps=None):
+        # Phase-4-R10: the DDIM/PLMS sampler is a fixed-length loop whose per-step work
+        # is one denoiser forward. Capturing it once turns `steps` python dispatches
+        # into a single graph replay. Only the pure-noise start (gt_spec is None) is
+        # capturable, since a caller-supplied x_start would change the captured consts.
+        if (getattr(self, "infer_cuda_graph", False) and gt_spec is None and not use_tqdm
+                and method in ("ddim", "plms") and condition.is_cuda):
+            cached = self._graph_sample(condition, infer_speedup=infer_speedup,
+                                        method=method, steps=steps)
+            if cached is not None:
+                return cached
+        return self._sample_eager(condition, gt_spec=gt_spec, infer_speedup=infer_speedup,
+                                  method=method, k_step=k_step, use_tqdm=use_tqdm, steps=steps)
+
+    @torch.no_grad()
+    def _graph_sample(self, condition, infer_speedup=10, method="ddim", steps=None):
+        """Capture the whole sampling loop for one (batch, length, method, steps)
+        signature; replay on repeat. Returns None when this call cannot be graphed."""
+        key = (condition.shape, condition.dtype, str(method), int(infer_speedup),
+               None if steps is None else int(steps), condition.device)
+        cache = getattr(self, "_sample_graphs", None)
+        if cache is None:
+            cache = self._sample_graphs = {}
+        hit = cache.get(key)
+        if hit is not None:
+            hit["cond_static"].copy_(condition, non_blocking=True)
+            # Re-randomise the initial latent so replays are not frozen to one fixed
+            # noise draw (eager resamples every call). The graph reads this buffer.
+            if hit.get("x_static") is not None:
+                hit["x_static"].normal_()
+            hit["graph"].replay()
+            return hit["out"].clone()
+        try:
+            cond_static = torch.empty_like(condition)
+            cond_static.copy_(condition)
+            b = condition.shape[0]
+            cond_t = condition.transpose(1, 2)
+            x_static = torch.randn((b, 1, self.out_dims, cond_t.shape[2]),
+                                   device=condition.device, dtype=condition.dtype)
+            self._x_scratch = x_static
+            side = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
+                out = self._sample_eager(cond_static, gt_spec=None, infer_speedup=infer_speedup,
+                                         method=method, k_step=None, use_tqdm=False, steps=steps)
+            side.synchronize()
+            g = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(g, stream=side):
+                out = self._sample_eager(cond_static, gt_spec=None, infer_speedup=infer_speedup,
+                                         method=method, k_step=None, use_tqdm=False, steps=steps)
+            torch.cuda.current_stream().wait_stream(side)
+            torch.cuda.synchronize()
+            cache[key] = {"graph": g, "cond_static": cond_static, "out": out,
+                          "x_static": x_static}
+            self._x_scratch = None
+            return out.clone()
+        except Exception as e:
+            import os, traceback
+            print(f"[diffusion] sample graph capture failed ({type(e).__name__}: {str(e)[:200]}); eager path)")
+            if os.environ.get("CG_TB"):
+                traceback.print_exc()
+            return None
+
+    _x_scratch = None
+
+    @torch.no_grad()
+    def _sample_eager(self, condition, gt_spec=None, infer_speedup=10, method="ddim",
+                      k_step=None, use_tqdm=False, steps=None):
         cond = condition.transpose(1, 2)  # [B,T,C] -> [B,C,T]
         b, device = condition.shape[0], condition.device
         shape = (cond.shape[0], 1, self.out_dims, cond.shape[2])
         if gt_spec is None or k_step is None:
-            t, x = self.k_step, torch.randn(shape, device=device, dtype=condition.dtype)
+            t = self.k_step
+            # reuse a caller-supplied static latent when capturing so replays can
+            # re-randomise it in place (see _graph_sample)
+            x = self._x_scratch if self._x_scratch is not None else torch.randn(
+                shape, device=device, dtype=condition.dtype)
+            if self._x_scratch is not None:
+                x.copy_(torch.randn_like(x)) if not torch.cuda.is_current_stream_capturing() else None
         else:
             t = k_step
             x = self.q_sample(x_start=self.norm_spec(gt_spec).transpose(1, 2)[:, None, :, :],
@@ -249,27 +326,33 @@ class GaussianDiffusion(nn.Module):  # DDPM 采样核心（训练 loss 在 DDPMO
             # rounds arbitrary requests (e.g. 17 -> 18 calls), while this keeps
             # the requested call count and reaches t=0 exactly.
             n_steps = max(1, min(int(steps), int(t)))
-            schedule = torch.linspace(t - 1, 0, n_steps, device=device).round().long()
-            intervals = torch.empty_like(schedule)
-            intervals[:-1] = schedule[:-1] - schedule[1:]
-            intervals[-1] = schedule[-1]
+            # Build the schedule as PYTHON lists: iterating a device tensor with zip()
+            # syncs per element (host reads inside a captured region are illegal, and
+            # outside it they cost more than the sampler itself on short runs).
+            _sch = torch.linspace(t - 1, 0, n_steps).round().long().tolist()
+            schedule, intervals = _sch, [0] * len(_sch)
+            for k in range(len(_sch)):
+                intervals[k] = (_sch[k] - _sch[k + 1]) if k + 1 < len(_sch) else _sch[k]
         else:
-            schedule = torch.arange(t - infer_speedup, -1, -infer_speedup,
-                                    device=device, dtype=torch.long)
-            intervals = torch.full_like(schedule, infer_speedup)
+            schedule = list(range(t - infer_speedup, -1, -infer_speedup))
+            intervals = [infer_speedup] * len(schedule)
         bar = None
         if use_tqdm:
             from tqdm import tqdm
             bar = tqdm(desc="sample time step", total=len(schedule))
+        # Phase-4-R10: `ti` must be a persistent device tensor, not a freshly built one
+        # per step — torch.full(...) inside a captured region performs a host->device
+        # copy, which invalidates CUDA-graph capture. Fill in place instead.
+        ti = torch.empty((b,), device=device, dtype=torch.long)
         if method == "plms":
             self.noise_list = deque(maxlen=4)
             for i, interval in zip(schedule, intervals):
-                ti = torch.full((b,), i, device=device, dtype=torch.long)
+                ti.fill_(int(i))
                 x = self.p_sample_plms(x, ti, interval, cond=cond)
                 if bar: bar.update(1)
         elif method == "ddim":
             for i, interval in zip(schedule, intervals):
-                ti = torch.full((b,), i, device=device, dtype=torch.long)
+                ti.fill_(int(i))
                 x = self.p_sample_ddim(x, ti, interval, cond=cond)
                 if bar: bar.update(1)
         elif method == "ddpm":
@@ -293,7 +376,7 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
                  use_pitch_aug=False, timesteps=1000, max_beta=0.02,
                  spec_min=-12, spec_max=2, cn_layers=20, cn_chans=384,
                  mlp_factor=4, gradient_checkpointing=False, k_step=1000,
-                 denoiser="convnext", wn_layers=20, wn_chans=384):
+                 denoiser="convnext", wn_layers=20, wn_chans=384, infer_cuda_graph=False):
         super().__init__()
         self.n_spk, self.out_dims, self.n_hidden = n_spk, out_dims, n_hidden
         self.use_pitch_aug, self.k_step = use_pitch_aug, k_step
@@ -314,6 +397,8 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
         self.decoder = GaussianDiffusion(denoise_fn, out_dims=out_dims, timesteps=timesteps,
                                          k_step=k_step, max_beta=max_beta,
                                          spec_min=spec_min, spec_max=spec_max)
+        # Phase-4-R10: opt-in whole-sampling-loop CUDA graph (see GaussianDiffusion.sample)
+        self.decoder.infer_cuda_graph = bool(infer_cuda_graph)
         self.objective = DDPMObjective(MelNormalizer(spec_min, spec_max),
                                        timesteps=timesteps, max_beta=max_beta)
         self.objective.register_buffers(self)
@@ -341,10 +426,14 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
         if frame_len is not None:
             from ...train.objective import lens_to_mask
             # frame 掩码：padding mel=0 是响亮的非静音目标，会污染梯度
-            mask = lens_to_mask(frame_len, length=gt_spec.shape[1]).to(gt_spec.device)  # frame_len 可能在 CPU
+            # frame_len arrives on CPU from collation; move it BEFORE building the
+            # mask so nothing inside the graph does an unpinned CPU->CUDA copy
+            # (CUDA-graph capture rejects those — Phase-4-R6).
+            fl = frame_len if frame_len.device == gt_spec.device else frame_len.to(gt_spec.device, non_blocking=True)
+            mask = lens_to_mask(fl, length=gt_spec.shape[1])
         loss = self.objective.compute_loss(gt_spec, self._denoise_wrapper, cond,
                                            t_max=self.k_step, mask=mask)
-        return loss, {"eps_loss": loss.item()}
+        return loss, {"eps_loss": loss.detach()}  # tensor, not .item() — capture safety
 
     @torch.no_grad()
     def sample(self, units, f0, volume, spk_id, aug_shift=None, gt_spec=None,

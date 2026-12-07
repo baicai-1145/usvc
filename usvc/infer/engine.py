@@ -118,6 +118,18 @@ WAV_DOMAIN = ("sovits", "rvc")  # 生成器自带解码
 
 _DEFAULT_SR_HOP = {**{b: (44100, 512) for b in MEL_DOMAIN + ("sovits",)}, "rvc": (48000, 480)}
 
+import os as _os2
+import threading as _threading
+
+# Process-wide serialization for CUDA-graph inference paths (Phase-4-R3):
+# every graphed component (feature extraction, solver flow graphs, GAN decoder
+# graphs) shares captured static buffers per shape — concurrent conversions race
+# those buffers and crash with illegal memory access (reproduced at conc4+).
+# Until per-thread buffer pools exist for ALL components, conversions using
+# graphed components serialize on this mutex. Correctness first; the proper
+# concurrency design (per-thread capture pools or true batching) is R4 scope.
+_CONVERT_LOCK = _threading.Lock()
+
 
 class InferenceEngine:
     def __init__(self, config_path, ckpt_path, vocoder_dir=None, device="cuda",
@@ -140,6 +152,19 @@ class InferenceEngine:
         if self.backend_name not in MEL_DOMAIN + WAV_DOMAIN:
             raise ValueError(f"unknown backend: {self.backend_name}")
         self.device, self.half, self.ckpt_path = device, half, str(ckpt_path)
+        if device == "cpu":
+            import os as _os  # noqa: F401  (also used by the wn-fold gate below)
+            # Phase-CPU: inference shapes are small (B=1, T~hundreds), and MKL/OMP fork-join
+            # overhead dominates above 2-3 threads on this class of CPU — measured on Xeon 6248
+            # (6c/12t): conv1d 192x3x2048 threads6 25.7ms vs threads2 4.96ms (5.2x); contentvec
+            # gemm threads6 30ms vs threads2 15ms. threads=2 is the universal sweet spot.
+            # Honor an explicit user override (USVC_CPU_THREADS / OMP_NUM_THREADS).
+            import os as _os
+            _env_thr = _os.environ.get("USVC_CPU_THREADS") or _os.environ.get("OMP_NUM_THREADS")
+            _n = int(_env_thr) if _env_thr else 2
+            if torch.get_num_threads() != _n:
+                self._cpu_threads_prev = torch.get_num_threads()
+                torch.set_num_threads(_n)
         # channels_last (NHWC) 需 sm80+; Turing/Volta 无硬件路径, 降级关闭 (TensorCore fp16 不受影响)
         if device.startswith("cuda") and torch.cuda.get_device_capability(device)[0] < 8:
             dec_cl = vocoder_cl = False
@@ -156,16 +181,47 @@ class InferenceEngine:
         self.cfg_rescale = float(opts.get("cfg_rescale", 0.7))
         self.rift_infer_steps = int(opts.get("infer_steps", opts.get("eval_sample_steps", 50)))
         self.rift_infer_solver = str(opts.get("infer_solver", "euler"))
-        self.rift_infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
+        self.rift_infer_cuda_graph = bool(opts.get("infer_cuda_graph", True)) and device.startswith("cuda")
         self.ddsp_infer_steps = int(opts.get("infer_steps", 10))
         self.ddsp_infer_solver = str(opts.get("infer_solver", "euler"))
-        self.ddsp_infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
+        self.ddsp_infer_cuda_graph = bool(opts.get("infer_cuda_graph", True)) and device.startswith("cuda")
+        # Phase-4-R3 hard evidence: CUDA graphs captured on one thread corrupt when
+        # REPLAYED on another thread (illegal memory access / cudnn internal error,
+        # reproduced even fully serialized — caching-allocator graph pools are not
+        # cross-thread safe). Graph usage is pinned to the engine-creating thread;
+        # other threads use the eager paths, verified stable at conc8+.
+        import threading as _th
+        self._graph_thread = _th.get_ident()
+        globals()['_th_get_ident'] = _th.get_ident
         self.module = get_backend(self.backend_name)().build_module(self.cfg)
         self._load_weights(self.module)
         self.module.eval()
         # diffusion 采样保持 fp32 (DDPM/PLMS 数值敏感, half ~50% 跑出 NaN); vocoder 仍 autocast fp16
         self.half = half and self.backend_name != "diffusion"
         self.module = self.module.to(device)
+        if (device == "cpu" or (device.startswith("cpu") if isinstance(device, str) else False)) \
+                and not _os.environ.get("USVC_CPU_NO_WN_FOLD"):
+            # Phase-CPU: fold weight_norm statically at load. Numerically exact (same
+            # torch._weight_norm operator), but the per-forward parametrized re-compute
+            # disappears — measured 2.3% of total CPU inference time in _weight_norm_interface
+            # alone plus its memory traffic inside every conv. GPU keeps the cl-cache contract
+            # (amortized there, and the bitwise anchor must not shift).
+            from torch.nn.utils import remove_weight_norm as _rm_wn
+            from torch.nn.utils.parametrize import remove_parametrizations as _rm_param
+            _folded = 0
+            for _m in self.module.modules():
+                if hasattr(_m, "remove_weight_norm"):
+                    try:
+                        _m.remove_weight_norm()
+                        _folded += 1
+                    except Exception:
+                        pass
+                elif hasattr(_m, "parametrizations") and "weight" in getattr(_m, "parametrizations", {}):
+                    try:
+                        _rm_param(_m, "weight", leave_parametrized=True)
+                        _folded += 1
+                    except Exception:
+                        pass
         if dec_cl and self.backend_name in ("rvc", "sovits"):
             from ..backends.rvc.model import GeneratorNSF as _GNSF
             from ..backends.sovits.model import Generator as _SGen
@@ -358,7 +414,20 @@ class InferenceEngine:
         return units
 
     @torch.no_grad()
-    def convert(self, input_wav, spk=0, trans=0, index_path=None, index_ratio=0.0,
+    def convert(self, input_wav, spk=0, trans=0, **kwargs):
+        if self.device == "cpu" and not _os2.environ.get("USVC_CPU_NO_INFER_MODE"):
+            # inference_mode skips autograd metadata creation entirely (shorter dispatch,
+            # measurable on CPU where op count is high); numerically identical to no_grad.
+            with torch.inference_mode():
+                return self._convert_inner(input_wav, spk=spk, trans=trans, **kwargs)
+        _graphed = (getattr(self, "_graphed_infer", None) or getattr(self, "_graphed_rvc", None)
+                    or getattr(self, "rift_infer_cuda_graph", False) or getattr(self, "ddsp_infer_cuda_graph", False))
+        if not _graphed:
+            return self._convert_inner(input_wav, spk=spk, trans=trans, **kwargs)
+        with _CONVERT_LOCK:
+            return self._convert_inner(input_wav, spk=spk, trans=trans, **kwargs)
+
+    def _convert_inner(self, input_wav, spk=0, trans=0, index_path=None, index_ratio=0.0,
                 cluster_path=None, cluster_ratio=0.0, steps=None,
                 shallow_diffusion=False, k_step=100, diffusion_method="ddim",
                 diffusion_speedup=10, t_start=None, reflow_steps=20,
@@ -516,7 +585,7 @@ class InferenceEngine:
                     bad_cvec=bad_cvec,
                     steps=steps if steps is not None else self.rift_infer_steps,
                     solver=self.rift_infer_solver,
-                    use_cuda_graph=self.rift_infer_cuda_graph)
+                    use_cuda_graph=(self.rift_infer_cuda_graph and _th_get_ident() == self._graph_thread))
                 if isinstance(mel, tuple):
                     mel = mel[0]
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
@@ -525,7 +594,7 @@ class InferenceEngine:
                     batch,
                     steps=steps if steps is not None else self.ddsp_infer_steps,
                     method=self.ddsp_infer_solver,
-                    use_cuda_graph=self.ddsp_infer_cuda_graph)
+                    use_cuda_graph=(self.ddsp_infer_cuda_graph and _th_get_ident() == self._graph_thread))
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name in ("diffusion", "reflow_vae"):
                 mel = self.module.sample(batch, steps=steps)
@@ -535,8 +604,13 @@ class InferenceEngine:
                 f0_in = interp_unvoiced_f0(batch.f0[0]).unsqueeze(0)
                 wav = None
                 gi = getattr(self, "_graphed_infer", None)
-                if (gi is not None and not predict_f0 and formant_shift == 0.0
-                        and self._autocast_dtype is None):
+                # Phase-2 fix: the graphed path was gated on autocast being OFF, which
+                # silently excluded fp16 inference (the Phase-2 default!) from CUDA
+                # graphs entirely — fp16 then ran eager (CPU launch-bound) and ended up
+                # SLOWER than fp32+graph despite faster kernels. The graphed infer
+                # manages dtype internally (weights/inputs cast in build/copy), and
+                # graph replay is autocast-agnostic, so fp16 belongs here too.
+                if gi is not None and not predict_f0 and formant_shift == 0.0:
                     try:
                         wav = gi.infer(c_in.float(), f0_in.float(), batch.uv.float(),
                                        batch.spk_id.unsqueeze(-1), vol=batch.rms.float(),

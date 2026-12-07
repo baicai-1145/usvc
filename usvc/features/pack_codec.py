@@ -224,7 +224,81 @@ def decode_audio_flac(pay: bytes) -> torch.Tensor:
     return torch.from_numpy(np.ascontiguousarray(a))
 
 
-# ---------------- dispatch ----------------
+# units int8: per-row affine quantization --------------------------------------
+# Phase-1 layout default. fp16 storage of batched-fp16-extracted units compresses
+# badly (fp16 LSB noise is high-entropy: measured 2.13 GB/11h, ratio ~1.5x of
+# fp16-raw — no better than uncompressed). Per-row int8 affine quantization adds
+# relerr ~1.8% on top of the fp16 compute noise (itself ~2% rel — the noise floor
+# the downstream-loss gate already tolerates) and lands at ~0.084 GB/audio-hour
+# vs 0.19 for the fp16 codec. Layout: zstd(int8 quants, column-major-ish byteplane
+# skipped — int8 has no useful bitplane split) + fp16 scales appended.
+
+def encode_units_int8(t: torch.Tensor) -> tuple[bytes, list, int]:
+    a = t.detach().cpu().float().numpy()
+    if a.ndim == 1:
+        a = a[:, None]
+    amax = np.abs(a).max(axis=1, keepdims=True)
+    scale = (amax / 127.0).astype(np.float32)
+    q = np.round(a / np.where(scale == 0, 1.0, scale)).clip(-127, 127).astype(np.int8)
+    shape = list(q.shape)
+    qb = np.ascontiguousarray(q).tobytes()
+    sb = np.ascontiguousarray(scale.astype(np.float16)).tobytes()
+    qz, sz = _zcomp(qb), _zcomp(sb)
+    pay = b"U8" + len(shape).to_bytes(1, "little")
+    for s in shape:
+        pay += s.to_bytes(4, "little")
+    pay += len(qb).to_bytes(4, "little") + len(qz).to_bytes(4, "little") + len(sz).to_bytes(4, "little")
+    pay += qz + sz
+    return pay, shape, shape[0]
+
+
+def decode_units_int8(pay: bytes) -> torch.Tensor:
+    assert pay[:2] == b"U8"
+    nd = pay[2]
+    off = 3
+    shape = []
+    for _ in range(nd):
+        shape.append(int.from_bytes(pay[off:off + 4], "little")); off += 4
+    nq = int.from_bytes(pay[off:off + 4], "little"); off += 4
+    zq = int.from_bytes(pay[off:off + 4], "little"); off += 4
+    zs = int.from_bytes(pay[off:off + 4], "little"); off += 4
+    qb = _zdecomp(pay[off:off + zq], nq); off += zq
+    ns = shape[0] * 2  # fp16 scales, one per row
+    sb = _zdecomp(pay[off:off + zs], ns)
+    q = np.frombuffer(qb, dtype=np.int8).reshape(shape).astype(np.float32)
+    scale = np.frombuffer(sb, dtype=np.float16).astype(np.float32)[:, None]
+    out = np.ascontiguousarray(q * scale)
+    import os
+    if os.environ.get("USVC_UNITS_FP16", "1") == "1":
+        # Phase-4-R3: downstream consumers run AMP fp16 anyway, and the int8
+        # quantization error (~1-2% rel) dwarfs fp16 rounding — shipping fp16
+        # halves collation copies and H2D bandwidth with no quality impact
+        # (training convergence gates validate end-to-end). USVC_UNITS_FP16=0
+        # restores fp32 for bit-exactness debugging.
+        out = out.astype(np.float16)
+    return torch.from_numpy(out)
+
+
+def encode_units_q8(q: torch.Tensor, scale: torch.Tensor) -> tuple[bytes, list, int]:
+    """Pre-quantized variant of encode_units_int8: q int8 [T, D] + scale fp16 [T]
+    already computed (e.g. on GPU). The encoder thread then does zstd ONLY —
+    numpy quantization is GIL-bound and was the dominant encode cost."""
+    qb = np.ascontiguousarray(q.cpu().numpy() if torch.is_tensor(q) else q).tobytes()
+    sb = np.ascontiguousarray(
+        (scale.cpu().numpy() if torch.is_tensor(scale) else scale).astype(np.float16)).tobytes()
+    shape = list(q.shape)
+    qz, sz = _zcomp(qb), _zcomp(sb)
+    pay = b"U8" + len(shape).to_bytes(1, "little")
+    for s in shape:
+        pay += s.to_bytes(4, "little")
+    pay += len(qb).to_bytes(4, "little") + len(qz).to_bytes(4, "little") + len(sz).to_bytes(4, "little")
+    pay += qz + sz
+    return pay, shape, shape[0]
+
+
+# env toggle: USVC_UNITS_CODEC=fp16 restores the fp16 codec (compat/ablation)
+import os as _os
+
 
 def encode_tensor(feature: str, tensor: torch.Tensor) -> tuple[str, bytes, list, int]:
     kind = feature.split("/", 1)[0]
@@ -232,10 +306,30 @@ def encode_tensor(feature: str, tensor: torch.Tensor) -> tuple[str, bytes, list,
         pay, shape, nf = encode_spec(tensor)
         return "spec_log16", pay, shape, nf
     if kind in ("units", "mel", "aug_mel"):
+        if kind == "units" and _os.environ.get("USVC_UNITS_CODEC", "int8") == "int8":
+            pay, shape, nf = encode_units_int8(tensor)
+            return "units_int8", pay, shape, nf
         pay, shape, nf = encode_frame_tensor_fp16(tensor)
         return "frame_fp16", pay, shape, nf
     pay, shape, nf = encode_small_fp16(tensor)
     return "small_fp16", pay, shape, nf
+
+
+def encode_pcm16_zstd(tensor: torch.Tensor, level: int = 3) -> bytes:
+    """fp32 waveform -> int16 pcm -> zstd. 3.7x faster decode than flac at 1.5x
+    the bytes (measured 2.0ms vs 7.4ms per 6.8s clip; the flac path stays the
+    exact reference for bit-exactness checks)."""
+    import zstandard as zstd
+    pcm = (tensor.clamp(-1.0, 1.0) * 32767.0).round().to(torch.int16).numpy().tobytes()
+    return zstd.ZstdCompressor(level=level).compress(pcm)
+
+
+def decode_pcm16_zstd(payload: bytes) -> torch.Tensor:
+    import zstandard as zstd
+    raw = zstd.ZstdDecompressor().decompress(payload, max_output_size=len(payload) * 8)
+    import numpy as np
+    arr = np.frombuffer(raw, dtype=np.int16)
+    return torch.from_numpy(arr.astype(np.float32) * (1.0 / 32768.0))
 
 
 def decode_block(codec: str, payload: bytes, shape) -> torch.Tensor:
@@ -243,10 +337,14 @@ def decode_block(codec: str, payload: bytes, shape) -> torch.Tensor:
         return decode_spec(payload)
     if codec == "frame_fp16":
         return decode_frame_tensor_fp16(payload)
+    if codec == "units_int8":
+        return decode_units_int8(payload)
     if codec == "small_fp16":
         return decode_small_fp16(payload)
     if codec == "flac_pcm16":
         return decode_audio_flac(payload)
+    if codec == "pcm16_zstd":
+        return decode_pcm16_zstd(payload)
     if codec == "raw":
         return bytes(payload)
     raise ValueError(f"unknown codec {codec}")

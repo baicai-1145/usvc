@@ -481,7 +481,7 @@ class ReflowVAEModel(Unit2Wav_VAE):
         f0, volume, spk_id = self._fit_dims(f0, volume, spk_id)
         loss = super().forward(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift, gt_spec=gt_spec,
                                infer=False, return_wav=False, use_tqdm=False)
-        return loss, {"reflow_loss": loss.item()}
+        return loss, {"reflow_loss": loss.detach()}  # tensor, not .item() — host scalar reads invalidate CUDA graph capture
 
     def sample(self, units, f0, volume, spk_id, aug_shift=None, frame_len=None, infer_step=10,
                method="euler", t_start=None, use_tqdm=False):

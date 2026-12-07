@@ -45,7 +45,7 @@ def main():
     from usvc.train.dataset import svc_collate
 
     cfg = TrainConfig.from_yaml(REPO / "configs" / "sovits.yaml")
-    cfg.dataset_dir = "data/m4s_packed"
+    cfg.dataset_dir = __import__("os").environ.get("DS", "data/m4s_packed")
     cfg.batch_size = a.batch_size
     cfg.max_frames = a.max_frames
     cfg.num_workers = a.num_workers
@@ -84,9 +84,11 @@ def main():
             torch.cuda.synchronize()
             self.dt = time.perf_counter() - self.t0
             print(f"step wall {self.dt*1000:.1f} ms")
-            if "p" in prof_holder and trainer.global_step >= a.warmup + a.steps:
-                prof_holder["p"].__exit__(None, None, None)
-                raise SystemExit(0)
+            if "p" in prof_holder:
+                self.n_prof = getattr(self, "n_prof", 0) + 1
+                if self.n_prof >= a.steps:
+                    prof_holder["p"].__exit__(None, None, None)
+                    raise SystemExit(0)
 
     trainer = pl.Trainer(max_steps=cfg.max_steps, accelerator="gpu", devices="auto",
                          precision=cfg.precision, gradient_clip_val=None, callbacks=[Prof()],

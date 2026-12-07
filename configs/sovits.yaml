@@ -14,16 +14,18 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/sovits        # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 48                     # [可调] 原项目默认 6 (保守); A10G 24GB 可开 48 (完整GAN 11.1GB)
-max_frames: 64                     # [可调] 训练片段长度(帧), 需 > segment_size
-num_workers: 2                     # [可调] dataloader worker (8+ 会 SIGTERM, 2 稳定)
+batch_size: 32                     # [可调] 原项目默认 6 (保守); A10G 24GB 可开 48 (完整GAN 11.1GB)
+max_frames: 256                    # [可调] 训练片段长度(帧), 需 > segment_size
+num_workers: 6                     # [可调] Phase-4-R13: 6 是实测吞吐顶点
+                                   #   (reflow_vae bs256: nw2=1137ms/p50, nw6=49ms,
+                                   #    nw8 反降到 1797x —— CPU 核竞争。长跑 1896x vs nw2 1696x)
 max_steps: 500000                  # [可调] 总训练步数
 val_interval: 2000                 # [可调] 验证间隔(步)
 save_interval: 2000               # [可调] checkpoint 保存间隔(步)
 limit_val_batches: 0               # 跳过验证 (GAN validation 慢; 开启设 1.0)
 # Checkpoint 策略: 保留完整 checkpoint (权重+优化器), 可从任意 checkpoint 完美 resume
 keep_last_n: 5                    # 保留最近 N 个 checkpoint + last (-1 = 全保留)
-precision: bf16-mixed              # [可调] bf16 AMP (GAN 已验证近无损)
+precision: 16-mixed               # [可调] fp16 AMP (Phase-2 实测: 300-step 收敛无损且略快于 bf16; 可回退 bf16-mixed)
 
 # ---- 优化器 (GAN: G/D 双优化器, 用相同配置) ----
 optimizer:
@@ -61,13 +63,23 @@ backend_opts:
   use_automatic_f0_prediction: true  # [可调] 是否启用 f0 预测头 (lf0 loss)
 
   # 训练加速（task-3, 不改训练数学语义）：
-  cuda_graph_step: true              # [可调] 全步 CUDA graph 捕获重放 (1.3-2.5x step 时间下降,
+  cuda_graph_step: true              # [可调] Phase-4-R8: GAN 全步 CUDA graph (bf16 免 GradScaler +
+                                     #   双优化器 step 记账归一化 + tensor-lr scheduler)
+                                     #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                      #   G fwd1次+D fwd/bwd/step+G fwd/bwd/step 单图冻结内核序列,
                                      #   捕获失败自动回退 eager; 配 lr scheduler 时自动禁用)
+  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+                                     #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
+                                     #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
+                                     #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;
+                                     #   保留 opt-in 供 kernel 级研究。
   channels_last_disc: false          # [可调] NHWC bf16 conv: 省 cudnn 内部转置(~8% GPU时间)但
                                      #   NHWC backward workspace 使激活显存 ~2-3x, 12G 卡净负收益;
                                      #   24G+ 卡可开
-  channels_last_gen: false           # 同上 (NSF decoder)
+  channels_last_gen: true            # [可调] Phase-4-R4: NSF decoder NHWC 直通训练
+                                     #   实测 268->240ms/step (1.12x), 显存零膨胀 (2.43GB 不变)
+                                     #   梯度校验: 固定seed下 loss rel 4e-7, max grad diff 6.6e-5
+                                     #   (scale 1.09) 纯布局/累加顺序差异
 
   # mel 提取参数 (原项目 config_template.json data 段, 通常不改)
   filter_length: 2048              # n_fft (原项目 1024? 见注)

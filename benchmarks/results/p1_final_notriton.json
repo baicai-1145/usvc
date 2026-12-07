@@ -1,0 +1,55 @@
+{
+ "dataset": ".tmp/phase1/p8k_nt",
+ "clips": 8000,
+ "audio_hours": 11.044456216931216,
+ "wall_time_s": 49.851179785997374,
+ "x_realtime": 797.5747525261281,
+ "gb_per_hour_features_only": 0.10172408020212781,
+ "gb_per_hour_all_in": 0.24807156406667144,
+ "per_feature": {
+  "audio44k/flac": {
+   "count": 8000,
+   "bytes": 1616328378
+  },
+  "f0/c2cb60a496e15900": {
+   "count": 8000,
+   "bytes": 4086211
+  },
+  "units/contentvec/7b5f455ae0b6450d": {
+   "count": 8000,
+   "bytes": 1119400939
+  }
+ },
+ "engine_stats": {
+  "time": 47.2001899349998,
+  "count": 8000,
+  "feat_time": {
+   "decode_wait": 0.0,
+   "units": 19.176486744036083,
+   "sms": 0.0,
+   "f0": 7.4930091310234275,
+   "h2d": 4.948987936964841,
+   "resample": 1.833075153946993,
+   "f0_fwd": 4.22867890103953,
+   "f0_d2h": 2.7023540480295196,
+   "f0_align": 0.5491557710047346
+  },
+  "drain": 0.11544151301495731,
+  "counts": {
+   "units": 8000,
+   "f0": 8000,
+   "f0_fast": 0
+  }
+ },
+ "gpu": {
+  "n_samples": 2706,
+  "gpu_util_mean": 77.77,
+  "gpu_util_p50": 100.0,
+  "gpu_util_p95": 67.0,
+  "mem_util_mean": 20.81,
+  "power_w_mean": 235.6,
+  "power_w_max": 297.72,
+  "mem_used_mb_max": 7603239.76
+ },
+ "route": "pure-torch-notriton"
+}

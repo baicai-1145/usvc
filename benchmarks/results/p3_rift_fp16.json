@@ -1,0 +1,143 @@
+{
+ "dataset": ".tmp/phase1/p8k10",
+ "steps": 150,
+ "wall_s": 58.51623398299853,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90,
+   100,
+   110,
+   120,
+   0,
+   10,
+   20
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss": 1.094038724899292,
+    "train/flow_loss": 1.094038724899292
+   },
+   {
+    "step": 10,
+    "train/loss": 1.0948668718338013,
+    "train/flow_loss": 1.0948668718338013
+   },
+   {
+    "step": 20,
+    "train/loss": 1.089247703552246,
+    "train/flow_loss": 1.089247703552246
+   },
+   {
+    "step": 30,
+    "train/loss": 1.0917268991470337,
+    "train/flow_loss": 1.0917268991470337
+   },
+   {
+    "step": 40,
+    "train/loss": 1.0986888408660889,
+    "train/flow_loss": 1.0986888408660889
+   },
+   {
+    "step": 50,
+    "train/loss": 1.098757028579712,
+    "train/flow_loss": 1.098757028579712
+   },
+   {
+    "step": 60,
+    "train/loss": 1.0922470092773438,
+    "train/flow_loss": 1.0922470092773438
+   },
+   {
+    "step": 70,
+    "train/loss": 1.0970929861068726,
+    "train/flow_loss": 1.0970929861068726
+   },
+   {
+    "step": 80,
+    "train/loss": 1.097123384475708,
+    "train/flow_loss": 1.097123384475708
+   },
+   {
+    "step": 90,
+    "train/loss": 1.0971662998199463,
+    "train/flow_loss": 1.0971662998199463
+   },
+   {
+    "step": 100,
+    "train/loss": 1.0894888639450073,
+    "train/flow_loss": 1.0894888639450073
+   },
+   {
+    "step": 110,
+    "train/loss": 1.0927965641021729,
+    "train/flow_loss": 1.0927965641021729
+   },
+   {
+    "step": 120,
+    "train/loss": 1.092576026916504,
+    "train/flow_loss": 1.092576026916504
+   },
+   {
+    "step": 0,
+    "train/loss": 1.095412254333496,
+    "train/flow_loss": 1.095412254333496
+   },
+   {
+    "step": 10,
+    "train/loss": 1.090978980064392,
+    "train/flow_loss": 1.090978980064392
+   },
+   {
+    "step": 20,
+    "train/loss": 1.0958189964294434,
+    "train/flow_loss": 1.0958189964294434
+   }
+  ]
+ }
+}

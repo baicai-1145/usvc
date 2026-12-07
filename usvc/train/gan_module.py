@@ -45,17 +45,12 @@ class BaseGANModule(LightningModule):
         self.cfg = cfg
         self.automatic_optimization = False  # manual G/D
         # manual full-step CUDA graph capture (math-identical kernel replay, lr must be constant)
-        self._use_cuda_graph = bool(cfg.backend_opts.get("cuda_graph_step", False))
-        if self._use_cuda_graph and cfg.schedule.type is not None:
-            print("[cuda_graph] scheduler configured — lr would freeze inside the graph; disabling capture")
-            self._use_cuda_graph = False
-        # opt-in full-step CUDA graph capture (see usvc/train/cuda_graph.py). Frozen-graph
-        # constraint: optimizer lr is baked in, so it is refused when a changing lr schedule
-        # is configured (constant-lr training — the sovits/rvc default — is unaffected).
+        # Phase-4-R8: opt-in full-step CUDA graph capture (see usvc/train/cuda_graph.py).
+        # The old frozen-lr restriction is gone: the G/D optimizers now carry tensor
+        # lr (capturable AdamW), the scheduler rewrites those tensors in place per
+        # step, and the frozen graph reads the current value on each replay — so
+        # schedules work exactly like they do on the flow backends (R6/R7).
         self._use_cuda_graph = bool((cfg.backend_opts or {}).get("cuda_graph_step", False))
-        if self._use_cuda_graph and getattr(cfg.schedule, "type", None):
-            print("[cuda_graph] disabled: lr schedule configured (frozen-graph lr is constant)")
-            self._use_cuda_graph = False
 
     def training_step(self, batch: SVCBatch, batch_idx: int):
         # ---- manual full-step CUDA graph path (opt-in: backend_opts.cuda_graph_step) ----
@@ -70,11 +65,13 @@ class BaseGANModule(LightningModule):
                     self._grapher = grapher
                     loss_d, sub_d, loss_g, sub_g = grapher.loss_tensors
                     # capture pass IS a real optimizer step (weights advanced once); report its losses
+                    self._mark_graph_step()
                     return self._log_step(batch, loss_d, sub_d, loss_g, sub_g)
                 self._graph_failed = True
                 self._defer_items = False
             elif grapher is not None and grapher.matches(batch):
                 loss_d, sub_d, loss_g, sub_g = grapher.step(batch)
+                self._mark_graph_step()
                 import os as _os
                 if _os.environ.get("USVC_GRAPH_DEBUG") and batch_idx % 5 == 0:
                     print(f"[cuda_graph] replay step {batch_idx}", flush=True)
@@ -98,6 +95,46 @@ class BaseGANModule(LightningModule):
         self._clip(opt_g); opt_g.step()
 
         return self._log_step(batch, loss_d, sub_d, loss_g, sub_g)
+
+    def _mark_graph_step(self):
+        """Advance Lightning's manual-mode optimizer-step counters for an in-graph GAN step.
+
+        The GAN path is manual optimization (automatic_optimization=False); Lightning
+        increments `optim_step_progress` only through LightningOptimizer hooks that a
+        raw in-graph optimizer.step() never fires. Without this the loop cannot see
+        progress and `max_steps` is unreachable (measured: 7 steps ran for a 20-step
+        budget). Two optimizer steps happen per GAN batch (D then G), so both counters
+        advance. The tensor-backed schedulers for opt_g/opt_d are advanced here too —
+        manual mode never calls the lr_scheduler_step hook.
+        """
+        # Lightning's manual loop reads this progress object for global_step. The
+        # grapher calls LightningOptimizer.step() twice per batch (D then G) plus its
+        # warmup steps during capture; each fires Lightning's before/after hooks. One
+        # TRAINING BATCH must count as exactly +1, so we normalise the counter to the
+        # number of batches actually consumed by this module.
+        try:
+            loop = self.trainer.fit_loop.epoch_loop
+            prog = loop.manual_optimization.optim_step_progress
+            n = getattr(self, "_graph_batches_done", 0) + 1
+            self._graph_batches_done = n
+            prog.total.completed = n
+        except Exception:
+            pass
+        try:
+            from .optimizer import TensorLRScheduler
+            scheds = self.lr_schedulers()
+            if not isinstance(scheds, (list, tuple)):
+                scheds = [scheds]
+            for s in scheds:
+                if isinstance(s, TensorLRScheduler):
+                    s.step()
+                    for group, lr in zip(s.optimizer.param_groups, s.get_last_lr()):
+                        if isinstance(group.get("lr"), torch.Tensor):
+                            group["lr"].fill_(lr)
+                        else:
+                            group["lr"] = lr
+        except Exception:
+            pass
 
     def _log_step(self, batch, loss_d, sub_d, loss_g, sub_g):
         bs = self._bs(batch)

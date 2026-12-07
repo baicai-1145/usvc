@@ -37,6 +37,22 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
     # 实测 rvc dgrad 290→111ms (62%↓)，总步 712→626ms；代价是首次 forward 慢，形状固定后都走最优算法
     _t.backends.cudnn.benchmark = True
 
+    # Phase-CPU: training on CPU is one big process — OMP threads must cover the physical
+    # cores but the DataLoader workers must NOT each spawn their own full-size OMP pool
+    # (measured catastrophic fork/join on Xeon 6248). Workers run with 1 torch thread;
+    # the main process keeps the default (physical cores). num_workers=0 avoids the issue
+    # entirely and is the CPU default when the user doesn't override.
+    _on_cpu = device == "cpu" or (device is None and not _t.cuda.is_available())
+    if _on_cpu:
+        import os as _os
+        if _os.environ.get("USVC_CPU_THREADS"):
+            try:
+                _t.set_num_threads(int(_os.environ["USVC_CPU_THREADS"]))
+            except ValueError:
+                pass
+        if cfg.num_workers is None or cfg.num_workers > 0 and not _os.environ.get("USVC_TRAIN_WORKERS"):
+            cfg.num_workers = int(_os.environ.get("USVC_TRAIN_WORKERS", "0"))
+
     from ..backends import get_backend
     from ..data.meta import load_meta
     backend = get_backend(cfg.backend)()
@@ -58,10 +74,44 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
         return ds
 
     train_ds, val_ds = _ds(cfg.dataset_dir, "train"), _ds(cfg.val_dir or cfg.dataset_dir, "val")
-    train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
-                          persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
+    # Phase-4-R5: offset-locality bucketing. The pack container makes each item's
+    # two blocks land at unrelated offsets; plain shuffle turned a 48-item batch
+    # into 48 random seeks (disk I/O dominated the dataloader: 172ms/batch).
+    # Shuffle-then-sort-windows (TF-Data "shuffle buffer" style) keeps global
+    # epoch-level randomness while coalescing reads — measured 172 -> 102 ms/batch.
+    _use_bucket = bool((cfg.backend_opts or {}).get("bucket_sampler", True)) and cfg.num_workers > 0
+    if _use_bucket:
+        from .sampler import OffsetBucketSampler, offsets_for_dataset
+        _offs = offsets_for_dataset(train_ds)
+        if len(set(_offs)) > 1:  # pack-backed and offsets meaningful
+            _samp = OffsetBucketSampler(_offs, window=max(cfg.batch_size, 48), seed=cfg.seed if hasattr(cfg, "seed") else 0)
+            train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, sampler=_samp, num_workers=cfg.num_workers,
+                                  persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
+        else:
+            _use_bucket = False
+    if not _use_bucket:
+        train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
+                              persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
     val_dl = DataLoader(val_ds, batch_size=max(1, cfg.batch_size // 4), shuffle=False, num_workers=cfg.num_workers,
                         persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, pin_memory=True)
+
+    # Phase-4-R12: overlap the DataLoader's tail latency with GPU work. Measured on
+    # reflow_vae (bs48/f172): pure CUDA-graph replay 31.8ms, but the training step
+    # takes 78.0ms — the difference is the GPU idling while the next batch is fetched
+    # (dataloader p50 23.1ms, p90 167.9ms). A depth-2 double buffer keeps one batch
+    # transferring on a copy stream while the current one computes.
+    # Phase-4-R13: prefetch defaults OFF when the whole-step CUDA graph is on.
+    # Measured conflict: a depth-2 double buffer keeps a second batch resident and
+    # transfers on a private stream, which invalidates graph capture
+    # (cudaErrorStreamCaptureInvalidated inside _fill_online's allocation). The
+    # overlap it buys (~54ms) is smaller than what raising num_workers buys (~150ms),
+    # and eager (graph-off) training can still opt in via backend_opts.prefetch_depth.
+    _graph_on = bool((cfg.backend_opts or {}).get("cuda_graph_step", False))
+    _pf_default = 0 if _graph_on else 2
+    _pf_depth = int((cfg.backend_opts or {}).get("prefetch_depth", _pf_default))
+    if _pf_depth > 0:
+        from .prefetch import wrap_prefetcher
+        train_dl = wrap_prefetcher(train_dl, device if device else "cuda", depth=_pf_depth)
 
     module = backend.build_module(cfg)
 

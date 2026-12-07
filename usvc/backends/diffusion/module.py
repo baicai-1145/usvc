@@ -24,6 +24,10 @@ class DiffusionModule(BaseSVCModule):
             cn_layers=opts.get("cn_layers", 20), cn_chans=opts.get("cn_chans", 384),
             mlp_factor=opts.get("mlp_factor", 4),
             gradient_checkpointing=opts.get("gradient_checkpointing", False),
+            # Phase-4-R10: whole-sampling-loop CUDA graph (default on; the sampler is a
+            # fixed-length loop of identical forwards, so one capture removes `steps`
+            # python dispatches per utterance). Falls back to eager automatically.
+            infer_cuda_graph=opts.get("infer_cuda_graph", True),
         )
         # compile denoise_fn（ConvNext/WaveNet 纯 conv 可安全编译；实测 96→69ms/step，默认关）
         if opts.get("compile_denoise", False):
@@ -46,13 +50,26 @@ class DiffusionModule(BaseSVCModule):
             for _mod in self.model.decoder.denoise_fn.modules():
                 if isinstance(_mod, _WN):
                     _mod._use_cl = True
+                    _mod._use_cl_train = True   # Phase-4-R6: grad-enabled 时走现算-CL 权重
+
+    def _fill_online(self, batch):
+        # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch
+        # when the pack no longer stores them (interior frames bit-match the
+        # offline extractors; quality gated by the loss-curve comparison).
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        mel={"n_fft": 2048, "win_length": 2048, "n_mels": 128, "fmin": 40.0, "fmax": 16000.0} if batch.mel is None else None,
+                        rms_win=2048, channels_first=False)
 
     def forward_loss(self, batch: SVCBatch):
+        self._fill_online(batch)
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)
         return self.model(units, f0, volume, spk_id, gt_spec,
                           aug_shift=aug_shift, frame_len=batch.frame_len)
 
     def sample(self, batch: SVCBatch, steps: int | None = None):
+        self._fill_online(batch)
         # ``steps`` uses an exact DDIM/PLMS timestep schedule.  A backend
         # default keeps regular inference at 20 evaluations instead of the
         # legacy 100-evaluation interval, while an explicit value overrides it.
