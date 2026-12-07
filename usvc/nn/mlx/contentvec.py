@@ -88,7 +88,9 @@ class HubertFeatureProjection(nn.Module):
         self.dropout = nn.Dropout(0.1)
 
     def __call__(self, x):  # [B,T,512] -> [B,T,768]
-        return self.dropout(self.projection(self.layer_norm(x)))
+        ln = self.layer_norm
+        h = mx.fast.layer_norm(x, ln.weight, ln.bias, ln.eps)
+        return self.projection(h) if not self.training else self.dropout(self.projection(h))
 
 
 class HubertPositionalConvEmbedding(nn.Module):
@@ -124,9 +126,15 @@ class _Attention(nn.Module):
         B, T, D = x.shape
         h, hd = self.h, self.head_dim
         if not self.training:
-            w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0)
-            b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
-            qkv = mx.addmm(b_qkv, x, w_qkv.T)
+            key = (id(self.q_proj.weight), id(self.k_proj.weight), id(self.v_proj.weight))
+            cached = getattr(self, "_qkv_cache", None)
+            if cached is None or cached[0] != key:
+                w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0).T
+                b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
+                self._qkv_cache = (key, w_qkv, b_qkv)
+            else:
+                _, w_qkv, b_qkv = cached
+            qkv = mx.addmm(b_qkv, x, w_qkv)
             q, k, v = mx.split(qkv, 3, axis=-1)
         else:
             q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
@@ -161,9 +169,12 @@ class HubertEncoderLayer(nn.Module):
         self.dropout = nn.Dropout(0.1)
 
     def __call__(self, x, attn_mask=None):
-        residual = x
-        x = self.layer_norm(residual + self.dropout(self.attention(x, attn_mask=attn_mask)))
-        return self.final_layer_norm(x + self.feed_forward(x))
+        ln1, ln2 = self.layer_norm, self.final_layer_norm
+        attn_out = self.attention(x, attn_mask=attn_mask)
+        if self.training:
+            attn_out = self.dropout(attn_out)
+        x = mx.fast.layer_norm(x + attn_out, ln1.weight, ln1.bias, ln1.eps)
+        return mx.fast.layer_norm(x + self.feed_forward(x), ln2.weight, ln2.bias, ln2.eps)
 
 
 class HubertEncoder(nn.Module):
@@ -176,7 +187,10 @@ class HubertEncoder(nn.Module):
         self.layers = [HubertEncoderLayer(dim, heads, inter) for _ in range(layers)]
 
     def __call__(self, x, output_layer: Optional[int] = None, attn_mask=None):
-        x = self.dropout(self.layer_norm(x + self.pos_conv_embed(x)))
+        ln = self.layer_norm
+        x = mx.fast.layer_norm(x + self.pos_conv_embed(x), ln.weight, ln.bias, ln.eps)
+        if self.training:
+            x = self.dropout(x)
         for layer in self.layers[:output_layer if output_layer else len(self.layers)]:
             x = layer(x, attn_mask=attn_mask)
         return x

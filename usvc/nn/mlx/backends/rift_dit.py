@@ -202,9 +202,15 @@ class Attention(nn.Module):
             and isinstance(self.k_proj, nn.Linear)
             and isinstance(self.v_proj, nn.Linear)
         ):
-            w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0)
-            b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
-            qkv = mx.addmm(b_qkv, x, w_qkv.T)
+            key = (id(self.q_proj.weight), id(self.k_proj.weight), id(self.v_proj.weight))
+            cached = getattr(self, "_qkv_cache", None)
+            if cached is None or cached[0] != key:
+                w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0).T
+                b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
+                self._qkv_cache = (key, w_qkv, b_qkv)
+            else:
+                _, w_qkv, b_qkv = cached
+            qkv = mx.addmm(b_qkv, x, w_qkv)
             query, key, value = mx.split(qkv, 3, axis=-1)
         else:
             query, key, value = self.q_proj(x), self.k_proj(x), self.v_proj(x)
