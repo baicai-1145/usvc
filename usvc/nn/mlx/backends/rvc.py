@@ -7,6 +7,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import PolyphaseConvTranspose1d
 from .._ops import interpolate_linear, interpolate_nearest, sequence_mask
 from ..nsf_hifigan import ResBlock1, ResBlock2
 from .._gan import DiscriminatorP, DiscriminatorS, MultiPeriodDiscriminator
@@ -107,8 +108,8 @@ class GeneratorNSF(nn.Module):
         for i, (u, k) in enumerate(zip(upsample_rates, upsample_kernel_sizes)):
             c_cur = upsample_initial_channel // (2 ** (i + 1))
             self.ups.append(
-                nn.ConvTranspose1d(upsample_initial_channel // (2 ** i), c_cur,
-                                   k, stride=u, padding=(k - u) // 2)
+                PolyphaseConvTranspose1d(upsample_initial_channel // (2 ** i), c_cur,
+                                         k, stride=u, padding=(k - u) // 2)
             )
             if i + 1 < len(upsample_rates):
                 stride_f0 = math.prod(upsample_rates[i + 1:])

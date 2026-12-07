@@ -15,6 +15,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._fast_conv import PolyphaseConvTranspose1d
 from ._ops import interpolate_linear, interpolate_nearest
 
 __all__ = ["NSFHiFiGAN", "AttrDict"]
@@ -202,7 +203,7 @@ class Generator(nn.Module):
         self.resblocks = []
         for i, (u, k) in enumerate(zip(upsample_rates, h["upsample_kernel_sizes"])):
             c_cur = upsample_initial_channel // (2 ** (i + 1))
-            self.ups.append(nn.ConvTranspose1d(
+            self.ups.append(PolyphaseConvTranspose1d(
                 upsample_initial_channel // (2 ** i), c_cur, k,
                 stride=u, padding=(k - u) // 2))  # 与 torch 一致
             if not mini_nsf:

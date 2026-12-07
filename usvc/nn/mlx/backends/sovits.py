@@ -8,6 +8,7 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import PolyphaseConvTranspose1d
 from ..nsf_hifigan import ResBlock1, ResBlock2, get_padding
 from .._gan import DiscriminatorP, DiscriminatorS, MultiPeriodDiscriminator
 from .._ops import sequence_mask as _sequence_mask  # 单一实现(原本地 copy 删除)
@@ -427,8 +428,8 @@ class Generator(nn.Module):
         for i, (u, k) in enumerate(zip(h["upsample_rates"], h["upsample_kernel_sizes"])):
             c_cur = h["upsample_initial_channel"] // (2 ** (i + 1))
             self.ups.append(
-                nn.ConvTranspose1d(h["upsample_initial_channel"] // (2 ** i), c_cur,
-                                   k, stride=u, padding=(k - u + 1) // 2)
+                PolyphaseConvTranspose1d(h["upsample_initial_channel"] // (2 ** i), c_cur,
+                                         k, stride=u, padding=(k - u + 1) // 2)
             )
             if i + 1 < self.num_upsamples:
                 stride_f0 = math.prod(h["upsample_rates"][i + 1:])
