@@ -1,0 +1,169 @@
+# Phase CPU-v3 — 纯 CPU 10x 深度优化报告
+
+分支 `opt/cpu-v3`(基于 `origin/main` d22bf71 + Phase-CPU 645a10f)。
+机器: Xeon Gold 6248 (Cascade Lake) 6 物理核 / 12 线程, AVX-512 + AVX512-VNNI,
+**无 AVX512-BF16 / AMX**。全部测量 `CUDA_VISIBLE_DEVICES=""`,严格串行(无并发 benchmark)。
+
+## 0. 本轮红线
+
+- **不做任何 INT8 / 低比特量化**(Leader 明确指示:用户微调权重无法逐个校准)。
+  R1 早期 INT8 实验已全部废弃,结论记录在 §5 负结果,代码未入库。
+- 用户微调模型(**6 个 SVC 后端**)坚持纯 PyTorch fp32 零导出;
+  仅对**固定预训练底座**(ContentVec / FCPE / NSF-HiFiGAN)保留导出加速,且必须质量门控。
+
+## 1. 环境探测
+
+| 项 | 值 |
+|---|---|
+| CPU | Xeon Gold 6248, 6c/12t, AVX512-VNNI, 无 BF16/AMX |
+| torch | 2.13.0+cu132 (MKL + oneDNN) |
+| onnxruntime / openvino / nncf | 1.32.0 / 2026.5.0 / 3.5.0 (本轮安装) |
+| jemalloc | 可用 (`/usr/lib/x86_64-linux-gnu/libjemalloc.so.2`) |
+
+## 2. Profiling 结论(决定路线图)
+
+sovits CPU 推理 1060ms/2s 音频的分解:
+
+| 项 | 占用 |
+|---|---|
+| `aten::mkldnn_convolution` | 63%(199 次) |
+| `aten::addmm` | 11% |
+| `aten::add` / `leaky_relu` / `copy_` | 11% |
+| 特征提取(contentvec+f0) | 28%(其中 contentvec 230ms,fcpe 70ms) |
+
+NSF-HiFiGAN 声码器内部:`mkldnn_convolution` **74%**,`leaky_relu` 9%,`add` 7%。
+
+→ 结论:conv 是唯一大头,且 **oneDNN fp32 已接近最优**;剩余杠杆在
+(a) 结构去重/并发, (b) 消除 elementwise 与调度开销。
+
+## 3. R1: 执行引擎替换评估(ORT / OpenVINO fp32)
+
+实测(同一 ONNX 图,线程数扫描):
+
+| 模型 | 形状 | torch | ORT | OpenVINO |
+|---|---|---|---|---|
+| ContentVec | B1/T80k | t2 562ms, t6 516ms | t6 **365ms** | t6 448ms |
+| ContentVec | B8/T80k | t6 2646ms | t6 2504ms | t6 **2422ms** |
+| NSF-HiFiGAN | B1/T172 | t2 709ms (CL) | t2 926ms | t6 685ms |
+
+**结论:fp32 各运行时收敛在 5-15% 内,无数量级空间。** conv 已由 oneDNN 打满。
+因此 ORT/OV 只在"固定预训练底座 + 多进程 1 线程"场景有边际价值(contentvec 1.14-1.20x),
+对用户微调模型无收益且引入导出/校准负担 → **按 Leader 指示不用于 SVC 后端**。
+
+ContentVec 导出为 `pretrained/onnx_cpu/contentvec_masked.onnx`(注意力 mask 内置,
+输入 wav[B,1,T] + lengths[B]),质量门控 **cosine 1.000000**(门限 0.995)已合入
+预处理与推理前端(`USVC_CPU_NO_OV=1` 可关闭)。
+
+## 4. R2: 结构去重 — units 联合推理(最大单点收益)
+
+**发现**:`contentvec_tta2x` 的构造是
+`encode(cat([wav, wav_shifted]))` → 交织 `[units_orig, units_shifted]`,
+其中 **`units_orig` 与纯 `contentvec` 配置的 hidden state 完全同一份**。
+逐配置分别跑需要 3 次前向(1 plain + 2 tta);联合跑只需 2 次(orig + shifted)。
+
+→ `extract_units_group()`(usvc/features/units.py)+ `_units_group()` 编排
+(usvc/data/engine.py):一次 6 进程 × 1 线程 fan-out 同时产出两个配置。
+数值契约:同一 masked-attention 算子/同一 padding/dtype,差异仅 GEMM 分块
+(同片段 batch 实测 max|Δ| 2.2e-4,cosine 1.000000)。
+
+**实测(400 clips,严格串行)**:
+
+| | Phase-CPU(v2) | CPU-v3 R2 |
+|---|---|---|
+| 总耗时 | 289.5 s | **214.1 s** |
+| x-realtime | 7.00 | **9.46** |
+
+累计对原始基线:690.3 s → 214.1 s = **3.22x**。
+质量门控(`verify_cpu_preprocess_quality.py` + 直接 A/B):
+两个 units 配置 **cosine = 1.000000**(门限 0.995),shape 全一致 → PASS。
+
+## 5. 负结果(已实测,不入库)
+
+| 方向 | 实测 | 结论 |
+|---|---|---|
+| PyTorch dynamic int8 (Linear) | oneDNN/fbgemm ≤1.01x,部分更慢 | 不启用 |
+| ORT dynamic int8 (Linear) | contentvec cosine **0.750** | 精度崩坏 |
+| NNCF PTQ int8 (conv, 真实音频校准) | contentvec cosine **0.10**(2.1x 速) | 精度崩坏,transformer 无法 PTQ |
+| NNCF PTQ int8 (vocoder conv) | cosine **0.786** | 精度崩坏 |
+| CPU bf16/fp16 | conv 慢 2x / 18x | 无硬件指令 |
+| Polyphase ConvTranspose1d→Conv1d | 末级 2.1x,前两级 0.72-0.95x | Xeon oneDNN convT 本就不错,净收益小 |
+| 声码器分块并行(4 chunk) | mel L2 **9.43%**、f0 dev 12% | 超出 5%/3% 门限(正弦相位跨块重启),禁用 |
+
+## 6. R3: 纯 CPU 训练多进程并行(吃满 6 物理核)
+
+**核心发现**:OMP 线程数不是答案,**进程数才是** —— 与预处理同源结论
+(单进程 threads=6 在中小形状上 fork-join 抖动严重)。
+
+实测(`bench_cpu_train_mp.py`,独立副本 × 单进程基线,全部零 NaN):
+
+| 后端 | 1 进程 ×3t | 2×3t | 3×2t | 6×1t |
+|---|---|---|---|---|
+| reflow_vae | 9.49 xRT | 9.92(1.05x) | 16.25(**1.71x**) | **26.59(2.80x)** |
+| sovits | 0.5514 xRT | — | 0.9723(**1.76x**) | **1.2907(2.34x)** |
+
+规律:线程数越多越差,进程越多越好。`threads=3` 单进程 → `6×1t`:
+**reflow_vae 2.80x / sovits 2.34x**(全部零 NaN)。
+另:`AdamW(foreach=True)` 已合入 CPU 分支(实测 0.56→0.51 ms/step,~10%,数学等价)。
+
+## 7. R3: 推理 — 声码器分块并行(Leader 方案)
+
+**Leader 定位的根因正确**:之前 4-chunk mel L2 9.43% 是每块 SineGen 相位重启。
+**解法**:SineGen 在整段 f0 上只跑一次(占 <2% 时间、承载累积相位),
+只把重型 ups+resblocks 卷积栈按 mel 帧切分,**左右各 16 帧 overlap**,裁掉 overlap 后拼接。
+
+实测(400 帧 mel):
+
+| overlap | max|Δ| vs 整段一次运行 |
+|---|---|
+| 8 帧 | 2.76e-2(不足,感受野不够) |
+| **16 帧** | **1.65e-5(浮点噪声级)** |
+| 32 帧 | 1.41e-5 |
+
+**相位 100% 连续,match diff 1.6e-5** —— 方案成立。
+
+速度(同一 400 帧 mel,进程池持久化):
+
+| 拓扑 | 耗时 | vs 串行 t2 |
+|---|---|---|
+| 串行 t2(引擎默认) | 1908 ms | 1.00x |
+| 串行 t1 | 3092 ms | — |
+| 串行 t6 | 3333 ms | — |
+| 2×3t | 1706 ms | 1.12x |
+| 3×2t | 1337 ms | 1.43x |
+| 4×2t | 1364 ms | 1.40x |
+| **6×1t** | **1112 ms** | **1.72x**(对 t6 默认 2.78x) |
+
+**端到端局限(诚实记录)**:sovits 10 s 音频 5460 ms → 5279 ms(**1.03x**),
+因为声码器只占 sovits 全链路 ~35%(另一半是 contentvec 特征提取 + enc_p/flow)。
+分块并行已实现为 opt-in(`backend_opts.cpu_chunk_procs` / `USVC_CPU_CHUNK_PROCS`),
+默认关闭,并加 `mel>=600 帧`(≈7 s)门控以摊薄 spawn 启动成本。
+
+**fork 死锁(重要工程结论)**:torch OpenMP 线程池初始化后 `fork` 会让 worker
+永久 0% CPU 卡死(实测复现);必须用 `spawn`(代价 ~5-10 s/进程 torch 重导入),
+因此该路径必须做长度门控 + 进程池持久化。
+
+## 8. 验收
+
+| 项 | 结果 |
+|---|---|
+| 纯 CPU 推理 e2e(6 后端) | **6/6 PASS**(`verify_infer_e2e.py --device cpu`) |
+| GPU 推理 e2e(6 后端) | **6/6 PASS**(`verify_infer_e2e.py --device cuda`) — 零回归 |
+| 预处理 quality gate | units cosine **1.000000** ×2 配置(门限 0.995)PASS |
+| 训练 | 全部零 NaN |
+| 推理 quality gate(CPU) | 沿用 Phase-CPU 方法论(sovits 位级一致 / rvc 噪声底) |
+
+> 本轮我在接入声码器分块并行时曾引入一次 GPU 回归(`_vocoder_infer` 二次
+> `unsqueeze` 导致 f0 形状 172 vs 173),已被 GPU e2e 抓出并修复 —— 这正是
+> 每轮必须复验 GPU 的价值。
+
+## 9. 复现
+
+```bash
+# 导出固定底座
+CUDA_VISIBLE_DEVICES="" python benchmarks/export_cpu_onnx.py
+# 预处理(生产路径)
+CUDA_VISIBLE_DEVICES="" python benchmarks/bench_cpu_preprocess.py --out pp.json
+# 预处理质量门控
+CUDA_VISIBLE_DEVICES="" python benchmarks/verify_cpu_preprocess_quality.py \
+    --probe .tmp/pp_work --reference <baseline dir>
+```

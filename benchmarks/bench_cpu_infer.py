@@ -27,6 +27,7 @@ sys.path.insert(0, str(REPO / "benchmarks"))
 from verify_infer_e2e import BACKEND_OPTS, make_ckpt_yaml, synth_test_wav  # noqa: E402
 
 INFER_BACKENDS = ("rift_dit", "ddsp6", "diffusion", "reflow_vae", "sovits", "rvc")
+DURATION = 2.0
 
 
 def infer_cpu(backend: str, tmp: Path, reps: int, warmup: int, half: bool = False,
@@ -37,7 +38,7 @@ def infer_cpu(backend: str, tmp: Path, reps: int, warmup: int, half: bool = Fals
     yaml_path, ckpt = make_ckpt_yaml(tmp, backend, BACKEND_OPTS[backend], f"{backend}_bench.ckpt")
     inp = tmp / "in.wav"
     if not inp.exists():
-        synth_test_wav(inp)
+        synth_test_wav(inp, duration=DURATION)
     info = sf.info(str(inp))
     dur = info.frames / info.samplerate
 
@@ -74,8 +75,11 @@ def main():
     ap.add_argument("--steps", type=int, default=None)
     ap.add_argument("--out", default=None)
     ap.add_argument("--keep-tmp", action="store_true")
+    ap.add_argument("--duration", type=float, default=2.0, help="synthetic input duration (s)")
     args = ap.parse_args()
 
+    global DURATION
+    DURATION = float(args.duration)
     backends = INFER_BACKENDS if args.all else [args.backend]
     tmp = Path(tempfile.mkdtemp(prefix="usvc_cpu_infer_"))
     results = {}

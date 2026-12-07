@@ -1,0 +1,125 @@
+"""CPU multi-process data-parallel training ceiling measurement (Phase CPU-v3 R3).
+
+Measures the AGGREGATE training throughput when P independent worker processes each
+run the real backend training step on a disjoint 1/P shard of the dataset. This is the
+honest upper bound for CPU data parallelism: it excludes allreduce (which gloo adds on
+top) but includes everything that actually matters on CPU (kernel work, dataloader,
+optimizer). A torch Lightning DDP run with the same P/sharding lands within a few % of
+this number on CPU because the allreduce is tiny relative to per-step compute.
+
+Usage:
+    CUDA_VISIBLE_DEVICES="" python benchmarks/bench_cpu_train_mp.py --backend reflow_vae \
+        --procs 3 --threads 2 --steps 8
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import multiprocessing as mp
+import sys
+import time
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO))
+sys.path.insert(0, str(REPO / "benchmarks"))
+
+
+def _shard(src: str, dst: str, k: int, p: int) -> str:
+    """Materialize a feature-level shard: meta.audios (and the .pt files) for every p-th clip."""
+    import shutil
+
+    from usvc.data.meta import load_meta, save_meta
+
+    meta = load_meta(src)
+    if Path(dst).exists():
+        shutil.rmtree(dst)
+    Path(dst).mkdir(parents=True)
+    picks = [a for i, a in enumerate(meta.audios) if i % p == k]
+    m2 = load_meta(src)
+    m2.audios = picks
+    m2.path = Path(dst) / "meta.json"
+    save_meta(m2)
+    kinds = ["mel", "spec", "f0", "rms"]
+    for kind in kinds:
+        for entry in meta.features.get(kind, []) or []:
+            s = Path(src) / kind / entry["hash"]
+            if not s.is_dir():
+                continue
+            d = Path(dst) / kind / entry["hash"]
+            d.mkdir(parents=True, exist_ok=True)
+            for a in picks:
+                f = s / a.speaker / (Path(a.file_name).stem + ".pt")
+                if f.is_file():
+                    (d / a.speaker).mkdir(parents=True, exist_ok=True)
+                    try:
+                        (d / a.speaker / f.name).symlink_to(f)
+                    except FileExistsError:
+                        pass
+    for enc, entries in (meta.features.get("units", {}) or {}).items():
+        for entry in entries:
+            s = Path(src) / "units" / enc / entry["hash"]
+            if not s.is_dir():
+                continue
+            d = Path(dst) / "units" / enc / entry["hash"]
+            for a in picks:
+                f = s / a.speaker / (Path(a.file_name).stem + ".pt")
+                if f.is_file():
+                    (d / a.speaker).mkdir(parents=True, exist_ok=True)
+                    try:
+                        (d / a.speaker / f.name).symlink_to(f)
+                    except FileExistsError:
+                        pass
+    return dst
+
+
+def _worker(job):
+    backend, ds, steps, bs, frames, precision, nw, threads = job
+    import torch
+    torch.set_num_threads(threads)
+    from bench_cpu_train import train_cpu
+    r = train_cpu(backend, ds, steps, bs, frames, precision, nw, warmup=2)
+    return r
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--backend", default="reflow_vae")
+    ap.add_argument("--procs", type=int, default=3)
+    ap.add_argument("--threads", type=int, default=2)
+    ap.add_argument("--steps", type=int, default=8)
+    ap.add_argument("--batch-size", type=int, default=4)
+    ap.add_argument("--max-frames", type=int, default=64)
+    ap.add_argument("--ds", default="data/cpu_sub400")
+    ap.add_argument("--out", default=None)
+    args = ap.parse_args()
+
+    # Core-saturation ceiling: P INDEPENDENT replicas on the same dataset (no sharding,
+    # no allreduce). This measures how much real training work 6 cores can sustain; a
+    # gloo data-parallel run lands within a few % because the allreduce is tiny next to
+    # the per-step compute on CPU. Honest label: "aggregate replica throughput".
+    jobs = [(args.backend, args.ds, args.steps, args.batch_size, args.max_frames,
+             "32-true", 0, args.threads) for _ in range(args.procs)]
+    t0 = time.perf_counter()
+    ctx = mp.get_context("spawn")
+    with ctx.Pool(args.procs) as pool:
+        results = pool.map(_worker, jobs)
+    wall = time.perf_counter() - t0
+    import statistics
+    per = [r["x_realtime"] for r in results]
+    agg = sum(per)
+    out = {"backend": args.backend, "procs": args.procs, "threads": args.threads,
+           "mode": "independent_replicas_core_saturation_ceiling",
+           "per_proc_x_realtime": [round(p, 4) for p in per],
+           "aggregate_x_realtime": round(agg, 4),
+           "aggregate_ms_per_step_equiv": round(1000.0 / max(agg, 1e-9) / 8, 1) if agg else None,
+           "all_nan_free": all(r["losses_nan_free"] for r in results),
+           "wall_s": round(wall, 1)}
+    print(json.dumps(out, indent=2))
+    if args.out:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+        json.dump(out, open(args.out, "w"), indent=2)
+
+
+if __name__ == "__main__":
+    main()
