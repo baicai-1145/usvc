@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R10 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R11 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -296,3 +296,54 @@ R8 铁律复测也证明单 stage 收益 <1ms。**裁决: 不做 m_source 融合
    capture 非法点，需在该库源码层做设备/流约束，代价评估后决定是否值得
 2. diffusion 训练步（106.8ms）的 denoise_fn 融合（convnext 的 DWConv/AdaLN）
 3. 推理端复利: sovits/rvc 的 vocoder_fused 已证无益，转而做 **decoder 推理 graph**
+
+## 17. R11 本轮结果 —— 🏆 7/7 全系大满贯达成
+
+### Target 1 ✅✅✅ rift_dit 全步训练 CUDA Graph 打通 → 7/7 全后端覆盖
+**最后精确根因（第 59 行）**：
+```python
+drop_speaker = drop_speaker[torch.randperm(B)]   # ← CPU tensor 作索引
+```
+`torch.randperm(B)` 默认落在 CPU，随后用作索引 → **unpinned host→device 拷贝**，
+capture 直接拒绝。改为 `torch.randperm(B, device=dev)` 后一次通过。
+（RoPE 表在 R6 已预计算并缓存，其余 CPU 张量迁设备也已就位 —— 这是唯一剩余的非法点。）
+
+| 后端 | eager | R11 graph | 提速 | 门控 |
+|---|---|---|---|---|
+| **rift_dit** | 234.2 ms | **205.6 ms** | **1.14x** | 100/100 精确，零 NaN |
+configs/rift_dit_pretrain.yaml 已设 `cuda_graph_step: true`。
+
+**全系训练覆盖 7/7**:
+| 后端 | ms/step |
+|---|---|
+| reflow_shallow | 73.4 |
+| reflow_vae | 76.8 |
+| diffusion | 106.8 |
+| **ddsp6** | 112.9 |
+| sovits | 165.9 |
+| rvc | 201.6 |
+| **rift_dit** | **205.6** |
+
+### Target 2 ⚠️ 诚实负结果：Triton DWConv 全面慢于 cuDNN（不启用）
+真实 ConvNeXt 形状实测（reflow_vae/diffusion 的 inner=C*4, K=5）:
+| 形状 | cuDNN | Triton | 比值 |
+|---|---|---|---|
+| C2048 K5 T172 bf16 | 0.081 ms | 0.229 ms | **0.35x** |
+| C2048 K5 T344 bf16 | 0.148 ms | 0.181 ms | **0.82x**（最好情况）|
+| C2048 K5 T344 fp16 | 0.083 ms | 0.150 ms | 0.55x |
+| C1024 K5 T172 fp16 | 0.059 ms | 0.157 ms | 0.38x |
+| C512 K5 T172 bf16 | 0.030 ms | 0.147 ms | 0.21x |
+**训练相关的前向+反向**（C2048 K5 T344 bf16）: cuDNN 0.513ms vs Triton 0.830ms = **0.706x**
+数值差 maxdiff ≤ 2e-3（bf16 ULP 级）。**裁决: 不启用**。cuDNN 的 depthwise 已接近
+带宽上限，手写 Triton 的额外 launch/索引开销无法收回。configs 保持 `triton_dwconv: false`。
+
+## 18. 全Period终点状态（R11 末）
+**训练**: 7/7 全后端全步 CUDA Graph，全部精确 max_steps + 零 NaN
+**推理**: 6/7 有 graph（diffusion R10 新增采样循环单图 93x→146x）
+**关键铁律**: 每一项默认开启都经过实测端到端对比，负结果如实记录（vocoder_fused、
+fused_disc、decoder Triton 白名单、Triton DWConv 四项负结果全部保留文档）
+
+## 19. R12 候选靶点
+1. diffusion 训练步 106.8ms 的 denoise_fn 内部优化（非 DWConv，而是 AdaLN/attn）
+2. sovits/rvc 推理端 decoder CUDA graph（生成器解码链）
+3. 训练侧 dataloader 再压（当前 102ms wall）
