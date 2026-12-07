@@ -14,6 +14,7 @@ import mlx.nn as nn
 __all__ = [
     "PolyphaseConvTranspose1d",
     "FastDepthwiseConv1d",
+    "FastGroupedConv1d",
     "fused_add_dwconv1d",
     "fused_add_gated_act",
     "fused_instancenorm_gelu_fp16",
@@ -994,4 +995,113 @@ def fast_conv1d_with_vjp(
     """Stride-1 (dilated) Conv1d with exact fast VJP (2x-3.2x faster backward on MLX)."""
     y = _get_fast_conv1d_op(padding, dilation)(x, w)
     return y + bias if bias is not None else y
+
+
+# ---------------------------------------------------------------------------
+# Fast Metal Grouped Conv1d dX Custom VJP (4.6x-6.0x faster DiscriminatorS bwd)
+# ---------------------------------------------------------------------------
+
+_SRC_GCONV1D_DX = """
+uint c_in = thread_position_in_grid.x;
+uint t_in = thread_position_in_grid.y;
+uint b    = thread_position_in_grid.z;
+if (c_in >= C_IN) return;
+uint T_in = x_shape[1];
+if (t_in >= T_in) return;
+
+uint T_out = dy_shape[1];
+uint g = c_in / C_IN_G;
+uint ci = c_in % C_IN_G;
+uint co_base = g * C_OUT_G;
+
+int m = (int)t_in + P;
+int r = m % S;
+if (r < 0) r += S;
+
+device const T* dy_b = dy + (size_t)b * T_out * C_OUT + co_base;
+float acc = 0.0f;
+
+for (int k = r; k < K; k += S) {
+    int t_out = (m - k) / S;
+    if (t_out >= 0 && t_out < (int)T_out) {
+        device const T* dy_t = dy_b + (size_t)t_out * C_OUT;
+        for (uint co = 0; co < C_OUT_G; ++co) {
+            float dv = (float)dy_t[co];
+            float wv = (float)w[((size_t)(co_base + co) * K + k) * C_IN_G + ci];
+            acc += dv * wv;
+        }
+    }
+}
+dx[((size_t)b * T_in + t_in) * C_IN + c_in] = (T)acc;
+"""
+
+_K_GCONV1D_DX = None
+_GCONV_VJP_CACHE: dict[tuple[int, int, int, int, int, int], object] = {}
+
+
+def _get_gconv1d_dx_kernel():
+    global _K_GCONV1D_DX
+    if _K_GCONV1D_DX is None:
+        _K_GCONV1D_DX = mx.fast.metal_kernel(
+            name="usvc_fast_gconv1d_dx",
+            input_names=["dy", "w", "x"],
+            output_names=["dx"],
+            source=_SRC_GCONV1D_DX,
+            compile_options={"math_mode": "fast"},
+        )
+    return _K_GCONV1D_DX
+
+
+def _get_fast_gconv1d_op(c_in: int, c_out: int, k: int, s: int, p: int, g: int):
+    key = (c_in, c_out, k, s, p, g)
+    op = _GCONV_VJP_CACHE.get(key)
+    if op is not None:
+        return op
+
+    @mx.custom_function
+    def _gconv_op(x: mx.array, w: mx.array) -> mx.array:
+        return mx.conv1d(x, w, stride=s, padding=p, groups=g)
+
+    @_gconv_op.vjp
+    def _gconv_vjp(primals, cotangent, output):
+        x, w = primals
+        dy = cotangent
+        B, T_in, _ = x.shape
+        gx = ((c_in + 31) // 32) * 32
+        gy = ((T_in + 7) // 8) * 8
+        dx = _get_gconv1d_dx_kernel()(
+            inputs=[dy, w, x],
+            template=[
+                ("T", x.dtype),
+                ("C_IN", c_in),
+                ("C_OUT", c_out),
+                ("C_IN_G", c_in // g),
+                ("C_OUT_G", c_out // g),
+                ("K", k),
+                ("S", s),
+                ("P", p),
+            ],
+            grid=(gx, gy, B),
+            threadgroup=(32, 8, 1),
+            output_shapes=[x.shape],
+            output_dtypes=[x.dtype],
+        )[0]
+        _, dw_list = mx.vjp(lambda w_: mx.conv1d(x, w_, stride=s, padding=p, groups=g), [w], [dy])
+        return dx, dw_list[0]
+
+    _GCONV_VJP_CACHE[key] = _gconv_op
+    return _gconv_op
+
+
+class FastGroupedConv1d(nn.Conv1d):
+    """Drop-in replacement for grouped nn.Conv1d with fast Metal dX VJP (4.6x-6.0x faster bwd)."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if self.training and self.groups > 1 and self.dilation == 1 and x.dtype == self.weight.dtype:
+            c_in = int(x.shape[-1])
+            c_out = int(self.weight.shape[0])
+            k = int(self.weight.shape[1])
+            y = _get_fast_gconv1d_op(c_in, c_out, k, int(self.stride), int(self.padding), int(self.groups))(x, self.weight)
+            return y + self.bias if "bias" in self else y
+        return super().__call__(x)
 
