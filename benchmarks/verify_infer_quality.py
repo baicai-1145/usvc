@@ -76,7 +76,10 @@ def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backends", default="sovits,rvc")
     args = ap.parse_args()
+    import atexit
+    import shutil
     tmp = Path(tempfile.mkdtemp(prefix="usvc_iq_"))
+    atexit.register(shutil.rmtree, tmp, True)   # Phase-4-R7: never leak staged inputs
     rows = []
     for backend in args.backends.split(","):
         yaml_path, ckpt, wav_in = synth_pair(tmp, backend)

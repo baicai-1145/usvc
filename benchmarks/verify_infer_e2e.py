@@ -120,7 +120,13 @@ def main():
 
     from usvc.infer.engine import InferenceEngine
 
+    import atexit
+    import shutil
     tmp = Path(tempfile.mkdtemp(prefix="usvc_infer_"))
+    # Phase-4-R7: these dirs hold generated checkpoints + wavs (~900 MB per run).
+    # Without cleanup every verification leaked one directory into /tmp and
+    # eventually filled the disk (observed ENOSPC during this phase).
+    atexit.register(shutil.rmtree, tmp, True)
     input_wav = tmp / "in.wav"
     synth_test_wav(input_wav)
 
