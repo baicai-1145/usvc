@@ -13,6 +13,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._fast_conv import fused_instancenorm_gelu_fp16
+
 __all__ = ["ContentVec", "contentvec_from_hf_ckpt"]
 
 # HF hubert-base 固定常量
@@ -43,6 +45,14 @@ class _ConvLayer(nn.Module):
     def __call__(self, x, valid_lens=None):
         x = self.conv(x)  # NLC
         if self.layer_norm is not None:
+            if (
+                not self.training
+                and x.dtype == mx.float16
+                and self.layer_norm.weight.dtype == mx.float16
+            ):
+                return fused_instancenorm_gelu_fp16(
+                    x, self.layer_norm.weight, self.layer_norm.bias, valid_lens=valid_lens
+                )
             if valid_lens is not None:
                 T = x.shape[1]
                 m = (mx.arange(T)[None, :, None] < valid_lens[:, None, None]).astype(mx.float32)
