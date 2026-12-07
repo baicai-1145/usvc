@@ -26,18 +26,16 @@ class InferFeatures:
         self._gpu_enabled = device == "cuda"
 
     def _gpu_resample(self, wav, orig_sr, target_sr):
-        # torchaudio GPU sinc resample (0.15ms vs CPU soxr 6ms; SNR 55dB 可接受)
+        # pure-torch polyphase GPU resample (torchaudio-formulation-equivalent,
+        # usvc/features/resample.py — no torchaudio dependency, Windows-safe,
+        # and bit-consistent between training preprocessing and inference).
         import numpy as np
         if orig_sr == target_sr:
             return np.ascontiguousarray(wav, dtype=np.float32)
-        import torchaudio
-        rs = self._gpu_resamplers.get((orig_sr, target_sr))
-        if rs is None:
-            rs = torchaudio.transforms.Resample(orig_sr, target_sr,
-                                                dtype=torch.float32).to(self.device)
-            self._gpu_resamplers[(orig_sr, target_sr)] = rs
-        return rs(torch.as_tensor(wav, dtype=torch.float32,
-                                  device=self.device)).cpu().numpy()
+        from ..features.resample import resample_batch
+        x = torch.as_tensor(wav, dtype=torch.float32, device=self.device)
+        y, _ = resample_batch(x[None, :], [x.shape[0]], orig_sr, target_sr)
+        return y[0].cpu().numpy()
 
     def _get_f0_extractor(self, method: str) -> F0Extractor:
         # 运行时切换 f0 提取器 (rmvpe/fcpe); 参数复制 spec.f0, 只换 extractor 名
@@ -173,6 +171,7 @@ class InferFeatures:
             w_in = wav_gpu.unsqueeze(0)
             f0_native = fcpe(w_in, sr=self.sr, decoder_mode=f0ext.fcpe_decoder,
                              threshold=f0ext.fcpe_threshold).float().squeeze()
+            f0_native = torch.nan_to_num(f0_native, nan=0.0, posinf=0.0, neginf=0.0)  # fp16 fcpe NaN == fp32 unvoiced
             # native 100Hz grid -> hop grid, torch 线性插值 (np.interp 语义)
             Tn = min(int(round(wav_gpu.shape[0] / self.sr * 100.0)), f0_native.shape[0])
             f0n = f0_native[:Tn]
@@ -213,17 +212,15 @@ class InferFeatures:
         return self._gx
 
     def _gpu_resample_t(self, wav_gpu, orig_sr, target_sr):
-        """GPU tensor in/out 版 resample (torchaudio sinc, 与 _gpu_resample 同一 kernel)。"""
+        """GPU tensor in/out 版 resample (与 _gpu_resample 同一 pure-torch kernel)。"""
         if orig_sr == target_sr:
             return wav_gpu.float()
-        key = (orig_sr, target_sr)
-        rs = self._gpu_resamplers.get(key)
-        if rs is None:
-            import torchaudio
-            rs = torchaudio.transforms.Resample(orig_sr, target_sr,
-                                                dtype=torch.float32).to(self.device)
-            self._gpu_resamplers[key] = rs
-        return rs(wav_gpu.float())
+        from ..features.resample import resample_batch
+        w = wav_gpu.float()
+        if w.dim() == 1:
+            w = w[None, :]
+        y, _ = resample_batch(w, [w.shape[-1]], orig_sr, target_sr)
+        return y[0] if wav_gpu.dim() == 1 else y
 
 
 def synth_test_wav(path, sr=44100, duration=2.0, f0_base=220.0) -> np.ndarray:

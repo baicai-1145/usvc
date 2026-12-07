@@ -23,9 +23,13 @@ dataset_dir: data/my_dataset       # 预处理后的数据集目录
 exp_dir: experiments/reflow_vae
 
 # ---- 训练超参 ----
-batch_size: 48                     # 原项目默认 48
-max_frames: 172                    # 训练片段 (帧), 对应原项目 duration=2s @ 44.1k/512
-num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
+batch_size: 256                    # [可调] Phase-4-R12 吞吐甜点: bs256/f344 实测
+                                   #   27664 audio-hours/hour @ 8.34GB peak (原 bs48/f172 仅
+                                   #   10660, 即 2.6x)。再大 (bs256/f512) 会 OOM。
+max_frames: 344                    # 训练片段 (帧) ≈ 4s @ 44.1k/512
+num_workers: 6                     # [可调] Phase-4-R13: 6 是实测吞吐顶点
+                                   #   (reflow_vae bs256: nw2=1137ms/p50, nw6=49ms,
+                                   #    nw8 反降到 1797x —— CPU 核竞争。长跑 1896x vs nw2 1696x)
 max_steps: 500000
 val_interval: 2000
 save_interval: 2000
@@ -49,6 +53,9 @@ grad_clip: 1.0                     # 原项目 clip_grad_value_(1)
 
 # ---- 模型架构 ----
 backend_opts:
+  cuda_graph_step: true              # [可调] Phase-4-R6: 全步训练 CUDA graph（bf16 绕开 GradScaler +
+                                     #   显式推进 Lightning manual step 计数, max_steps 精确; 实测 reflow_vae
+                                     #   稳态 107.7 -> 50.0 ms/step (2.15x), 收敛零 NaN
   back_bone: lynxnet               # [可调] lynxnet (NaiveV2Diff) | wavenet
   n_layers: 6                      # [可调] 层数: lynxnet 用 6, wavenet 用 20
   n_chans: 512                     # [可调] 速度网络通道数

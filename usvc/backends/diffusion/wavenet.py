@@ -60,6 +60,10 @@ class ResidualBlock(nn.Module):
     def forward(self, x, conditioner, diffusion_step):
         return self._fwd(x, conditioner, diffusion_step, lambda t, c: c(t))
 
+    def forward_cl_train(self, x, conditioner, diffusion_step, conv2d_fn):
+        # Phase-4-R6: 训练态 CL —— 与 _fwd 同构，只是 conv 用现算显式-CL 权重版本
+        return self._fwd(x, conditioner, diffusion_step, conv2d_fn)
+
     def forward_cl(self, x, conditioner, diffusion_step, conv2d_fn):
         return self._fwd(x, conditioner, diffusion_step, conv2d_fn)
 
@@ -79,6 +83,8 @@ class WaveNet(nn.Module):
         nn.init.zeros_(self.output_projection.weight)
 
     def forward(self, spec, diffusion_step, cond):
+        if getattr(self, "_use_cl_train", False) and torch.is_grad_enabled():
+            return self.forward_cl_train(spec, diffusion_step, cond)
         if getattr(self, "_use_cl", False):
             return self.forward_cl(spec, diffusion_step, cond)
         x = F.relu(self.input_projection(spec.squeeze(1)))  # [B,1,M,T] -> [B,M,T]
@@ -90,6 +96,22 @@ class WaveNet(nn.Module):
         x = torch.sum(torch.stack(skip), dim=0) / sqrt(len(self.residual_layers))
         x = F.relu(self.skip_projection(x))
         return self.output_projection(x)[:, None, :, :]  # [B,M,T] -> [B,1,M,T]
+
+    def forward_cl_train(self, spec, diffusion_step, cond):
+        """Phase-4-R6: 训练态 CL —— 权重现算并显式 channels_last（无缓存），
+        激活全程 NHWC，消除 graph capture 内的布局转换拷贝。"""
+        from ...nn.cl_helper import conv2d_cl_train
+        x = spec.transpose(1, 2).to(memory_format=torch.channels_last)
+        x = F.relu(conv2d_cl_train(x, self.input_projection))
+        ds = self.mlp(self.diffusion_embedding(diffusion_step))
+        cond4 = cond.unsqueeze(2).to(memory_format=torch.channels_last)
+        skip = []
+        for l in self.residual_layers:
+            x, s = l.forward_cl_train(x, cond4, ds, conv2d_cl_train)
+            skip.append(s)
+        x = torch.sum(torch.stack(skip), dim=0) / sqrt(len(self.residual_layers))
+        x = F.relu(conv2d_cl_train(x, self.skip_projection))
+        return conv2d_cl_train(x, self.output_projection).transpose(1, 2)
 
     def forward_cl(self, spec, diffusion_step, cond):
         # 网络内零布局转换：spec [B,1,M,T] -> [B,M,1,T] CL，mel 作通道

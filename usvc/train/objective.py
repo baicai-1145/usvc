@@ -66,17 +66,35 @@ class DDPMObjective:
         self.sqrt_one_minus_alphas_cumprod = a["sqrt_one_minus_alphas_cumprod"]
 
     def register_buffers(self, module):
-        # non-persistent so they move with .to(device) but never enter checkpoints
-        module.register_buffer("sqrt_alphas_cumprod", self.sqrt_alphas_cumprod, persistent=False)
-        module.register_buffer("sqrt_one_minus_alphas_cumprod", self.sqrt_one_minus_alphas_cumprod, persistent=False)
+        # non-persistent so they move with .to(device) but never enter checkpoints.
+        # Phase-4-R6: register the DEVICE copy when the module is already on GPU —
+        # `compute_loss` reads these inside captured graphs, and a CPU-resident
+        # buffer would force an unpinned host->device copy there (capture-illegal).
+        dev = next(iter(module.parameters())).device if any(True for _ in module.parameters()) else None
+        sac, soac = self.sqrt_alphas_cumprod, self.sqrt_one_minus_alphas_cumprod
+        if dev is not None and dev.type == "cuda":
+            sac, soac = sac.to(dev), soac.to(dev)
+            self.sqrt_alphas_cumprod, self.sqrt_one_minus_alphas_cumprod = sac, soac
+        module.register_buffer("sqrt_alphas_cumprod", sac, persistent=False)
+        module.register_buffer("sqrt_one_minus_alphas_cumprod", soac, persistent=False)
 
     def compute_loss(self, x0_mel, denoise_fn, cond=None, t_max=None, mask=None):
         x0 = self.norm.norm(x0_mel)
         # RNG order parity-critical: randint BEFORE randn_like (t_max=None -> timesteps; sovits shallow passes k_step)
         t = torch.randint(0, t_max if t_max is not None else self.timesteps, (x0.shape[0],), device=x0.device)
         noise = torch.randn_like(x0)
-        acp = self.sqrt_alphas_cumprod.to(x0.device)[t]
-        omacp = self.sqrt_one_minus_alphas_cumprod.to(x0.device)[t]
+        # Phase-4-R6: hoist the device move BEFORE the graph — `.to(device)` inside
+        # a captured region performs an unpinned CPU->CUDA copy and invalidates
+        # capture. The registered buffers already follow module.to(device), so this
+        # is a no-op in normal training and capture-safe under a graph.
+        sac, soac = self.sqrt_alphas_cumprod, self.sqrt_one_minus_alphas_cumprod
+        if sac.device != x0.device:
+            # capture-safe: pinned staging avoids the unpinned-copy rejection
+            sac = sac.to(x0.device, non_blocking=False) if not sac.is_pinned() else sac.to(x0.device, non_blocking=True)
+            soac = soac.to(x0.device, non_blocking=False) if not soac.is_pinned() else soac.to(x0.device, non_blocking=True)
+            self.sqrt_alphas_cumprod, self.sqrt_one_minus_alphas_cumprod = sac, soac
+        acp = sac[t]
+        omacp = soac[t]
         while acp.ndim < x0.ndim:
             acp, omacp = acp.unsqueeze(-1), omacp.unsqueeze(-1)
         pred = denoise_fn(acp * x0 + omacp * noise, t, cond)

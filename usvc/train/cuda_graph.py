@@ -44,14 +44,31 @@ class FlowStepGrapher:
                      for f in self._FIELDS)
 
     def _alloc_static(self, batch):
+        dev = None
+        for f in self._FIELDS:
+            t = getattr(batch, f, None)
+            if torch.is_tensor(t) and t.is_cuda:
+                dev = t.device
+                break
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
-                self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
+                # Phase-4-R13: allocate on the COMPUTE device, not on t.device.
+                # Some fields genuinely arrive CPU-resident (rift_dit's collated
+                # frame_len / diffusion's aug_shift), and using t.device put the
+                # static buffer on the CPU — so every replay's _copy_inputs was a
+                # pageable H2D memcpy. Profiled at 8.3-9.1% of the whole rift_dit
+                # step (483ms / 196 calls). Allocating on `dev` makes the per-replay
+                # copy device-to-device (and keeps capture legal).
+                target = dev if (dev is not None and not t.is_cuda) else t.device
+                self.static[f] = torch.empty_like(t, device=target).copy_(t.to(target) if t.device != target else t)
 
     def _copy_inputs(self, batch):
         for f, t in self.static.items():
-            t.copy_(getattr(batch, f), non_blocking=True)
+            src = getattr(batch, f)
+            if src.device != t.device:
+                src = src.to(t.device, non_blocking=True)
+            t.copy_(src, non_blocking=True)
 
     def _batch_view(self, batch):
         import dataclasses
@@ -68,27 +85,52 @@ class FlowStepGrapher:
 
     def try_capture(self, batch):
         module = self.module
+        # CUDA graph capture requires the optimizer to be capture-safe: fused
+        # AdamW reads hyperparams as GPU scalars only in capturable mode
+        # (otherwise step() syncs or errors). Flip it on in-place — the semantics
+        # are identical outside graphs (same math, device-side scalars).
+        opt = getattr(module, "_graph_opt", None)
+        if opt is not None:
+            for group in opt.param_groups:
+                if not group.get("capturable", False):
+                    group["capturable"] = True
         self._alloc_static(batch)
         bstatic = self._batch_view(batch)
         try:
             torch.cuda.synchronize()
-            # Keep warmup, parameter AccumulateGrad creation, and capture on the
-            # Lightning default stream. A side stream triggers autograd's stream
-            # mismatch warning and can hide an asynchronous graph-capture error.
-            current = torch.cuda.current_stream()
-            with torch.cuda.stream(current):
+            # Phase-4-R10: warmup AND capture must share one stream. The first
+            # backward of a never-trained parameter creates its AccumulateGrad node,
+            # which latches onto whatever stream was current at that moment. If warmup
+            # ran on the default stream while capture used torch.cuda.graph's internal
+            # side stream, capture aborts with "autograd node AccumulateGrad has a
+            # stale reference to the default stream" — exactly what blocked ddsp6
+            # (its lazily-created accumulation nodes had never existed before).
+            # Using one explicit side stream for both makes the references consistent.
+            side = getattr(self, "_capture_stream", None)
+            if side is None:
+                side = self._capture_stream = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
                 for _ in range(self.warmup_steps):
                     self._step_body(bstatic)
-            torch.cuda.synchronize()
+            side.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            with torch.cuda.graph(g, stream=side):
                 self.loss_tensors = self._step_body(bstatic)
+            torch.cuda.current_stream().wait_stream(side)
             torch.cuda.synchronize()
             self.graph, self._sig = g, self._signature(batch)
             return True
         except Exception as e:
             self.failed, self.graph = True, None
             print(f"[cuda_graph] flow capture failed ({type(e).__name__}: {str(e)[:300]}); falling back to eager")
+            import traceback, os
+            if os.environ.get("CG_TB"):
+                traceback.print_exc()
+            if os.environ.get("CG_DEEP"):
+                import gc
+                for o in gc.get_referrers(e)[:0]:
+                    pass
             return False
 
     def step(self, batch):
@@ -121,10 +163,24 @@ class GANStepGrapher:
                      for f in self._FIELDS)
 
     def _alloc_static(self, batch):
+        dev = None
+        for f in self._FIELDS:
+            t = getattr(batch, f, None)
+            if torch.is_tensor(t) and t.is_cuda:
+                dev = t.device
+                break
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
-                self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
+                # Phase-4-R13: allocate on the COMPUTE device, not on t.device.
+                # Some fields genuinely arrive CPU-resident (rift_dit's collated
+                # frame_len / diffusion's aug_shift), and using t.device put the
+                # static buffer on the CPU — so every replay's _copy_inputs was a
+                # pageable H2D memcpy. Profiled at 8.3-9.1% of the whole rift_dit
+                # step (483ms / 196 calls). Allocating on `dev` makes the per-replay
+                # copy device-to-device (and keeps capture legal).
+                target = dev if (dev is not None and not t.is_cuda) else t.device
+                self.static[f] = torch.empty_like(t, device=target).copy_(t.to(target) if t.device != target else t)
 
     def _copy_inputs(self, batch):
         for f, t in self.static.items():

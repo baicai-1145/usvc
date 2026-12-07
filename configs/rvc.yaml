@@ -23,14 +23,16 @@ batch_size: 16                     # [可调] task-7 吞吐顶点 b16f512 (16.5M
                                    #   encoder/flow/posterior 按 batch×frames 线性但相对 decoder 是小头 → frames 几乎免费,
                                    #   即使 f512 在 m4s 上有 22% padding 浪费后 effective 吞吐仍最高。VRAM 饱和对照见 RESULTS.md
 max_frames: 512                    # [可调] 训练片段长度(帧), 需 > segment_size
-num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
+num_workers: 6                     # [可调] Phase-4-R13: 6 是实测吞吐顶点
+                                   #   (reflow_vae bs256: nw2=1137ms/p50, nw6=49ms,
+                                   #    nw8 反降到 1797x —— CPU 核竞争。长跑 1896x vs nw2 1696x)
 max_steps: 500000                  # [可调] 总训练步数
 val_interval: 2000                 # [可调] 验证间隔(步)
 save_interval: 2000                # [可调] checkpoint 保存间隔(步)
 limit_val_batches: 0               # 跳过验证 (sample 慢; 开启设 1.0)
 # Checkpoint 策略: 保留完整 checkpoint (权重+优化器), 可从任意 checkpoint 完美 resume
 keep_last_n: 5                    # 保留最近 N 个 checkpoint + last (-1 = 全保留)
-precision: bf16-mixed              # [可调] bf16 AMP (GAN 已验证近无损)
+precision: 16-mixed               # [可调] fp16 AMP (Phase-2 实测: 300-step 收敛无损且略快于 bf16; 可回退 bf16-mixed)
 
 # ---- 优化器 (GAN: G/D 双优化器, 用相同配置) ----
 optimizer:
@@ -50,8 +52,17 @@ backend_opts:
   num_speaker: 1                   # [可调] 说话人数 (= spk_embed_dim, 原项目 1 人多用 200)
   segment_size: 20                 # [可调] 训练片段(帧), 原项目 segment_size//hop; 必须 < max_frames
   use_spectral_norm: false         # [可调] 判别器 spectral norm (原项目默认 false)
-  cuda_graph_step: true            # task-7 默认开启: 全步 CUDA graph 捕获 (数学等价 kernel 重放,
+  cuda_graph_step: true              # [可调] Phase-4-R8: GAN 全步 CUDA graph (bf16 免 GradScaler +
+                                     #   双优化器 step 记账归一化 + tensor-lr scheduler)
+                                     #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                    #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
+  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+                                     #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
+                                     #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
+                                     #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;
+                                     #   保留 opt-in 供 kernel 级研究。
+  channels_last_gen: true            # [可调] Phase-4-R5: RVC NSF decoder NHWC 直通训练
+                                     #   消除 cudnn 内部 nchw<->nhwc 往返; 无 channels_last 激活膨胀
 
   # RVC 采样率 (影响 mel 配置, 通常不改)
   sr: 48000                        # [可调] 采样率: 32000 | 40000 | 48000

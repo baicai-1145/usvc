@@ -11,9 +11,11 @@ class BaseSVCModule(LightningModule):
         super().__init__()
         self.cfg = cfg
         self._use_cuda_graph = bool((cfg.backend_opts or {}).get("cuda_graph_step", False)) and torch.cuda.is_available()
-        if self._use_cuda_graph and getattr(cfg.schedule, "type", None):
-            print("[cuda_graph] disabled: lr schedule configured (frozen-graph lr is constant)")
-            self._use_cuda_graph = False
+        # Phase-4-R3: schedules no longer mutex with CUDA graph — the capturable AdamW
+        # reads lr from a 0-dim GPU tensor that the scheduler rewrites in-place per
+        # step. (schedulefree optimizers manage their own schedule internally and are
+        # unaffected; muon/chained optimizers fall back to eager capture failure path
+        # if their internals are not capture-safe.)
         self.automatic_optimization = not self._use_cuda_graph
         self.vocoder = None  # lazily loaded for validation
         self._val_metrics = []
@@ -33,12 +35,15 @@ class BaseSVCModule(LightningModule):
                 if grapher.try_capture(batch):
                     self._grapher = grapher
                     loss, sub = grapher.loss_tensors
+                    self._mark_graph_step()
                     return self._log_flow_step(batch, loss, sub)
                 self._graph_failed = True
                 self._defer_items = False
             elif grapher is not None and grapher.matches(batch):
                 loss, sub = grapher.step(batch)
+                self._mark_graph_step()
                 return self._log_flow_step(batch, loss, sub)
+            # direct raw-optimizer fallback (graph off this step)
             return self._eager_manual_step(batch)
         loss, sub = self.forward_loss(batch)
         self.log("train/loss", loss, prog_bar=True, batch_size=self._bs(batch))
@@ -56,6 +61,43 @@ class BaseSVCModule(LightningModule):
         for name, val in sub.items():
             self.log(f"train/{name}", val, batch_size=self._bs(batch))
         return loss.detach()
+
+    def _mark_graph_step(self):
+        """Advance Lightning's manual-mode step counter for an in-graph step.
+
+        In manual optimization Lightning increments `optim_step_progress` from
+        the LightningOptimizer's before/after-step hooks, which a raw
+        optimizer.step() inside a captured graph never triggers. Without this the
+        loop cannot see progress and `max_steps` is unreachable (R4 measured 377
+        steps for a 5-step budget). We drive the exact same progress object the
+        loop reads, so termination/scheduler accounting matches eager behavior.
+        """
+        try:
+            loop = self.trainer.fit_loop.epoch_loop
+            prog = loop.manual_optimization.optim_step_progress
+            prog.increment_ready()
+            prog.increment_completed()
+        except Exception:
+            pass
+        # Manual optimization never triggers Lightning's lr_scheduler_step hook, so
+        # the tensor-backed scheduler must be advanced here (Phase-4-R7). The
+        # scheduler writes the 0-dim GPU lr tensor in place; the frozen graph picks
+        # it up on the next replay — no re-capture.
+        try:
+            from .optimizer import TensorLRScheduler
+            scheds = self.lr_schedulers()
+            if not isinstance(scheds, (list, tuple)):
+                scheds = [scheds]
+            for s in scheds:
+                if isinstance(s, TensorLRScheduler):
+                    s.step()
+                    for group, lr in zip(s.optimizer.param_groups, s.get_last_lr()):
+                        if isinstance(group.get("lr"), torch.Tensor):
+                            group["lr"].fill_(lr)
+                        else:
+                            group["lr"] = lr
+        except Exception:
+            pass
 
     def _eager_manual_step(self, batch):
         opt = self._graph_opt
@@ -100,6 +142,26 @@ class BaseSVCModule(LightningModule):
         from .optimizer import build_optimizer
         return build_optimizer(self.model.parameters(), self.cfg.optimizer, self.cfg.schedule, self.cfg.max_steps,
                                capturable=self._use_cuda_graph)
+
+    def lr_scheduler_step(self, scheduler, metric):
+        """Phase-4-R7: TensorLRScheduler hook for whole-step CUDA-graph training.
+
+        Lightning validates schedulers against PyTorch's LRScheduler API and
+        raises MisconfigurationException for our tensor-backed variant, so the
+        update is routed through this official override hook instead. The
+        scheduler writes the 0-dim GPU lr tensor in place; the frozen graph reads
+        the current value on the next replay — no graph re-capture, no perf cost.
+        """
+        from .optimizer import TensorLRScheduler
+        if isinstance(scheduler, TensorLRScheduler):
+            scheduler.step()
+            for group, lr in zip(scheduler.optimizer.param_groups, scheduler.get_last_lr()):
+                if isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"].fill_(lr)
+                else:
+                    group["lr"] = lr
+            return
+        scheduler.step(metric)
 
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm):
         # torch-native clip: lightning's AMP plugin unscales gradients internally, fused AdamW does it itself

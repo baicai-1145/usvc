@@ -40,6 +40,11 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 
 # ---- 模型架构 (对应原项目 model yaml) ----
 backend_opts:
+  cuda_graph_step: true              # [可调] Phase-4-R11: rift_dit 全步 CUDA graph 已打通 → 7/7 大满贯
+                                     #   240.6 -> 205.6 ms/step (1.17x), 100/100 精确, 零 NaN
+                                     #   关键修复: torch.randperm(B) 默认 CPU tensor 作索引 →
+                                     #   非法 host→device 拷贝。改 randperm(B, device=dev)。
+                                     #   (RoPE 表已由 R6 在 capture 外预计算并缓存)
   dim: 512                         # [可调] DiT 隐藏维度: 512/768/1024 (见顶部尺寸表)
   depth: 8                         # [可调] DiT 层数: 8/12/16
   head_dim: 64                     # [可调] 注意力头维度 (原项目默认 64)

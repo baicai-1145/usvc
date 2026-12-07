@@ -304,13 +304,30 @@ class DiT(nn.Module):
         if time.ndim == 0:
             time = repeat(time, ' -> b', b=batch)
         if isinstance(drop_speaker, bool):
-            drop_speaker = torch.full((batch,), drop_speaker, dtype=torch.bool, device=x.device)
+            # Phase-4-R13: `torch.full(..., fill_value=<python bool>)` performs a
+            # pageable host->device copy, which shows up as 8.3% of the whole step
+            # (Memcpy HtoD 436ms / 196 calls in the profile) and is illegal in spirit
+            # inside a captured graph. Cache one constant-filled buffer per
+            # (value, batch) and reuse it, so replay does zero H2D.
+            key = (bool(drop_speaker), int(batch), str(x.device))
+            cache = getattr(self, "_ds_buf_cache", None)
+            if cache is None:
+                cache = self._ds_buf_cache = {}
+            buf = cache.get(key)
+            if buf is None:
+                buf = torch.full((batch,), bool(drop_speaker), dtype=torch.bool, device=x.device)
+                cache[key] = buf
+            drop_speaker = buf
         spk_embeds = self.spk_embed(spk)
         null_spk_embeds = self.null_spk_embed(torch.zeros_like(spk, dtype=torch.long))
         spk_embeds = torch.where(drop_speaker.unsqueeze(-1), null_spk_embeds, spk_embeds)
         t = self.tembed(time) + spk_embeds
         x = self.input_embed(x, self.cond_embed(f0, rms, cvec))
-        rope = self.rotary_embed.forward_from_seq_len(seq_len)
+        # Phase-4-R6: precompute the RoPE table OUTSIDE the captured graph.
+        # x_transformers' RotaryEmbedding derives `max_pos = t.max() + 1` from a
+        # device tensor, which is a device->host sync (illegal during graph capture).
+        # Cache per seq_len; the table is a pure function of seq_len.
+        rope = self._cached_rope(seq_len, x.device)
         if isinstance(skip_layers, int):
             skip_layers = [skip_layers]
         for i, block in enumerate(self.transformer_blocks):
@@ -318,6 +335,24 @@ class DiT(nn.Module):
                 continue
             x = block(x, t, mask=mask, rope=rope)
         return self.output(self.norm_out(x, t))
+
+    def _cached_rope(self, seq_len, device):
+        """Phase-4-R6: RoPE table precomputed outside the captured graph.
+
+        x_transformers' RotaryEmbedding derives `max_pos = t.max() + 1` from a device
+        tensor — a device->host sync that is illegal during CUDA-graph capture. The
+        table is a pure function of seq_len, so cache it per (seq_len, device).
+        """
+        cache = getattr(self, "_rope_cache", None)
+        if cache is None:
+            cache = self._rope_cache = {}
+        key = (int(seq_len), str(device))
+        r = cache.get(key)
+        if r is None:
+            from x_transformers.x_transformers import arange
+            r = self.rotary_embed.forward(arange(int(seq_len), device=device))
+            cache[key] = r
+        return r
 
     def apply_lora(self, rank, alpha):
         for n, p in self.named_parameters():

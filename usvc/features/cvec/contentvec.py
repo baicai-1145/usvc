@@ -8,6 +8,7 @@ masked_spec_embed. conv cols [10,3,3,3,3,2,2] strides [5,2,2,2,2,2,2],
 pos-conv k128/g16 same-pad (even kernel -> drop 1 right sample)."""
 from __future__ import annotations
 
+import os
 from typing import Optional
 
 import torch
@@ -67,12 +68,32 @@ class _Attention(nn.Module):
     def forward(self, x, attn_mask=None):
         B, T, D = x.shape
         q, k, v = [p(x).view(B, T, self.h, -1).transpose(1, 2) for p in (self.q_proj, self.k_proj, self.v_proj)]
-        # Fused flash-attention (Triton): no [B,h,T,T] materialization (6GB/layer @12 layers),
-        # numerically equiv to (q@k.T*scale).softmax()@v; fallback on any failure
-        from ..._triton import fused_attention as _fa_mod
-        try:
-            out = _fa_mod.attention(q, k, v, self.scale, attn_mask=attn_mask)
-        except Exception:
+        # backend order (USVC_CVEC_ATTN=sdpa|triton|math):
+        #   auto: PyTorch SDPA first (measured equal-or-faster than the triton fused
+        #   kernel on sm86 fp16 for these shapes — the Leader's "triton only when
+        #   measurably faster" rule therefore keeps SDPA the default; USVC_CVEC_ATTN=
+        #   triton opts in). math fallback always exists (Windows-safe).
+        mode = os.environ.get("USVC_CVEC_ATTN", "auto")
+        out = None
+        if mode == "triton":
+            try:
+                from ..._triton import fused_attention as _fa_mod
+                if _fa_mod._HAS_TRITON and q.is_cuda:
+                    out = _fa_mod.attention(q, k, v, self.scale, attn_mask=attn_mask)
+            except Exception:
+                out = None
+        if out is None and mode in ("auto", "sdpa", "triton"):
+            try:
+                if attn_mask is not None:
+                    # bool key mask [B, T] -> additive float mask broadcastable to [B,h,T,T]
+                    bias = torch.zeros(B, 1, 1, T, dtype=q.dtype, device=q.device)
+                    bias = bias.masked_fill(~attn_mask[:, None, None, :], torch.finfo(q.dtype).min)
+                else:
+                    bias = None
+                out = F.scaled_dot_product_attention(q, k, v, attn_mask=bias, scale=self.scale)
+            except Exception:
+                out = None
+        if out is None:
             attn = (q @ k.transpose(-2, -1)) * self.scale
             if attn_mask is not None:
                 attn = attn.masked_fill(~attn_mask[:, None, None, :], float("-inf"))

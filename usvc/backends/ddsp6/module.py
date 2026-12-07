@@ -28,12 +28,14 @@ class DDSPModule(BaseSVCModule):
         opts = _resolve_opts(cfg.backend_opts)
         self._infer_steps = int(opts.get("infer_steps", 10))
         self._infer_solver = str(opts.get("infer_solver", "euler"))
-        self._infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
-        # DDSP's complex STFT/mel extraction invalidates CUDA graph capture on this
-        # backend. Keep the generic FlowStepGrapher available for graph-safe modules,
-        # but make DDSP6's normal path deterministic eager with Triton depthwise conv.
-        if self._use_cuda_graph:
-            print("[cuda_graph] DDSP6 spectral STFT is not graph-capture safe; using eager fallback")
+        self._infer_cuda_graph = bool(opts.get("infer_cuda_graph", True))
+        # Phase-3: complex STFT is replaced with the capture-safe real-valued matrix
+        # formulation (usvc/nn/real_stft.py), so full-step CUDA graph capture is
+        # unblocked. USVC_CUFFT_STFT=1 restores the cuFFT path (debug escape hatch;
+        # capture then fails and the module falls back to eager automatically).
+        import os as _os
+        if self._use_cuda_graph and _os.environ.get("USVC_CUFFT_STFT", "") == "1":
+            print("[cuda_graph] cuFFT STFT path is not graph-capture safe; using eager fallback")
             self._use_cuda_graph = False
             self.automatic_optimization = True
 
@@ -51,7 +53,18 @@ class DDSPModule(BaseSVCModule):
             use_triton=opts.get("velocity_triton", True),
         )
 
+    def _fill_online(self, batch):
+        # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch
+        # when the pack no longer stores them (interior frames bit-match the
+        # offline extractors; quality gated by the loss-curve comparison).
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        mel={"n_fft": 2048, "win_length": 2048, "n_mels": 128, "fmin": 40.0, "fmax": 16000.0} if batch.mel is None else None,
+                        rms_win=1024, channels_first=False)
+
     def forward_loss(self, batch: SVCBatch):
+        self._fill_online(batch)
         units, f0, volume, spk_id, gt_spec, aug_shift = self._unpack(batch)
         loss, sub = self.model(
             units, f0, volume, spk_id, gt_spec, aug_shift=aug_shift,
@@ -61,6 +74,7 @@ class DDSPModule(BaseSVCModule):
 
     def sample(self, batch: SVCBatch, steps: int | None = None, method: str | None = None,
                use_cuda_graph: bool | None = None):
+        self._fill_online(batch)
         units, f0, volume, spk_id, _, aug_shift = self._unpack(batch)
         with torch.no_grad():
             return self.model.sample(

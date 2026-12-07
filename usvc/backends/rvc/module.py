@@ -85,6 +85,9 @@ class RVCModule(BaseGANModule):
                     fr.append([f[:B] for f in fmap]); fg.append([f[B:] for f in fmap])
                 return rs, gs, fr, fg
             _MPD.forward = _batched_forward
+        if opts.get("channels_last_gen", False):
+            self.generator.dec._use_cl_train = True   # Phase-4-R5: RVC NSF decoder NHWC 直通
+
         self.c_mel, self.c_kl = opts.get("c_mel", 45.0), opts.get("c_kl", 1.0)
         # RVC mel_processing：clip_val=2e-6, eps=2e-7（与 so-vits 1e-5/1e-6 不同）
         self._mel_args = (
@@ -97,6 +100,13 @@ class RVCModule(BaseGANModule):
         self._hop = opts.get("hop_length", 480)
 
     def _prepare_inputs(self, batch: SVCBatch):
+        # Phase-1 online layout: posterior spec (batch.mel slot, [B,C,T]) is
+        # recomputed on-GPU from the wav when the pack no longer stores it.
+        if (batch.mel is None or batch.rms is None) and batch.wav is not None:
+            from ...train.online_fill import fill_online
+            fill_online(batch, self.cfg,
+                        spec={"n_fft": 2048, "win_length": 2048} if batch.mel is None else None,
+                        rms_win=2048, channels_first=True)
         return batch.units, batch.pitch_token, batch.f0, batch.mel, batch.wav, batch.spk_id
 
     def forward_generator(self, batch: SVCBatch):
