@@ -237,6 +237,19 @@ Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microben
 | `reflow_vae` | 77.66x rt | 116.26x rt | **109.39x rt** (fp32 eager `77.7x → 97.0x`) | **1.41x** | `1.43 → 0.83` | False |
 | `ddsp6` | 37.04x rt | 49.94x rt | **49.02x rt** (fp32 eager `37.0x → 39.2x`) | **1.32x** | `10.59 → 2.36` | False |
 
+---
+
+## Round 5 Stage 1: Fix `CombSubSuperFast` & `reflow_loss` fp32 Leaks + `stop_gradient` Sources
+
+- **Fixed `CombSubSuperFast` fp32 leak & wasted source backward** (`usvc/nn/mlx/backends/ddsp6.py`): kept harmonic phase accumulation & complex STFT in fp32 wrapped in `mx.stop_gradient`, cast `combtooth_frames`/`noise_frames`/`units`/`volume` to `unit2ctrl` weight dtype so all 6 `Unit2Control` layers run in native fp16/bf16 with `FastDepthwiseConv1d`.
+- **Fixed `reflow_loss` fp32 upcast** (`usvc/nn/mlx/_ops.py`): cast interpolated `x_t` back to `x_1.dtype` before calling `velocity_fn` (keeps `l2_lognorm` time weighting in fp32 for stability).
+- **Results (zero NaN, all quality gates PASS)**:
+  - **`DDSP6` inference (5s, fp16+compile)**: `71.27 ms (70.2x rt)` → **`59.94 ms (83.41x rt)`** (**1.84x** vs v3 start `110 ms`, `rel_l2 = 0.046%`)
+  - **`DDSP6` training (2T HDD, bf16+compile)**: `49.02x rt` → **`56.83x rt`** (`418.4 ms/step`, **1.53x** vs fp32 eager, loss `10.83 → 2.95`)
+  - **`ReflowVAE` training (2T HDD, bf16+compile)**: `109.39x rt` → **`122.55x rt`** (`388.0 ms/step`, **1.58x** vs fp32 eager; fp32 eager `77.7x → 112.1x`)
+  - **`ReflowShallow` training (2T HDD, bf16+compile)**: **`125.26x rt`** (`379.6 ms/step`, loss `1.24 → 0.34`)
+
+
 
 
 

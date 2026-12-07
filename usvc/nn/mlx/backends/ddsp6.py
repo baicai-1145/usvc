@@ -423,27 +423,32 @@ class CombSubSuperFast(nn.Module):
     def __call__(self, units_frames, f0_frames, volume_frames, spk_id=None,
                  spk_mix_dict=None, aug_shift=None, initial_phase=None,
                  infer=True, **kwargs):
-        combtooth = self.fast_source_gen(f0_frames)  # [B, T*block]
+        dt = self.unit2ctrl.volume_embed.weight.dtype
+        combtooth = mx.stop_gradient(self.fast_source_gen(f0_frames.astype(mx.float32)))  # [B, T*block] fp32
         B = combtooth.shape[0]
-        combtooth_frames = combtooth.reshape(B, f0_frames.shape[1], self.block_size)
-        noise = mx.random.normal(combtooth.shape)
-        noise_frames = noise.reshape(B, f0_frames.shape[1], self.block_size)
+        combtooth_frames = combtooth.reshape(B, f0_frames.shape[1], self.block_size).astype(dt)
+        noise = mx.random.normal(combtooth.shape, dtype=mx.float32)
+        noise_frames = noise.reshape(B, f0_frames.shape[1], self.block_size).astype(dt)
 
         ctrls, hidden = self.unit2ctrl(
-            units_frames, combtooth_frames, noise_frames, volume_frames,
+            units_frames.astype(dt), combtooth_frames, noise_frames, volume_frames.astype(dt),
             spk_id=spk_id, spk_mix_dict=spk_mix_dict, aug_shift=aug_shift,
         )
 
-        src_filter = mx.exp(ctrls["harmonic_magnitude"] + 1j * math.pi * ctrls["harmonic_phase"])
+        h_mag = ctrls["harmonic_magnitude"].astype(mx.float32)
+        h_pha = ctrls["harmonic_phase"].astype(mx.float32)
+        n_mag = ctrls["noise_magnitude"].astype(mx.float32)
+        n_pha = ctrls["noise_phase"].astype(mx.float32)
+        src_filter = mx.exp(h_mag + 1j * math.pi * h_pha)
         src_filter = mx.concatenate([src_filter, src_filter[:, -1:, :]], axis=1)
-        noise_filter = mx.exp(ctrls["noise_magnitude"] + 1j * math.pi * ctrls["noise_phase"]) / 128
+        noise_filter = mx.exp(n_mag + 1j * math.pi * n_pha) / 128
         noise_filter = mx.concatenate([noise_filter, noise_filter[:, -1:, :]], axis=1)
 
         pad_mode = "reflect" if combtooth.shape[-1] > self.win_length // 2 else "constant"
-        combtooth_stft = _stft_center_complex(
-            combtooth, self.win_length, self.block_size, self.window, pad_mode)
-        noise_stft = _stft_center_complex(
-            noise, self.win_length, self.block_size, self.window, pad_mode)
+        combtooth_stft = mx.stop_gradient(_stft_center_complex(
+            combtooth, self.win_length, self.block_size, self.window, pad_mode))
+        noise_stft = mx.stop_gradient(_stft_center_complex(
+            noise, self.win_length, self.block_size, self.window, pad_mode))
 
         signal_stft = combtooth_stft * src_filter.transpose(0, 2, 1) \
             + noise_stft * noise_filter.transpose(0, 2, 1)
