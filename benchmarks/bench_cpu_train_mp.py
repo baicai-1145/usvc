@@ -82,6 +82,27 @@ def _worker(job):
     return r
 
 
+def _ddp_worker(rank_job):
+    """One gloo DDP rank, launched by torch.multiprocessing.spawn (file_init_method)."""
+    import os
+
+    rank, world, backend, ds, steps, bs, frames, nw, threads = rank_job
+    import torch
+    import torch.distributed as dist
+    torch.set_num_threads(threads)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = str(29500 + 0)
+    os.environ["LOCAL_RANK"] = str(rank)
+    os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world)
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    from bench_cpu_train import train_cpu
+    r = train_cpu(backend, ds, steps, bs, frames, "32-true", nw, warmup=2,
+                  ddp_devices=world)
+    dist.destroy_process_group()
+    return r
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--backend", default="reflow_vae")
@@ -92,7 +113,31 @@ def main():
     ap.add_argument("--max-frames", type=int, default=64)
     ap.add_argument("--ds", default="data/cpu_sub400")
     ap.add_argument("--out", default=None)
+    ap.add_argument("--ddp", type=int, default=0,
+                    help="use REAL gloo DDP with N ranks (single process, Lightning spawns)")
     args = ap.parse_args()
+
+    if args.ddp and args.ddp > 1:
+        # Real data-parallel: one effective batch of batch_size*N, true gradient allreduce.
+        from bench_cpu_train import train_cpu
+        r = train_cpu(args.backend, args.ds, args.steps, args.batch_size, args.max_frames,
+                      "32-true", 0, warmup=2, ddp_devices=args.ddp)
+        out = {"backend": args.backend, "mode": "gloo_ddp", "world_size": args.ddp,
+               "batch_size_per_rank": args.batch_size,
+               "effective_batch_size": args.batch_size * args.ddp,
+               "ms_per_step": round(r["ms_per_step_median"], 1),
+               "x_realtime": round(r["x_realtime"], 4),
+               "losses_nan_free": r["losses_nan_free"],
+               "loss_first_last": [round(x, 4) for x in r["losses"][:3] + r["losses"][-3:]]
+               if r.get("losses") else None}
+        # Lightning re-executes this script once per rank; only rank 0 reports.
+        import os
+        if os.environ.get("LOCAL_RANK", "0") in ("0", ""):
+            print(json.dumps(out, indent=2))
+            if args.out:
+                Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+                json.dump(out, open(args.out, "w"), indent=2)
+        return
 
     # Core-saturation ceiling: P INDEPENDENT replicas on the same dataset (no sharding,
     # no allreduce). This measures how much real training work 6 cores can sustain; a
