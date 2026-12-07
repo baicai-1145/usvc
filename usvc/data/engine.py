@@ -296,7 +296,7 @@ class PreprocessEngine:
         _use_procs = (not device.startswith("cuda")) and len(clips) >= 48
         if _use_procs:
             import os
-            procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(clips) // 24))
+            procs = _pp_procs(len(clips))
             if procs >= 2:
                 order = sorted(range(len(clips)), key=lambda i: clips[i][2])
                 chunks = []
@@ -426,7 +426,7 @@ class PreprocessEngine:
                 self.meta.register(t["fc"], t["count"])
             return True
         clips = list({(c[0], c[1]): c for c in need}.values())
-        procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(clips) // 24))
+        procs = _pp_procs(len(clips))
         if procs < 2:
             return False
         order = sorted(range(len(clips)), key=lambda i: clips[i][2])
@@ -470,7 +470,7 @@ class PreprocessEngine:
         """ProcessPool fan-out for CPU units extraction: length-sorted contiguous chunks,
         one torch thread per worker. Returns clips written, or None to fall back."""
         import os
-        procs = min(int(os.environ.get("USVC_CPU_PP_PROCS", "6")), max(1, len(pending) // 24))
+        procs = _pp_procs(len(pending))
         if procs < 2:
             return None
         order = sorted(range(len(pending)), key=lambda i: pending[i][2])
@@ -646,6 +646,20 @@ def _cpu_units_group_worker(job):
             if tta is not None:
                 out.setdefault("tta", {})[key] = tta[j].numpy()
     return out
+
+
+def _pp_procs(n_items: int) -> int:
+    """Worker count for the preprocessing fan-out (see usvc/data/_cpu.default_pp_procs).
+
+    Measured on 6 physical / 12 logical cores, 400 clips: procs=6 -> 214.1 s (9.46x rt),
+    procs=9 (6 physical + 3 HT) -> 180.9 s (11.19x rt). At 1 thread per worker the HT
+    siblings are worth ~1.18x; oversubscribing to all logical CPUs regresses.
+    """
+    import os
+
+    from ._cpu import default_pp_procs
+    n = int(os.environ.get("USVC_CPU_PP_PROCS", "") or default_pp_procs())
+    return min(n, max(1, n_items // 24))
 
 
 def _proc_load(item, kind, audio_dir, sr):
