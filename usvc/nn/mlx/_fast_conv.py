@@ -13,6 +13,7 @@ import mlx.nn as nn
 
 __all__ = [
     "PolyphaseConvTranspose1d",
+    "FastDepthwiseConv1d",
     "fused_resblock_pair_fp16",
     "fused_lrelu_conv1d_fp16",
     "fused_lrelu_conv1d_add_fp16",
@@ -495,3 +496,103 @@ def fused_lrelu_conv1d_add_fp16(
         output_shapes=[x.shape],
         output_dtypes=[mx.float16],
     )[0]
+
+
+# ---------------------------------------------------------------------------
+# Fast Metal Depthwise Conv1d (groups == in_channels == out_channels)
+# ---------------------------------------------------------------------------
+
+_SRC_DWCONV1D = """
+uint c = thread_position_in_grid.x;
+uint t_blk = thread_position_in_grid.y;
+uint b = thread_position_in_grid.z;
+if (c >= C) return;
+
+int T_len = (int)x_shape[1];
+int t0 = (int)(t_blk * 4);
+if (t0 >= T_len) return;
+
+constexpr int PAD = (K / 2) * D;
+device const T* x_b = x + (size_t)b * T_len * C + c;
+device T* out_b = out + (size_t)b * T_len * C + c;
+device const T* w_c = w + (size_t)c * K;
+float bv = HAS_BIAS ? (float)bias[c] : 0.0f;
+
+float acc0 = bv, acc1 = bv, acc2 = bv, acc3 = bv;
+for (int k = 0; k < K; ++k) {
+    float wk = (float)w_c[k];
+    int base_t = t0 - PAD + k * D;
+    if (base_t >= 0 && base_t < T_len) acc0 += (float)x_b[(size_t)base_t * C] * wk;
+    if (base_t + 1 >= 0 && base_t + 1 < T_len) acc1 += (float)x_b[(size_t)(base_t + 1) * C] * wk;
+    if (base_t + 2 >= 0 && base_t + 2 < T_len) acc2 += (float)x_b[(size_t)(base_t + 2) * C] * wk;
+    if (base_t + 3 >= 0 && base_t + 3 < T_len) acc3 += (float)x_b[(size_t)(base_t + 3) * C] * wk;
+}
+out_b[(size_t)t0 * C] = (T)acc0;
+if (t0 + 1 < T_len) out_b[(size_t)(t0 + 1) * C] = (T)acc1;
+if (t0 + 2 < T_len) out_b[(size_t)(t0 + 2) * C] = (T)acc2;
+if (t0 + 3 < T_len) out_b[(size_t)(t0 + 3) * C] = (T)acc3;
+"""
+
+_K_DWCONV1D = None
+_K_DWCONV1D_NOBIAS = None
+
+
+def _get_dwconv_kernel(has_bias: bool):
+    global _K_DWCONV1D, _K_DWCONV1D_NOBIAS
+    if has_bias:
+        if _K_DWCONV1D is None:
+            _K_DWCONV1D = mx.fast.metal_kernel(
+                name="usvc_fast_dwconv1d",
+                input_names=["x", "w", "bias"],
+                output_names=["out"],
+                source=_SRC_DWCONV1D,
+                compile_options={"math_mode": "fast"},
+            )
+        return _K_DWCONV1D
+    else:
+        if _K_DWCONV1D_NOBIAS is None:
+            _K_DWCONV1D_NOBIAS = mx.fast.metal_kernel(
+                name="usvc_fast_dwconv1d_nobias",
+                input_names=["x", "w"],
+                output_names=["out"],
+                source=_SRC_DWCONV1D.replace("(float)bias[c]", "0.0f"),
+                compile_options={"math_mode": "fast"},
+            )
+        return _K_DWCONV1D_NOBIAS
+
+
+class FastDepthwiseConv1d(nn.Conv1d):
+    """Drop-in replacement for depthwise nn.Conv1d(C, C, K, groups=C, padding=(K//2)*D, dilation=D).
+
+    Uses a custom coalesced Metal kernel in eval mode (2x-5.2x faster on M4) and falls back
+    to standard nn.Conv1d during training for exact autograd.
+    """
+
+    def __call__(self, x: mx.array) -> mx.array:
+        if (
+            not self.training
+            and self.stride == 1
+            and self.groups == x.shape[-1]
+            and self.weight.shape[0] == x.shape[-1]
+            and (self.weight.shape[1] % 2 == 1)
+            and self.padding == (self.weight.shape[1] // 2) * self.dilation
+            and x.dtype == self.weight.dtype
+        ):
+            B, T, C = x.shape
+            K = int(self.weight.shape[1])
+            D = int(self.dilation)
+            has_bias = "bias" in self
+            gx = ((C + 63) // 64) * 64
+            gy = (T + 3) // 4
+            tg_y = min(4, gy) if gy > 0 else 1
+            inputs = [x, self.weight, self.bias] if has_bias else [x, self.weight]
+            return _get_dwconv_kernel(has_bias)(
+                inputs=inputs,
+                template=[("T", x.dtype), ("C", C), ("K", K), ("D", D), ("HAS_BIAS", 1 if has_bias else 0)],
+                grid=(gx, gy, B),
+                threadgroup=(64, tg_y, 1),
+                output_shapes=[x.shape],
+                output_dtypes=[x.dtype],
+            )[0]
+        return super().__call__(x)
+

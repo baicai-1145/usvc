@@ -15,6 +15,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
+
 from .._ops import denorm_spec as _denorm_spec, norm_spec as _norm_spec
 
 __all__ = [
@@ -58,7 +60,8 @@ class TimestepEmbedding(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def __call__(self, timestep):
-        return self.proj(nn.silu(self.time_emb(self.time2emb(timestep))))
+        emb = self.time2emb(timestep).astype(self.time_emb.weight.dtype)
+        return self.proj(nn.silu(self.time_emb(emb)))
 
 
 class AdaLayerNormZero(nn.Module):
@@ -104,8 +107,8 @@ class ConvMLP(nn.Module):
         super().__init__()
         inner_dim = int(dim * mult)
         dim_out = dim_out if dim_out is not None else dim
-        self.dwconv = nn.Conv1d(dim, dim, kernel_size=kernel_size,
-                                padding=kernel_size // 2, groups=dim)
+        self.dwconv = FastDepthwiseConv1d(dim, dim, kernel_size=kernel_size,
+                                          padding=kernel_size // 2, groups=dim)
         self.norm = nn.LayerNorm(dim, affine=False, eps=1e-6)
         self.activation = ReLU2()
         self.dropout = nn.Dropout(dropout)
@@ -132,9 +135,11 @@ def _apply_rotary_pos_emb(t, freqs, scale=1.0):
     freqs = freqs[:, -seq_len:, :]  # [1, n, hd]
     if t.ndim == 4 and freqs.ndim == 3:
         freqs = freqs[:, None, :, :]
-    cos_f = mx.cos(freqs) * scale
-    sin_f = mx.sin(freqs) * scale
+    cos_f = (mx.cos(freqs) * scale).astype(t.dtype)
+    sin_f = (mx.sin(freqs) * scale).astype(t.dtype)
     rot_dim = freqs.shape[-1]
+    if rot_dim == t.shape[-1]:
+        return t * cos_f + _rotate_half(t) * sin_f
     t_rot, t_pass = t[..., :rot_dim], t[..., rot_dim:]
     return mx.concatenate([t_rot * cos_f + _rotate_half(t_rot) * sin_f, t_pass], axis=-1)
 
@@ -248,13 +253,14 @@ class CondEmbedding(nn.Module):
         self.ln = nn.LayerNorm(cond_dim, affine=True, eps=1e-6)
 
     def __call__(self, f0, rms, cvec):
+        dt = self.f0_embed.weight.dtype
         if f0.ndim == 2:
             f0 = f0[:, :, None]
         if rms.ndim == 2:
             rms = rms[:, :, None]
-        cond = (self.f0_embed(f0.astype(mx.float32) / 1200)
-                + self.rms_embed(rms.astype(mx.float32))
-                + self.ln_cvec(self.cvec_embed(cvec.astype(mx.float32))))
+        cond = (self.f0_embed((f0.astype(mx.float32) / 1200).astype(dt))
+                + self.rms_embed(rms.astype(dt))
+                + self.ln_cvec(self.cvec_embed(cvec.astype(dt))))
         return self.ln(self.out(cond))
 
 
@@ -495,9 +501,10 @@ class RIFTDiTModel(nn.Module):
                cfg_rescale: float = 0.7, frame_len=None, mask=None):
         """噪声 Euler ODE → denormalized mel [B, n, M](aug_shift 占位忽略)。"""
         self.eval()
-        cvec = units.astype(mx.float32)
-        f0 = f0.astype(mx.float32)
-        rms = rms.astype(mx.float32)
+        dt = self.transformer.spk_embed.weight.dtype
+        cvec = units.astype(dt)
+        f0 = f0.astype(dt)
+        rms = rms.astype(dt)
         batch, mel_seq_len = cvec.shape[0], cvec.shape[1]
         M = self.n_mel_channels
 
@@ -512,17 +519,17 @@ class RIFTDiTModel(nn.Module):
             spk_id = mx.full((batch,), spk_id, dtype=mx.int32)
 
         # mask 外位置置 0(与 torch 一致)
-        y0 = mx.random.normal((batch, mel_seq_len, M), dtype=mx.float32)
+        y0 = mx.random.normal((batch, mel_seq_len, M), dtype=dt)
         y0 = mx.where(mask[:, :, None], y0, mx.zeros_like(y0))
 
         t_start = max(0.0, t_start)
-        t = mx.linspace(t_start, 1.0, steps, dtype=mx.float32)
+        t = mx.linspace(t_start, 1.0, steps, dtype=dt)
 
         x = y0
         eval_step = bool(getattr(self, "_eval_per_step", False))
         for i in range(steps - 1):
-            dt = t[i + 1] - t[i]
-            x = x + dt * self._ode_velocity(
+            dt_step = t[i + 1] - t[i]
+            x = x + dt_step * self._ode_velocity(
                 t[i], x, cvec, f0, rms, spk_id, mask, bad_units,
                 ds_cfg_strength, spk_cfg_strength, skip_cfg_strength,
                 cfg_skip_layers, cfg_rescale,
@@ -530,9 +537,9 @@ class RIFTDiTModel(nn.Module):
             if eval_step:
                 mx.eval(x)
 
-        out = self.denorm_spec(x)
+        out = self.denorm_spec(x).astype(dt)
         if gt_spec is not None:
-            out = mx.where(mask[:, :, None], out, gt_spec.astype(mx.float32))
+            out = mx.where(mask[:, :, None], out, gt_spec.astype(dt))
         return out
 
     @classmethod

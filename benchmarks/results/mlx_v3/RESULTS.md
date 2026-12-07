@@ -67,3 +67,24 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 - `f0_dev = 0.0092%` (<= 3.0% PASS)
 - `nan = False` (PASS)
 
+---
+
+## Stage 3: All-Backend Inference Deep Optimization (`FastDepthwiseConv1d` + fp32-Leak Elimination + Condition Precompute)
+
+- **`FastDepthwiseConv1d`** (`usvc/nn/mlx/_fast_conv.py`): custom coalesced Metal depthwise Conv1d kernel for `groups == C` (4-step temporal register reuse, exact fp32 accumulation). Microbenchmark speedups vs MLX `nn.Conv1d`: `Diff_d8 (C=384,K=7,D=8)` **5.19x**, `DDSP_k31 (C=1024,K=31)` **3.84x**, `DiT_k31 (C=512,K=31)` **2.71x**, `Diff_d1 (C=384,K=7)` **2.00x** (all `diff <= 1.95e-3`, `0.00e+00` on k=31/d=8). Enabled in `Diffusion`, `RIFT-DiT`, `DDSP6`, and `ReflowVAE` (training automatically falls back to standard `nn.Conv1d`).
+- **Fixed fp32 dtype-leaks across all 4 mel-domain backends**: eliminated hardcoded `dtype=mx.float32` noise/input casts, cast `SinusoidalPosEmb`/`DiffusionEmbedding`/`TimestepEmbedding`/`RotaryEmbedding` outputs to weight dtype before linear/SDPA projections, and replaced `mx.sum(mx.stack(skip))` with in-loop accumulation.
+- **Diffusion DDIM condition precompute**: precompute `ConvNext.conditioner_projection` and all 20 `ConvNeXtBlock.condition_projection` once outside the 20-step DDIM loop (eliminates 95% redundant condition projections).
+
+### End-to-End Inference (`bench_mlx_phase2.py --dtype fp16 --compile`, 5s audio)
+
+| Component / Backend | Start Baseline | Stage 1 | Stage 2 | Stage 3 | Total Speedup vs Start | fp16 vs fp32 rel L2 | NaN |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| NSF-HiFiGAN Vocoder | 207.0 ms (24.2x rt) | 173.64 ms | 123.32 ms | **123.27 ms (40.56x rt)** | **1.68x** | 0.686% (mel L2) | False |
+| SoVITS | 223.0 ms (22.4x rt) | 190.66 ms | 137.43 ms | **137.89 ms (36.26x rt)** | **1.62x** | 0.053% | False |
+| RVC | 396.0 ms (12.6x rt) | 319.61 ms | 249.22 ms | **249.08 ms (20.07x rt)** | **1.59x** | 0.042% | False |
+| DDSP6 | 110.0 ms (45.3x rt) | 110.21 ms | 108.68 ms | **70.92 ms (70.50x rt)** | **1.55x** | 0.046% | False |
+| Diffusion | 387.0 ms (12.9x rt) | 387.34 ms | 387.33 ms | **227.66 ms (21.96x rt)** | **1.70x** | 0.130% | False |
+| ReflowVAE | 54.0 ms (92.0x rt) | 54.80 ms | 54.73 ms | **25.23 ms (198.19x rt)** | **2.14x** | 0.056% | False |
+| RIFT-DiT | 163.0 ms (30.7x rt) | 162.46 ms | 162.21 ms | **109.27 ms (45.76x rt)** | **1.49x** | 0.083% | False |
+
+

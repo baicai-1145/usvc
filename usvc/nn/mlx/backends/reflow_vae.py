@@ -12,6 +12,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
+
 from .._ops import (
     denorm_spec as _denorm_spec,
     norm_spec as _norm_spec,
@@ -71,9 +73,10 @@ class Bi_RectifiedFlow(nn.Module):
         t_start, t_end = min(max(t_start, 0.0), 1.0), min(max(t_end, 0.0), 1.0)
         assert t_start < t_end, "Bi_RectifiedFlow: need t_start < t_end"
         if x_start is not None and x_end is None:
-            x, t, dt = x_start, mx.full((b,), t_start), (t_end - t_start) / infer_step
+            x, t, dt = x_start, mx.full((b,), t_start, dtype=x_start.dtype), (t_end - t_start) / infer_step
         elif x_start is None and x_end is not None:
-            x, t, dt = self.norm_spec(x_end), mx.full((b,), t_end), -(t_end - t_start) / infer_step
+            x = self.norm_spec(x_end)
+            t, dt = mx.full((b,), t_end, dtype=x.dtype), -(t_end - t_start) / infer_step
         else:
             raise ValueError("Bi_RectifiedFlow infer: give exactly one of x_start/x_end")
         step = {"euler": self.sample_euler, "rk4": self.sample_rk4,
@@ -81,7 +84,7 @@ class Bi_RectifiedFlow(nn.Module):
         if step is None: raise NotImplementedError(method)
         for _ in range(infer_step):
             x, t = step(x, t, dt, cond=cond)
-        return self.denorm_spec(x) if dt > 0 else x
+        return self.denorm_spec(x).astype(x.dtype) if dt > 0 else x
 
     def norm_spec(self, x):
         return _norm_spec(x, self.spec_min, self.spec_max, cast=True)
@@ -117,8 +120,8 @@ class ConformerConvModule(nn.Module):
             Transpose((1, 2)),
             nn.Conv1d(dim, inner_dim * 2, 1),
             nn.GLU(),
-            nn.Conv1d(inner_dim, inner_dim, kernel_size=kernel_size,
-                      padding=pad, groups=inner_dim),
+            FastDepthwiseConv1d(inner_dim, inner_dim, kernel_size=kernel_size,
+                                padding=pad, groups=inner_dim),
             nn.SiLU(),
             nn.Conv1d(inner_dim, dim, 1),
             Transpose((1, 2)),
@@ -205,9 +208,14 @@ class NaiveV2Diff(nn.Module):
             self.output_projection.weight = mx.zeros_like(self.output_projection.weight)
 
     def __call__(self, spec, diffusion_step, cond=None):
+        dt = self.input_projection.weight.dtype
+        if spec.dtype != dt:
+            spec = spec.astype(dt)
+        if cond is not None and cond.dtype != dt:
+            cond = cond.astype(dt)
         x = nn.gelu(self.input_projection(spec))
-        step_emb = diffusion_step
-        for m in self.diffusion_embedding:
+        step_emb = self.diffusion_embedding[0](diffusion_step).astype(dt)
+        for m in self.diffusion_embedding[1:]:
             step_emb = m(step_emb)
         step_emb = step_emb[:, None, :]  # [B,1,dim]
         if self.conditioner_projection is not None:
@@ -217,11 +225,11 @@ class NaiveV2Diff(nn.Module):
         else:
             condition = cond
         if self.wavenet_like:
-            sk = []
+            sk = None
             for layer in self.residual_layers:
                 x, s = layer(x, cond, step_emb)  # ⚠ wavenet 分支用原始 cond
-                sk.append(s)
-            x = mx.sum(mx.stack(sk), axis=0) / math.sqrt(len(self.residual_layers))
+                sk = s if sk is None else sk + s
+            x = sk * mx.array(1.0 / math.sqrt(len(self.residual_layers)), dtype=dt)
         else:
             for layer in self.residual_layers:
                 x = layer(x, condition, step_emb)
@@ -289,17 +297,18 @@ class Unit2Wav_VAE(nn.Module):
     def __call__(self, units, f0, volume, spk_id=None, aug_shift=None,
                  gt_spec=None, infer: bool = True, infer_step: int = 10,
                  method: str = "euler", t_start: float = 0.0):
+        dt = self.unit_embed.weight.dtype
         f0, volume, spk_id = self._fit_dims(f0, volume, spk_id)
-        f0 = f0.astype(mx.float32)
-        cond = self.f0_embed(mx.log(1 + f0 / 700))  # [B,T,n_hidden]
+        f0_log = mx.log(1 + f0.astype(mx.float32) / 700).astype(dt)
+        cond = self.f0_embed(f0_log)  # [B,T,n_hidden]
         if self.spk_embed is not None and spk_id is not None:
             cond = cond + self.spk_embed(spk_id.astype(mx.int32))  # [B,1,H] 广播
         if self.aug_shift_embed is not None and aug_shift is not None:
-            cond = cond + self.aug_shift_embed(aug_shift.astype(mx.float32) / 5)
-        x = self.unit_embed(units) + self.volume_embed(volume.astype(mx.float32))
+            cond = cond + self.aug_shift_embed((aug_shift.astype(mx.float32) / 5).astype(dt))
+        x = self.unit_embed(units.astype(dt)) + self.volume_embed(volume.astype(dt))
         if self.use_attention:
             x = self.attention[1](self.attention[0](x, mask=None))
-        x = x + mx.random.normal(shape=x.shape, dtype=mx.float32)  # vae noise
+        x = x + mx.random.normal(shape=x.shape, dtype=dt)  # vae noise
         return self.reflow_model(
             infer=infer, x_start=x, x_end=gt_spec, cond=cond,
             infer_step=infer_step, method=method, t_start=t_start,
