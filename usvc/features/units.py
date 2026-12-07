@@ -56,6 +56,56 @@ class UnitsExtractor:
         return m.to(device=self.device, dtype=self.dtype)
 
     @torch.no_grad()
+    def extract_batch(self, wavs):
+        """Batched extraction: list of 1d 16k wavs -> list of [T_out, dim].
+
+        ContentVec supports key-masked attention over padded frames natively
+        (``audio_lengths`` in encode), so batching is near-exact for the valid
+        region; per-clip clamp mirrors the single-clip ``extract`` gather contract
+        (valid native frame count = len//320 - 1, the same formula the mask uses).
+        HubertSoft has no mask path — falls back to per-clip extraction.
+        """
+        if self.enc_kind == "hubertsoft":
+            return [self.extract(w) for w in wavs]
+        from .batching import pad_batch
+        wavs_t = [w.float() if torch.is_tensor(w) else torch.from_numpy(w).float() for w in wavs]
+        lens = torch.tensor([w.shape[-1] for w in wavs_t])
+        padded, _ = pad_batch(wavs_t)
+        padded = padded.unsqueeze(1).to(device=self.device, dtype=self.dtype)
+        audio_lengths = lens.to(self.device)
+        layer = self.layer if self.layer else None
+        if self.tta_2x:
+            shifted = torch.roll(padded, shifts=-160, dims=-1)
+            shifted[:, :, -160:] = 0
+            both = torch.cat([padded, shifted], dim=0)
+            hb = self.model.encode(both, layer=layer, audio_lengths=audio_lengths.repeat(2))
+            B = padded.shape[0]
+            hidden, hidden2 = hb[:B], hb[B:]
+        else:
+            hidden = self.model.encode(padded, layer=layer, audio_lengths=audio_lengths)
+            hidden2 = None
+        units = self.model.final_proj(hidden) if self.use_proj else hidden
+        if self.tta_2x and self.use_proj:
+            hidden2 = self.model.final_proj(hidden2)
+        results = []
+        ratio = (self.hop / self.sr) / (self.hop_native / self.sr_in)
+        for i in range(padded.shape[0]):
+            L = int(lens[i])
+            u = units[i]  # [n, d]
+            n_valid = max(1, L // 320 - 1)  # same formula as the encode() attention mask
+            if self.tta_2x:
+                n_, d_ = u.shape
+                u = torch.stack([u, hidden2[i]], dim=1).view(n_ * 2, d_)
+                n_valid *= 2  # interleaved orig/shifted pairs
+            if self.align_mode == "gather":
+                T_target = frame_len_for(int(round(L * self.sr / self.sr_in)), self.hop)
+                idx = torch.clamp(torch.floor(ratio * torch.arange(T_target, device=u.device)).long(),
+                                  max=min(u.shape[0], n_valid) - 1)
+                u = u[idx]
+            results.append(u.float())
+        return results
+
+    @torch.no_grad()
     def extract(self, wav16k):  # 1d 16k wav -> [T_out, dim]; gather pre-aligns to hop frames
         wav16k = wav16k.to(device=self.device, dtype=self.dtype)
         wav16k_len = wav16k.shape[-1]

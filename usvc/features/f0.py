@@ -72,6 +72,39 @@ class F0Extractor:
         else:  # fcpe — keep FP32 (its mel sanity-check rejects fp16 anyway)
             self.fcpe = _get_fcpe(device, torch.float32, ckpt=ckpt)
 
+    def infer_key(self):
+        """Key identifying the model inference (excludes uv_policy, which is pure postprocessing).
+        Configs sharing this key can reuse one inference pass — dedupe saves ~2/3 of the
+        fcpe time when multiple backends' f0 specs only differ in uv_policy (measured: three
+        45s passes on 400 clips collapse to one)."""
+        ckpt = str(self.fc.params.get("model_ckpt", "pretrained/fcpe/fcpe.pt" if self.extractor == "fcpe" else "pretrained/rmvpe/model.pt"))
+        return (self.extractor, ckpt, self.thred, self.fcpe_decoder, self.fcpe_threshold, self.use_viterbi)
+
+    def postprocess(self, f0_native, n_frames):
+        """Apply this config's uv_policy + hop alignment to a native ~100Hz f0 array."""
+        if self.uv_policy == "interp":
+            f0_native = self._interp_unvoiced(f0_native)
+        return self._align_to_hop(f0_native, n_frames)
+
+    @torch.inference_mode()
+    def native_batch(self, wavs):
+        """Raw ~100Hz native-grid f0 (before uv/alignment) for a batch of wavs."""
+        if self.extractor == "rmvpe":
+            return [np.asarray(self.rmvpe.infer_from_audio(
+                (torch.from_numpy(w).float() if not torch.is_tensor(w) else w.float()),
+                sample_rate=self.sr, device=self.device, thred=self.thred,
+                use_viterbi=self.use_viterbi), dtype=np.float32) for w in wavs]
+        from .batching import pad_batch
+        wavs_t = [torch.from_numpy(w).float() if not torch.is_tensor(w) else w.float() for w in wavs]
+        padded, lens = pad_batch([w.to(self.device) for w in wavs_t])
+        f0_b = self.fcpe(padded, sr=self.sr, decoder_mode=self.fcpe_decoder,
+                         threshold=self.fcpe_threshold).float().squeeze(-1).cpu().numpy().astype(np.float32)
+        out = []
+        for i in range(len(wavs_t)):
+            n_valid = int(round(lens[i].item() / (padded.shape[1] / f0_b.shape[1])))
+            out.append(f0_b[i, :n_valid])
+        return out
+
     @torch.inference_mode()
     def extract(self, wav):
         """[T] float32, T = len//hop + 1, aligned to dataset hop."""
