@@ -450,7 +450,12 @@ class MlxPreprocessEngine:
         writer = threading.Thread(target=self._writer, args=(wq, stats), daemon=True)
         writer.start()
         bar = _Bar(len(todo)) if progress else None
-        chunks = list(_chunks(todo, _CHUNK))
+        # Small first chunk (64 clips) starts GPU within ~1s instead of waiting for 512 clips to decode
+        chunks = []
+        if todo:
+            first_n = min(64, len(todo))
+            chunks.append(todo[:first_n])
+            chunks.extend(_chunks(todo[first_n:], _CHUNK))
         decode_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
         prefetch_pool = ThreadPoolExecutor(max_workers=1)
         try:
@@ -498,7 +503,22 @@ class MlxPreprocessEngine:
         batches = _bucket([len(w) for w in wavs], batch_size=self.units_batch,
                           pad_ratio=self.units_pad_ratio)
         feats = [None] * len(todo)
-        # Double-buffer GPU async_eval with CPU gather so M4 GPU never idles between batches
+        # Double-buffer GPU async_eval with CPU gather + stream each batch straight to writer queue
+        # so zstd encoding & HDD append overlap 100% with GPU execution!
+        def _flush_batch(p_bi, p_lens, p_hid):
+            hid = np.array(p_hid)  # keep native fp16/bf16
+            entries = []
+            for row, i in enumerate(p_bi):
+                spk, fn, nsamp, _w = todo[i]
+                n_target = frame_len_for(nsamp, self.hop)
+                fl = int(p_lens[row])
+                for _, _, k, s, _ in ((1,512,10,5,1),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,2,2,0),(512,512,2,2,0)):
+                    fl = (fl - k) // s + 1
+                feat = _gather_units(hid[row, :max(1, fl)], n_target, self.hop, self.sr)
+                entries.append((tag, spk, Path(fn).stem, feat))
+            if entries:
+                wq.put(entries)
+
         def _snap_b(n: int, cap: int) -> int:
             for b in (4, 8, 16, 24, 32):
                 if n <= b and b <= cap:
@@ -508,31 +528,14 @@ class MlxPreprocessEngine:
         prev = None
         for bi in batches:
             pb = _snap_b(len(bi), self.units_batch)
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=16000, pad_b=pb)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000, pad_b=pb)
             hidden = self._fn_units(x, mx.array(lens))
             mx.async_eval(hidden)
             if prev is not None:
-                p_bi, p_lens, p_hid = prev
-                hid = np.array(p_hid)  # keep native fp16/bf16 (halves transfer & avoids re-cast)
-                for row, i in enumerate(p_bi):
-                    spk, fn, nsamp, _w = todo[i]
-                    n_target = frame_len_for(nsamp, self.hop)
-                    fl = int(p_lens[row])
-                    for _, _, k, s, _ in ((1,512,10,5,1),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,2,2,0),(512,512,2,2,0)):
-                        fl = (fl - k) // s + 1
-                    feats[i] = _gather_units(hid[row, :max(1, fl)], n_target, self.hop, self.sr)
+                _flush_batch(*prev)
             prev = (bi, lens, hidden)
         if prev is not None:
-            p_bi, p_lens, p_hid = prev
-            hid = np.array(p_hid)
-            for row, i in enumerate(p_bi):
-                spk, fn, nsamp, _w = todo[i]
-                n_target = frame_len_for(nsamp, self.hop)
-                fl = int(p_lens[row])
-                for _, _, k, s, _ in ((1,512,10,5,1),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,2,2,0),(512,512,2,2,0)):
-                    fl = (fl - k) // s + 1
-                feats[i] = _gather_units(hid[row, :max(1, fl)], n_target, self.hop, self.sr)
-        wq.put([(tag, p[0], Path(p[1]).stem, f) for p, f in zip(todo, feats)])
+            _flush_batch(*prev)
 
     def _f0_chunk_multi(self, f0_fcs, pair, done, wq):
         """Run FCPE/RMVPE GPU forward ONCE per batch, then emit all requested uv_policy variants."""
@@ -549,7 +552,7 @@ class MlxPreprocessEngine:
                           pad_ratio=self.f0_pad_ratio)
         raw_nat = [None] * len(todo)
 
-        def _snap_b(n: int, cap: int) -> int:
+        def _snap_b_f0(n: int, cap: int) -> int:
             for b in (8, 16, 32):
                 if n <= b and b <= cap:
                     return b
@@ -557,8 +560,8 @@ class MlxPreprocessEngine:
 
         prev = None
         for bi in batches:
-            pb = _snap_b(len(bi), self.f0_batch)
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=16000, pad_b=pb)
+            pb = _snap_b_f0(len(bi), self.f0_batch)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000, pad_b=pb)
             out_gpu = self._fn_f0(x)
             mx.async_eval(out_gpu)
             if prev is not None:

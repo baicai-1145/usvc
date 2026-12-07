@@ -188,6 +188,20 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
   - `Diffusion(wavenet)`: **203.91 ms (24.52x rt)**, `rel_l2 = 0.098%`, `nan = False`
   - `Diffusion(convnext)`: **214.50 ms (23.31x rt)**, `rel_l2 = 0.130%`, `nan = False`
 
+---
+
+## Round 3 Stage 2: Zero-Bubble Streaming Preprocessing (`113.44x rt` on 2.06h M4Singer)
+
+- **Zero-bubble streaming pipeline** (`usvc/data/mlx_engine.py`):
+  - Small 64-clip first chunk launches GPU within ~1s instead of stalling on 512-clip cold decode.
+  - Per-batch streaming `wq.put` inside `_units_chunk` overlaps zstd compression & 2T HDD sequential append 100% with GPU execution.
+  - Tight `grid=8000` (0.5s) length grid + snapped batch buckets `(4, 8, 16)` / `(8, 16, 32)` avoids both excess padding FLOPs and tail-batch compile storms.
+- **Full `n=1500` (2.06h M4Singer on 2T HDD)**:
+  - Extract wall: **`65.43 s` → `113.44x rt`** (`31.73 s / audio-hour`, **1.40x** over v3 start `81.25x rt`, **~7.6x** over naive baseline)
+  - Stage audio: **`59.10 s` → `125.61x rt`**
+  - Quality gate (`verify`, 30 clips): `units_cosine_min = 0.9980`, `units_cosine_mean = 0.9997`, `f0_rmse = 5.94 Hz`, `f0_uv_mismatch = 0.19%` (ALL PASS)
+
+
 
 
 
