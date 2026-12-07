@@ -304,7 +304,20 @@ class DiT(nn.Module):
         if time.ndim == 0:
             time = repeat(time, ' -> b', b=batch)
         if isinstance(drop_speaker, bool):
-            drop_speaker = torch.full((batch,), drop_speaker, dtype=torch.bool, device=x.device)
+            # Phase-4-R13: `torch.full(..., fill_value=<python bool>)` performs a
+            # pageable host->device copy, which shows up as 8.3% of the whole step
+            # (Memcpy HtoD 436ms / 196 calls in the profile) and is illegal in spirit
+            # inside a captured graph. Cache one constant-filled buffer per
+            # (value, batch) and reuse it, so replay does zero H2D.
+            key = (bool(drop_speaker), int(batch), str(x.device))
+            cache = getattr(self, "_ds_buf_cache", None)
+            if cache is None:
+                cache = self._ds_buf_cache = {}
+            buf = cache.get(key)
+            if buf is None:
+                buf = torch.full((batch,), bool(drop_speaker), dtype=torch.bool, device=x.device)
+                cache[key] = buf
+            drop_speaker = buf
         spk_embeds = self.spk_embed(spk)
         null_spk_embeds = self.null_spk_embed(torch.zeros_like(spk, dtype=torch.long))
         spk_embeds = torch.where(drop_speaker.unsqueeze(-1), null_spk_embeds, spk_embeds)
