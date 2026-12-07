@@ -118,6 +118,17 @@ WAV_DOMAIN = ("sovits", "rvc")  # 生成器自带解码
 
 _DEFAULT_SR_HOP = {**{b: (44100, 512) for b in MEL_DOMAIN + ("sovits",)}, "rvc": (48000, 480)}
 
+import threading as _threading
+
+# Process-wide serialization for CUDA-graph inference paths (Phase-4-R3):
+# every graphed component (feature extraction, solver flow graphs, GAN decoder
+# graphs) shares captured static buffers per shape — concurrent conversions race
+# those buffers and crash with illegal memory access (reproduced at conc4+).
+# Until per-thread buffer pools exist for ALL components, conversions using
+# graphed components serialize on this mutex. Correctness first; the proper
+# concurrency design (per-thread capture pools or true batching) is R4 scope.
+_CONVERT_LOCK = _threading.Lock()
+
 
 class InferenceEngine:
     def __init__(self, config_path, ckpt_path, vocoder_dir=None, device="cuda",
@@ -160,6 +171,14 @@ class InferenceEngine:
         self.ddsp_infer_steps = int(opts.get("infer_steps", 10))
         self.ddsp_infer_solver = str(opts.get("infer_solver", "euler"))
         self.ddsp_infer_cuda_graph = bool(opts.get("infer_cuda_graph", True))
+        # Phase-4-R3 hard evidence: CUDA graphs captured on one thread corrupt when
+        # REPLAYED on another thread (illegal memory access / cudnn internal error,
+        # reproduced even fully serialized — caching-allocator graph pools are not
+        # cross-thread safe). Graph usage is pinned to the engine-creating thread;
+        # other threads use the eager paths, verified stable at conc8+.
+        import threading as _th
+        self._graph_thread = _th.get_ident()
+        globals()['_th_get_ident'] = _th.get_ident
         self.module = get_backend(self.backend_name)().build_module(self.cfg)
         self._load_weights(self.module)
         self.module.eval()
@@ -358,7 +377,15 @@ class InferenceEngine:
         return units
 
     @torch.no_grad()
-    def convert(self, input_wav, spk=0, trans=0, index_path=None, index_ratio=0.0,
+    def convert(self, input_wav, spk=0, trans=0, **kwargs):
+        _graphed = (getattr(self, "_graphed_infer", None) or getattr(self, "_graphed_rvc", None)
+                    or getattr(self, "rift_infer_cuda_graph", False) or getattr(self, "ddsp_infer_cuda_graph", False))
+        if not _graphed:
+            return self._convert_inner(input_wav, spk=spk, trans=trans, **kwargs)
+        with _CONVERT_LOCK:
+            return self._convert_inner(input_wav, spk=spk, trans=trans, **kwargs)
+
+    def _convert_inner(self, input_wav, spk=0, trans=0, index_path=None, index_ratio=0.0,
                 cluster_path=None, cluster_ratio=0.0, steps=None,
                 shallow_diffusion=False, k_step=100, diffusion_method="ddim",
                 diffusion_speedup=10, t_start=None, reflow_steps=20,
@@ -516,7 +543,7 @@ class InferenceEngine:
                     bad_cvec=bad_cvec,
                     steps=steps if steps is not None else self.rift_infer_steps,
                     solver=self.rift_infer_solver,
-                    use_cuda_graph=self.rift_infer_cuda_graph)
+                    use_cuda_graph=(self.rift_infer_cuda_graph and _th_get_ident() == self._graph_thread))
                 if isinstance(mel, tuple):
                     mel = mel[0]
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
@@ -525,7 +552,7 @@ class InferenceEngine:
                     batch,
                     steps=steps if steps is not None else self.ddsp_infer_steps,
                     method=self.ddsp_infer_solver,
-                    use_cuda_graph=self.ddsp_infer_cuda_graph)
+                    use_cuda_graph=(self.ddsp_infer_cuda_graph and _th_get_ident() == self._graph_thread))
                 wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name in ("diffusion", "reflow_vae"):
                 mel = self.module.sample(batch, steps=steps)

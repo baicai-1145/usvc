@@ -40,7 +40,7 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 
 # ---- 模型架构 (对应原项目 model yaml) ----
 backend_opts:
-  cuda_graph_step: true             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
+  cuda_graph_step: false             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
   dim: 512                         # [可调] DiT 隐藏维度: 512/768/1024 (见顶部尺寸表)
   depth: 8                         # [可调] DiT 层数: 8/12/16
   head_dim: 64                     # [可调] 注意力头维度 (原项目默认 64)

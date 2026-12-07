@@ -49,7 +49,7 @@ grad_clip: 1.0                     # 原项目 clip_grad_value_(1)
 
 # ---- 模型架构 ----
 backend_opts:
-  cuda_graph_step: true             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
+  cuda_graph_step: false             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
   back_bone: lynxnet               # [可调] lynxnet (NaiveV2Diff) | wavenet
   n_layers: 6                      # [可调] 层数: lynxnet 用 6, wavenet 用 20
   n_chans: 512                     # [可调] 速度网络通道数

@@ -11,9 +11,11 @@ class BaseSVCModule(LightningModule):
         super().__init__()
         self.cfg = cfg
         self._use_cuda_graph = bool((cfg.backend_opts or {}).get("cuda_graph_step", False)) and torch.cuda.is_available()
-        if self._use_cuda_graph and getattr(cfg.schedule, "type", None):
-            print("[cuda_graph] disabled: lr schedule configured (frozen-graph lr is constant)")
-            self._use_cuda_graph = False
+        # Phase-4-R3: schedules no longer mutex with CUDA graph — the capturable AdamW
+        # reads lr from a 0-dim GPU tensor that the scheduler rewrites in-place per
+        # step. (schedulefree optimizers manage their own schedule internally and are
+        # unaffected; muon/chained optimizers fall back to eager capture failure path
+        # if their internals are not capture-safe.)
         self.automatic_optimization = not self._use_cuda_graph
         self.vocoder = None  # lazily loaded for validation
         self._val_metrics = []
