@@ -102,18 +102,22 @@ def istft_real(spec: torch.Tensor, n_fft: int, hop_length: int, win_length: int,
     # torch.istft: irfft-frame x window -> OLA -> / sum(win^2) reproduces
     # torch.istft bit-for-bit at fp32 rounding level).
     frames = frames * window.float()
-    # overlap-add: fold back into signal of length (T-1)*hop + n_fft
-    out_len = (T - 1) * hop_length + n_fft
-    sig = torch.zeros(B, out_len, device=spec.device, dtype=torch.float32)
-    wss = torch.zeros(out_len, device=spec.device, dtype=torch.float32)
-    win_sq = (window.float() ** 2)
-    idx = torch.arange(n_fft, device=spec.device)
-    for t in range(T):
-        s = t * hop_length
-        sig[:, s:s + n_fft] += frames[:, t]
-        wss[s:s + n_fft] += win_sq
-    wss = torch.clamp(wss, min=1e-8)
-    sig = sig / wss
+    # overlap-add via col2im (F.fold): ONE kernel instead of a per-frame Python
+    # loop of tiny slice-adds (the loop version costs 577 kernel launches at
+    # ~44kHz rates and was a dominant inference pathology). fold input layout:
+    # [B, C*kernel, L] with C=1, kernel=(n_fft,1), output (L_out,1), stride hop.
+    with torch.autocast("cuda", enabled=False):
+        out_len = (T - 1) * hop_length + n_fft
+        inp = frames.float().transpose(1, 2).unsqueeze(-1).contiguous()  # [B, N, T, 1] -> need [B, N, T]
+        inp = inp.squeeze(-1)  # [B, n_fft, T]
+        sig = F.fold(inp, output_size=(out_len, 1), kernel_size=(n_fft, 1), stride=(hop_length, 1))
+        sig = sig.squeeze(-1).squeeze(1)  # [B, out_len]
+        # window-sum-square envelope: fold the squared window tiled over T frames
+        wsq = (window.float() ** 2).view(1, n_fft, 1).expand(1, n_fft, T).contiguous()
+        wss = F.fold(wsq, output_size=(out_len, 1), kernel_size=(n_fft, 1), stride=(hop_length, 1))
+        wss = wss.squeeze(-1).squeeze(1).squeeze(0)  # [out_len]
+        wss = torch.clamp(wss, min=1e-8)
+        sig = sig / wss
     if center:
         sig = sig[:, n_fft // 2: -(n_fft // 2)]
     if length is not None:
