@@ -349,19 +349,23 @@ class GaussianDiffusion(nn.Module):
             x = self.q_sample(x_start=self.norm_spec(gt_spec),
                               t=mx.array([t - 1], dtype=mx.int32))
 
+        eval_step = bool(getattr(self, "_eval_per_step", False))
         if method == "plms":
             self.noise_list = []
             for i in range(t - infer_speedup, -1, -infer_speedup):
                 x = self.p_sample_plms(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond)
-                mx.eval(x)
+                if eval_step:
+                    mx.eval(x)
         elif method == "ddim":
             for i in range(t - infer_speedup, -1, -infer_speedup):
                 x = self.p_sample_ddim(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond)
-                mx.eval(x)  # 强制计算,释放上步中间结果(降峰值)
+                if eval_step:
+                    mx.eval(x)
         elif method == "ddpm":
             for i in range(t - 1, -1, -1):
                 x = self.p_sample(x, mx.full((b,), i, dtype=mx.int32), cond)
-                mx.eval(x)
+                if eval_step:
+                    mx.eval(x)
         else:
             raise NotImplementedError(method)
 

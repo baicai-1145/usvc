@@ -24,7 +24,8 @@ class MlxGANTrainer:
     两个 loss_fn 内部各自完成 G fwd 与 D fwd。"""
     def __init__(self, g_model, d_model, opt_g, opt_d, g_loss_fn, d_loss_fn,
                  grad_clip: float | None = None, device: str = "gpu",
-                 exp_dir: str = "experiments/mlx", lr_fn=None):
+                 exp_dir: str = "experiments/mlx", lr_fn=None,
+                 amp_dtype: str | None = "bfloat16", compile_step: bool = True):
         mx.set_default_device(mx.gpu if device == "gpu" else mx.cpu)
         self.g_model, self.d_model = g_model, d_model
         self.opt_g, self.opt_d = opt_g, opt_d
@@ -35,27 +36,66 @@ class MlxGANTrainer:
         self.lr_fn = lr_fn
         self.step = 0
         self.history: list[dict] = []
-    def train_step(self, batch) -> dict:
+        self._amp_dtype = amp_dtype
+        self._mx_dtype = getattr(mx, amp_dtype) if amp_dtype else None
+        if self._mx_dtype is not None:
+            self.g_model.set_dtype(self._mx_dtype)
+            self.d_model.set_dtype(self._mx_dtype)
+        self._d_vag = nn.value_and_grad(self.d_model, lambda b: self.d_loss_fn(self.d_model, self.g_model, b))
+        self._g_vag = nn.value_and_grad(self.g_model, lambda b: self.g_loss_fn(self.g_model, self.d_model, b))
+        self._state = [self.g_model.state, self.d_model.state, self.opt_g.state, self.opt_d.state, mx.random.state]
+        self._compiled_d = None
+        self._compiled_g = None
+        if compile_step:
+            def _d_step(b):
+                loss, grads = self._d_vag(b)
+                if self.grad_clip is not None:
+                    grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+                self.opt_d.update(self.d_model, grads)
+                return loss
+            def _g_step(b):
+                loss, grads = self._g_vag(b)
+                if self.grad_clip is not None:
+                    grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+                self.opt_g.update(self.g_model, grads)
+                return loss
+            try:
+                self._compiled_d = mx.compile(_d_step, inputs=self._state, outputs=self._state)
+                self._compiled_g = mx.compile(_g_step, inputs=self._state, outputs=self._state)
+            except Exception:
+                self._compiled_d = self._compiled_g = None
+
+    def train_step(self, batch, sync_loss: bool = True) -> dict:
         batch = _arrays(batch)
-        losses = []
-        # D step 先行(D fwd#1 on detached wave_gen),再 G step(fwd#2 with grad)
-        for model, other, lf, opt in ((self.d_model, self.g_model, self.d_loss_fn, self.opt_d),
-                                      (self.g_model, self.d_model, self.g_loss_fn, self.opt_g)):
-            lag = nn.value_and_grad(model, lambda b, m=model, o=other, f=lf: f(m, o, b))
-            loss, grads = lag(batch)
+        if self._mx_dtype is not None:
+            batch = type(batch)({
+                k: (v.astype(self._mx_dtype) if v.dtype == mx.float32 else v)
+                for k, v in batch.items()
+            })
+        if self._compiled_d is not None and self._compiled_g is not None:
+            loss_d = self._compiled_d(batch)
+            loss_g = self._compiled_g(batch)
+        else:
+            loss_d, grads_d = self._d_vag(batch)
             if self.grad_clip is not None:
-                grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
-            opt.update(model, grads)
-            mx.eval(model.parameters(), opt.state)
-            losses.append(loss)
+                grads_d, _ = mopt.clip_grad_norm(grads_d, self.grad_clip)
+            self.opt_d.update(self.d_model, grads_d)
+            loss_g, grads_g = self._g_vag(batch)
+            if self.grad_clip is not None:
+                grads_g, _ = mopt.clip_grad_norm(grads_g, self.grad_clip)
+            self.opt_g.update(self.g_model, grads_g)
+        if sync_loss:
+            mx.eval(loss_d, loss_g, self._state)
+            lg, ld = float(loss_g.item()), float(loss_d.item())
+        else:
+            mx.async_eval(loss_d, loss_g, self._state)
+            lg = ld = float("nan")
         self.step += 1
-        loss_d, loss_g = losses
-        log = {"step": self.step,
-               "loss_g": float(mx.array(loss_g).item()),
-               "loss_d": float(mx.array(loss_d).item())}
+        log = {"step": self.step, "loss_g": lg, "loss_d": ld}
         if self.lr_fn is not None:
             log["lr"] = self.lr_fn(self.step)
-        self.history.append(log)
+        if sync_loss:
+            self.history.append(log)
         return log
     def losses(self, batch) -> dict:  # 无梯度前向 G/D loss(验证用)
         batch = _arrays(batch)
@@ -69,7 +109,8 @@ class MlxGANTrainer:
             for batch in dataloader:
                 if self.step >= max_steps:
                     break
-                log = self.train_step(batch)
+                sync = ((self.step + 1) % log_interval == 0) or (self.step + 1 >= max_steps)
+                log = self.train_step(batch, sync_loss=sync)
                 for cb in callbacks:
                     cb(self, log)
                 if log["step"] % log_interval == 0:

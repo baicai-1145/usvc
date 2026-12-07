@@ -15,7 +15,8 @@ class MlxTrainer:
     def __init__(self, model, optimizer, loss_fn: Callable, cfg: Any = None,
                  lr_fn: Callable | None = None, grad_clip: float | None = 1.0,
                  device: str = "gpu", exp_dir: str | Path = "experiments/mlx",
-                 amp_dtype: str | None = None):  # None | 'float16' | 'bfloat16'
+                 amp_dtype: str | None = "bfloat16", compile_step: bool = True):
+        import mlx.nn as nn
         mx.set_default_device(mx.gpu if device == "gpu" else mx.cpu)
         self.model, self.optimizer, self.loss_fn = model, optimizer, loss_fn
         self.cfg, self.lr_fn, self.grad_clip = cfg, lr_fn, grad_clip
@@ -25,23 +26,60 @@ class MlxTrainer:
         self.epoch = 0
         self.history: list[dict] = []
         self._amp_dtype = amp_dtype
-        if amp_dtype:
-            self.model.set_dtype(getattr(mx, amp_dtype))
-    def train_step(self, batch) -> dict:  # value_and_grad(model, fn) 自动处理参数树
-        import mlx.nn as nn
-        if isinstance(batch, dict):  # 过滤非数组字段(破坏 tree_flatten)
-            batch = type(batch)({k: v for k, v in batch.items() if hasattr(v, "shape")})
-        loss, grads = nn.value_and_grad(
-            self.model, lambda b: self.loss_fn(self.model, b))(batch)
-        if self.grad_clip is not None:
-            grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
-        self.optimizer.update(self.model, grads)
-        mx.eval(self.model.parameters(), self.optimizer.state)
+        self._mx_dtype = getattr(mx, amp_dtype) if amp_dtype else None
+        if self._mx_dtype is not None:
+            self.model.set_dtype(self._mx_dtype)
+        self._compile_step = bool(compile_step)
+        self._state = [self.model.state, self.optimizer.state, mx.random.state]
+        self._val_and_grad = nn.value_and_grad(
+            self.model, lambda b: self.loss_fn(self.model, b)
+        )
+        self._compiled_fn = None
+        if self._compile_step:
+            def _step_core(b):
+                loss, grads = self._val_and_grad(b)
+                if self.grad_clip is not None:
+                    grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+                self.optimizer.update(self.model, grads)
+                return loss
+            try:
+                self._compiled_fn = mx.compile(_step_core, inputs=self._state, outputs=self._state)
+            except Exception:
+                self._compiled_fn = None
+
+    def _cast_batch(self, batch):
+        if isinstance(batch, dict):
+            out = {}
+            for k, v in batch.items():
+                if hasattr(v, "shape"):
+                    if self._mx_dtype is not None and v.dtype == mx.float32:
+                        out[k] = v.astype(self._mx_dtype)
+                    else:
+                        out[k] = v
+            return type(batch)(out)
+        return batch
+
+    def train_step(self, batch, sync_loss: bool = True) -> dict:
+        batch = self._cast_batch(batch)
+        if self._compiled_fn is not None:
+            loss = self._compiled_fn(batch)
+        else:
+            loss, grads = self._val_and_grad(batch)
+            if self.grad_clip is not None:
+                grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+            self.optimizer.update(self.model, grads)
+        if sync_loss:
+            mx.eval(loss, self._state)
+            loss_val = float(loss.item())
+        else:
+            mx.async_eval(loss, self._state)
+            loss_val = float("nan")
         self.step += 1
-        log = {"step": self.step, "loss": float(mx.array(loss).item())}
+        log = {"step": self.step, "loss": loss_val}
         if self.lr_fn is not None:
             log["lr"] = self.lr_fn(self.step)
-        self.history.append(log)
+        if sync_loss:
+            self.history.append(log)
         return log
     def eval_loss(self, batch) -> float:  # no_grad 语义:mlx 用 stop_gradient 包住
         return float(mx.array(mx.stop_gradient(self.loss_fn(self.model, batch))).item())
@@ -53,7 +91,8 @@ class MlxTrainer:
             for batch in dataloader:
                 if self.step >= max_steps:
                     break
-                log = self.train_step(batch)
+                sync = ((self.step + 1) % log_interval == 0) or (self.step + 1 >= max_steps)
+                log = self.train_step(batch, sync_loss=sync)
                 for cb in callbacks:
                     cb(self, log)
                 if log["step"] % log_interval == 0:
