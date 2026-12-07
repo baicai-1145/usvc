@@ -1,0 +1,263 @@
+{
+ "dataset": ".tmp/phase1/p8k10",
+ "steps": 300,
+ "wall_s": 51.40781648999837,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90,
+   100,
+   110,
+   120,
+   130,
+   140,
+   150,
+   160,
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90,
+   100,
+   110,
+   120,
+   130
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss": 1.4732592105865479,
+    "train/reflow_loss": 1.4732592105865479
+   },
+   {
+    "step": 10,
+    "train/loss": 1.2942334413528442,
+    "train/reflow_loss": 1.2942334413528442
+   },
+   {
+    "step": 20,
+    "train/loss": 1.4851572513580322,
+    "train/reflow_loss": 1.4851572513580322
+   },
+   {
+    "step": 30,
+    "train/loss": 1.4596413373947144,
+    "train/reflow_loss": 1.4596413373947144
+   },
+   {
+    "step": 40,
+    "train/loss": 1.4908921718597412,
+    "train/reflow_loss": 1.4908921718597412
+   },
+   {
+    "step": 50,
+    "train/loss": 1.4084725379943848,
+    "train/reflow_loss": 1.4084725379943848
+   },
+   {
+    "step": 60,
+    "train/loss": 1.36670982837677,
+    "train/reflow_loss": 1.36670982837677
+   },
+   {
+    "step": 70,
+    "train/loss": 1.411790370941162,
+    "train/reflow_loss": 1.411790370941162
+   },
+   {
+    "step": 80,
+    "train/loss": 1.4063866138458252,
+    "train/reflow_loss": 1.4063866138458252
+   },
+   {
+    "step": 90,
+    "train/loss": 1.376112937927246,
+    "train/reflow_loss": 1.376112937927246
+   },
+   {
+    "step": 100,
+    "train/loss": 1.5098971128463745,
+    "train/reflow_loss": 1.5098971128463745
+   },
+   {
+    "step": 110,
+    "train/loss": 1.393938422203064,
+    "train/reflow_loss": 1.393938422203064
+   },
+   {
+    "step": 120,
+    "train/loss": 1.5860141515731812,
+    "train/reflow_loss": 1.5860141515731812
+   },
+   {
+    "step": 130,
+    "train/loss": 1.5364114046096802,
+    "train/reflow_loss": 1.5364114046096802
+   },
+   {
+    "step": 140,
+    "train/loss": 1.3032398223876953,
+    "train/reflow_loss": 1.3032398223876953
+   },
+   {
+    "step": 150,
+    "train/loss": 1.3993804454803467,
+    "train/reflow_loss": 1.3993804454803467
+   },
+   {
+    "step": 160,
+    "train/loss": 1.3777470588684082,
+    "train/reflow_loss": 1.3777470588684082
+   },
+   {
+    "step": 0,
+    "train/loss": 1.5073624849319458,
+    "train/reflow_loss": 1.5073624849319458
+   },
+   {
+    "step": 10,
+    "train/loss": 1.2647606134414673,
+    "train/reflow_loss": 1.2647606134414673
+   },
+   {
+    "step": 20,
+    "train/loss": 1.1452345848083496,
+    "train/reflow_loss": 1.1452345848083496
+   },
+   {
+    "step": 30,
+    "train/loss": 1.4537971019744873,
+    "train/reflow_loss": 1.4537971019744873
+   },
+   {
+    "step": 40,
+    "train/loss": 1.5117939710617065,
+    "train/reflow_loss": 1.5117939710617065
+   },
+   {
+    "step": 50,
+    "train/loss": 1.5262278318405151,
+    "train/reflow_loss": 1.5262278318405151
+   },
+   {
+    "step": 60,
+    "train/loss": 1.3289237022399902,
+    "train/reflow_loss": 1.3289237022399902
+   },
+   {
+    "step": 70,
+    "train/loss": 1.3753681182861328,
+    "train/reflow_loss": 1.3753681182861328
+   },
+   {
+    "step": 80,
+    "train/loss": 1.5492291450500488,
+    "train/reflow_loss": 1.5492291450500488
+   },
+   {
+    "step": 90,
+    "train/loss": 1.4959005117416382,
+    "train/reflow_loss": 1.4959005117416382
+   },
+   {
+    "step": 100,
+    "train/loss": 1.4431108236312866,
+    "train/reflow_loss": 1.4431108236312866
+   },
+   {
+    "step": 110,
+    "train/loss": 1.5587235689163208,
+    "train/reflow_loss": 1.5587235689163208
+   },
+   {
+    "step": 120,
+    "train/loss": 1.2905893325805664,
+    "train/reflow_loss": 1.2905893325805664
+   },
+   {
+    "step": 130,
+    "train/loss": 1.4175424575805664,
+    "train/reflow_loss": 1.4175424575805664
+   }
+  ]
+ }
+}

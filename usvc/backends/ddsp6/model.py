@@ -331,11 +331,25 @@ class CombSubSuperFast(nn.Module):
         noise_filter = torch.exp(ctrls['noise_magnitude'] + 1.j * math.pi * ctrls['noise_phase']) / 128
         noise_filter = torch.cat((noise_filter, noise_filter[:, -1:, :]), 1)
         mode = 'reflect' if combtooth.shape[-1] > self.win_length // 2 else 'constant'
-        stft = lambda s: torch.stft(s, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
-                                    window=self.window, center=True, return_complex=True, pad_mode=mode)
-        sig = stft(combtooth) * src_filter.permute(0, 2, 1) + stft(noise) * noise_filter.permute(0, 2, 1)
-        return torch.istft(sig, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
-                           window=self.window, center=True), hidden
+        # capture-safe real-valued STFT/iSTFT (usvc/nn/real_stft.py): torch.stft/istft
+        # break CUDA graph capture (cuFFT plan ops are capture-invalidating). The
+        # matrix formulation is the mathematically identical transform, verified to
+        # fp32 rounding level, and enables full-step training/inference CUDA graphs.
+        # fast path active unless USVC_CUFFT_STFT=1 (bit-exactness debug escape hatch).
+        import os as _os
+        if _os.environ.get("USVC_CUFFT_STFT", "") == "1":
+            stft = lambda s: torch.stft(s, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
+                                        window=self.window, center=True, return_complex=True, pad_mode=mode)
+            sig = stft(combtooth) * src_filter.permute(0, 2, 1) + stft(noise) * noise_filter.permute(0, 2, 1)
+            return torch.istft(sig, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
+                               window=self.window, center=True), hidden
+        from ...nn.real_stft import istft_real as _istft_real, stft_real as _stft_real
+        n_fft_ = self.win_length
+        hop_ = self.block_size
+        win_ = self.window
+        sig = (_stft_real(combtooth, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode) * src_filter.permute(0, 2, 1)
+               + _stft_real(noise, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode) * noise_filter.permute(0, 2, 1))
+        return _istft_real(sig, n_fft_, hop_, self.win_length, win_, center=True), hidden
 
 
 class RectifiedFlow(nn.Module):

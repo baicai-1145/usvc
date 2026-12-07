@@ -657,15 +657,20 @@ def run_packed(engine, specs, *, device="cuda", dtype="fp32", batch_workers=8, e
                 harvest_q.task_done()
                 return
             tag, keys_h, q_gpu, s_gpu, targets = item
-            flat_q, flat_scale, spans = _harvest_units_q(q_gpu, s_gpu, targets)
-            del q_gpu, s_gpu  # release GPU memory refs ASAP
-            spans = spans[:len(keys_h)]
-            for (sp, st), (off, tlen) in zip(keys_h, spans):
-                q_i = flat_q[off:off + tlen]
-                s_i = flat_scale[off:off + tlen]
-                pending_futs.append(enc_pool.submit(encode_write_units_q, units_fc.path_tag, sp, st, q_i, s_i))
-            harvest_counts[tag] += len(spans)
-            harvest_q.task_done()
+            try:
+                flat_q, flat_scale, spans = _harvest_units_q(q_gpu, s_gpu, targets)
+                spans = spans[:len(keys_h)]
+                for (sp, st), (off, tlen) in zip(keys_h, spans):
+                    q_i = flat_q[off:off + tlen]
+                    s_i = flat_scale[off:off + tlen]
+                    pending_futs.append(enc_pool.submit(encode_write_units_q, units_fc.path_tag, sp, st, q_i, s_i))
+                harvest_counts[tag] += len(spans)
+            except Exception as e:  # a dead harvest thread must never silently lose work
+                print(f"[preprocess] harvest thread error: {type(e).__name__}: {str(e)[:200]}")
+                harvest_counts["errors"] = harvest_counts.get("errors", 0) + 1
+            finally:
+                del q_gpu, s_gpu  # release GPU memory refs ASAP
+                harvest_q.task_done()
 
     hthread = threading.Thread(target=harvest_loop, daemon=True)
     if fast and device.startswith("cuda"):
@@ -697,7 +702,10 @@ def run_packed(engine, specs, *, device="cuda", dtype="fp32", batch_workers=8, e
     # resample+fcpe buffers). Budget total 16k-samples per batch instead: clips
     # arrive length-sorted, so short regions pack 64-128 clips and long regions
     # thin out automatically. Padding waste stays ~0 either way.
-    SAMPLE_BUDGET = 9_600_000  # 16k samples per batch (75s of audio); peak ~3-4GB
+    # tta_2x doubles the batch internally (orig + shifted concat) and 2x-framerate
+    # units double the quantized payload — halve the budget to stay under VRAM.
+    _tta = bool(units_fc and units_fc.params.get("tta_2x"))
+    SAMPLE_BUDGET = 4_800_000 if _tta else 9_600_000  # 16k samples per batch
     buf = []
     buf_samples = 0
     while True:

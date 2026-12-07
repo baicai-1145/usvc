@@ -28,12 +28,14 @@ class DDSPModule(BaseSVCModule):
         opts = _resolve_opts(cfg.backend_opts)
         self._infer_steps = int(opts.get("infer_steps", 10))
         self._infer_solver = str(opts.get("infer_solver", "euler"))
-        self._infer_cuda_graph = bool(opts.get("infer_cuda_graph", False))
-        # DDSP's complex STFT/mel extraction invalidates CUDA graph capture on this
-        # backend. Keep the generic FlowStepGrapher available for graph-safe modules,
-        # but make DDSP6's normal path deterministic eager with Triton depthwise conv.
-        if self._use_cuda_graph:
-            print("[cuda_graph] DDSP6 spectral STFT is not graph-capture safe; using eager fallback")
+        self._infer_cuda_graph = bool(opts.get("infer_cuda_graph", True))
+        # Phase-3: complex STFT is replaced with the capture-safe real-valued matrix
+        # formulation (usvc/nn/real_stft.py), so full-step CUDA graph capture is
+        # unblocked. USVC_CUFFT_STFT=1 restores the cuFFT path (debug escape hatch;
+        # capture then fails and the module falls back to eager automatically).
+        import os as _os
+        if self._use_cuda_graph and _os.environ.get("USVC_CUFFT_STFT", "") == "1":
+            print("[cuda_graph] cuFFT STFT path is not graph-capture safe; using eager fallback")
             self._use_cuda_graph = False
             self.automatic_optimization = True
 
