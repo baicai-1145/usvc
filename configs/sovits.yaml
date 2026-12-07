@@ -14,8 +14,8 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/sovits        # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 48                     # [可调] 原项目默认 6 (保守); A10G 24GB 可开 48 (完整GAN 11.1GB)
-max_frames: 64                     # [可调] 训练片段长度(帧), 需 > segment_size
+batch_size: 32                     # [可调] 原项目默认 6 (保守); A10G 24GB 可开 48 (完整GAN 11.1GB)
+max_frames: 256                    # [可调] 训练片段长度(帧), 需 > segment_size
 num_workers: 2                     # [可调] dataloader worker (8+ 会 SIGTERM, 2 稳定)
 max_steps: 500000                  # [可调] 总训练步数
 val_interval: 2000                 # [可调] 验证间隔(步)

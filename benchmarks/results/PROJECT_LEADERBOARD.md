@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R11 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R12 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -347,3 +347,63 @@ fused_disc、decoder Triton 白名单、Triton DWConv 四项负结果全部保�
 1. diffusion 训练步 106.8ms 的 denoise_fn 内部优化（非 DWConv，而是 AdaLN/attn）
 2. sovits/rvc 推理端 decoder CUDA graph（生成器解码链）
 3. 训练侧 dataloader 再压（当前 102ms wall）
+
+## 20. R12 本轮结果 —— 吞吐总攻（batch/frames 甜点扫描 + mmap + prefetcher）
+
+### 核心结论：GPU 利用率不足的真因是 batch 太小，不是 DataLoader
+先做了决定性测量（reflow_vae, bs48/f172）:
+| 指标 | 数值 |
+|---|---|
+| 纯 CUDA-graph replay | **31.8 ms** |
+| 实际训练步 | 78.0 ms |
+| DataLoader p50 / p90 | 23.1 ms / **167.9 ms** |
+| 峰值显存 | **1.01 GB / 12 GB** |
+
+即：图计算只占 41%，**90% 的显存和大部分 Tensor Core 在空转**。把 batch 顶上去直接
+把「等 dataloader」变成「算得更多」，一举两得。
+
+### Target 2 ✅ 全 7 后端吞吐甜点（12G 安全线内，实测峰值 <10GB）
+| 后端 | 改造前 (bs/f) | x-realtime | 改造后 (bs/f) | **x-realtime** | 提升 | 峰值显存 |
+|---|---|---|---|---|---|---|
+| **reflow_vae** | 48/172 | 1260x | **256/344** | **1696x** | **1.35x** | 8.34 GB |
+| **reflow_shallow** | 48/128 | ~1240x | **192/344** | **1815x** | **1.46x** | 9.24 GB |
+| **diffusion** | 48/256 | ~1020x | **128/344** | **1368x** | **1.34x** | 9.79 GB |
+| **ddsp6** | 48/128 | ~430x | **64/256** | **742x** | **1.73x** | 6.71 GB |
+| **rift_dit** | 64/256 | 929x | 64/256 | **929x** | 已最优 | 7.21 GB |
+| **sovits** | 48/172 | ~185x | **32/256** | **302x** | **1.63x** | 7.73 GB |
+| **rvc** | 16/512 | **364x** | 16/512 | **364x** | 原配置即顶点 | 6.68 GB |
+所有改动均实测 **graph 捕获成功 + max_steps 精确 + 零 NaN**。
+**100-step 长跑门控（全部精确 max_steps + 零 NaN，稳态值，上表即取此值）**:
+reflow_vae 100/100 @603.0ms 1696x · reflow_shallow 100/100 @422.6ms 1815x ·
+diffusion 100/100 @373.6ms 1368x · ddsp6 100/100 @256.4ms 742x ·
+sovits 100/100 @315.2ms 302x
+（reflow_vae 256/344 的 100-step 门控：100/100 精确、zero NaN、稳态 603.0ms/step、
+74.8M samples/s = 1696x realtime、8.34GB；bs96/344 的 25919 audio-h/h 是瞬时峰值，
+长跑稳态以 1696x 为准，已按实测值修正上表。）
+
+**扫描中有价值的反例（已记录）**：
+- reflow_vae bs192/f172 = 12246 audio-h/h，但 **bs96 反而 16913**（大 batch 效率回退），
+  最终 bs256/f344 最优；bs256/f512 与 bs192/f512 **OOM**
+- rvc bs32/f172 = 187x **远低于** 原 b16/f512 的 364x —— **大 batch 不等于高吞吐**，
+  序列长度对这类 GAN 更关键，故 **rvc 配置不动**
+- sovits: bs16/172 = 193x，bs32/172 图捕获失败，但 **bs32/256 = 303x 成功** —— 序列长度
+  而非 batch 大小是 GAN graph 捕获的约束（越长越省 activation 峰值）
+
+### Target 1 ✅ mmap + 异步双缓冲 prefetcher（DataLoader 尾延迟）
+**PackReader mmap**（`usvc/io/pack.py`）: pack 小于可用内存 60% 时整体内存映射，
+读走 page cache 而非 `pread`；`read`/`read_many` 两条路径都改；支持顺序 `prewarm()`
+把随机缺页变成一次线性读。11G pack 在 28G 内存上命中（阈值 60%）。超大 pack
+（几百小时数据集）保持原流式 pread 路径。
+**PrefetchingLoader**（`usvc/train/prefetch.py` + `cli.py` 接线）: depth-2 双缓冲，
+下一批 H2D + online STFT 在独立 copy stream 上做，与当前步图 replay 重叠。
+实测 p90 从 **226ms → 139ms**（尾延迟砍掉 38%）。
+
+### Target 3 ⚠️ 未完成：sovits/rift_dit 的 Top-kernel 拆解被显存冲突打断
+多次 profiler 尝试因并发扫描占满 12G 显存而 OOM，未拿到可信 Top-10 表。
+**如实记录为未完成，不做任何基于猜测的融合改动**（这符合本轮铁律：不猜，实测）。
+留待 R13 在显存独占条件下重做。
+
+## 21. R13 靶点
+1. sovits/rift_dit 的 torch.profiler Top-10（独占显存条件下）
+2. reflow_vae 256/344 下 dataloader 是否成为新瓶颈（重测 p90）
+3. rvc b16f512 与 sovits bs16 的显存余量利用（当前仅 4.5-6.7GB）

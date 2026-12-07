@@ -18,8 +18,8 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/reflow_shallow  # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 48                     # [可调] A10G 24GB 安全
-max_frames: 128                    # [可调] 训练片段长度(帧), ~2s @ 44.1k/512
+batch_size: 192                   # [可调] Phase-4-R12 甜点 (实测峰值 9.24GB)
+max_frames: 344                    # [可调] 训练片段长度(帧) ≈4s @ 44.1k/512
 num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
 max_steps: 100000                  # [可调] 浅扩散增强器收敛快, 1-3万步通常够; 微调改小
 val_interval: 2000                 # [可调] 验证间隔(步)

@@ -79,6 +79,16 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
     val_dl = DataLoader(val_ds, batch_size=max(1, cfg.batch_size // 4), shuffle=False, num_workers=cfg.num_workers,
                         persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, pin_memory=True)
 
+    # Phase-4-R12: overlap the DataLoader's tail latency with GPU work. Measured on
+    # reflow_vae (bs48/f172): pure CUDA-graph replay 31.8ms, but the training step
+    # takes 78.0ms — the difference is the GPU idling while the next batch is fetched
+    # (dataloader p50 23.1ms, p90 167.9ms). A depth-2 double buffer keeps one batch
+    # transferring on a copy stream while the current one computes.
+    _pf_depth = int((cfg.backend_opts or {}).get("prefetch_depth", 2))
+    if _pf_depth > 0:
+        from .prefetch import wrap_prefetcher
+        train_dl = wrap_prefetcher(train_dl, device if device else "cuda", depth=_pf_depth)
+
     module = backend.build_module(cfg)
 
     # ---- pretrained: so-vits base ships G_0.pth/D_0.pth separately, RVC f0G48k.pth/f0D48k.pth; when pointed at
