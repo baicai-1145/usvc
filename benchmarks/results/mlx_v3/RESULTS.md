@@ -179,6 +179,16 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 | Round 1 Stage 5 | 75.55 s | 98.25x rt | 104.10x rt | 0.9989 | 0.9997 | 0.17% |
 | **Round 2 Stage 3** | **70.74 s** | **104.93x rt** | **123.73x rt** | **0.9980** | **0.9997** | **0.24%** |
 
+---
+
+## Round 3 Stage 1: Diffusion WaveNet `fused_add_gated_act` + `precompute_cond` & RVC/Vocoder Microarchitecture Analysis
+
+- **RVC (249ms) vs SoVITS (137ms) root cause verified**: RVC 48kHz (`upsample_rates=[12,10,2,2]`) has **1.98x** total ResBlock FLOPs of SoVITS 44.1kHz (`[8,8,2,2,2]`) because Stages 1–3 (`C=128/64/32`) run at `2.18x` sequence length (`60k/120k/240k` vs `27.5k/55k/110k`). Tile sweep (`64x64` vs `32x64` vs `64x32`) confirmed our `64x64` `simdgroup_half8x8` kernel is already optimal on M4 (~2.5 TFLOPS on dilated Conv1d).
+- **WaveNet `fused_add_gated_act` + `precompute_cond`** (`usvc/nn/mlx/_fast_conv.py`, `diffusion.py`): fused `sigmoid(a[:C]+b[:C]) * tanh(a[C:]+b[C:])` into a single Metal kernel and hoisted 20-layer `conditioner_projection` outside the 20-step DDIM loop, plus fp16-safe `inv_sqrt2` scaling.
+  - `Diffusion(wavenet)`: **203.91 ms (24.52x rt)**, `rel_l2 = 0.098%`, `nan = False`
+  - `Diffusion(convnext)`: **214.50 ms (23.31x rt)**, `rel_l2 = 0.130%`, `nan = False`
+
+
 
 
 

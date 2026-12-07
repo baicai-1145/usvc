@@ -13,7 +13,7 @@ import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
 
-from .._fast_conv import FastDepthwiseConv1d, fused_add_dwconv1d
+from .._fast_conv import FastDepthwiseConv1d, fused_add_dwconv1d, fused_add_gated_act
 from .._ops import denorm_spec as _denorm_spec, norm_spec as _norm_spec
 
 __all__ = [
@@ -182,14 +182,20 @@ class ResidualBlock(nn.Module):
         self.conditioner_projection = nn.Conv1d(encoder_hidden, 2 * residual_channels, 1)
         self.output_projection = nn.Conv1d(residual_channels, 2 * residual_channels, 1)
 
-    def __call__(self, x, conditioner, diffusion_step):
+    def __call__(self, x, conditioner, diffusion_step, cond_proj=None):
         diffusion_step = self.diffusion_projection(diffusion_step)[:, None, :]
-        y = self.dilated_conv(x + diffusion_step) + self.conditioner_projection(conditioner)
+        cp = cond_proj if cond_proj is not None else self.conditioner_projection(conditioner)
+        dc = self.dilated_conv(x + diffusion_step)
         C = self.residual_channels
-        gate, filt = y[..., :C], y[..., C:]
-        y = self.output_projection(mx.sigmoid(gate) * mx.tanh(filt))
+        if not self.training and dc.dtype == cp.dtype:
+            gated = fused_add_gated_act(dc, cp)
+        else:
+            y = dc + cp
+            gated = mx.sigmoid(y[..., :C]) * mx.tanh(y[..., C:])
+        y = self.output_projection(gated)
         residual, skip = y[..., :C], y[..., C:]
-        return (x + residual) / math.sqrt(2.0), skip
+        inv_sqrt2 = mx.array(0.7071067811865475, dtype=x.dtype)
+        return (x + residual) * inv_sqrt2, skip
 
 
 class WaveNet(nn.Module):
@@ -212,20 +218,30 @@ class WaveNet(nn.Module):
         # torch wavenet 构造时 output_projection 权重置 0(构造对齐)
         self.output_projection.weight = mx.zeros_like(self.output_projection.weight)
 
-    def __call__(self, spec, diffusion_step, cond):
+    def precompute_cond(self, cond):
+        dt = self.input_projection.weight.dtype
+        c = cond.astype(dt) if cond.dtype != dt else cond
+        return [layer.conditioner_projection(c) for layer in self.residual_layers]
+
+    def __call__(self, spec, diffusion_step, cond, cond_projs=None):
         dt = self.input_projection.weight.dtype
         if spec.dtype != dt:
             spec = spec.astype(dt)
-        if cond.dtype != dt:
-            cond = cond.astype(dt)
         x = nn.relu(self.input_projection(spec))
         step_emb = self.diffusion_embedding(diffusion_step).astype(dt)  # [B, C]
         for m in self.mlp:
             step_emb = m(step_emb)
         skip_sum = None
-        for layer in self.residual_layers:
-            x, skip_connection = layer(x, cond, step_emb)
-            skip_sum = skip_connection if skip_sum is None else skip_sum + skip_connection
+        if cond_projs is not None:
+            for layer, cp in zip(self.residual_layers, cond_projs):
+                x, skip_connection = layer(x, None, step_emb, cond_proj=cp)
+                skip_sum = skip_connection if skip_sum is None else skip_sum + skip_connection
+        else:
+            if cond.dtype != dt:
+                cond = cond.astype(dt)
+            for layer in self.residual_layers:
+                x, skip_connection = layer(x, cond, step_emb)
+                skip_sum = skip_connection if skip_sum is None else skip_sum + skip_connection
         x = skip_sum * mx.array(1.0 / math.sqrt(len(self.residual_layers)), dtype=dt)
         x = nn.relu(self.skip_projection(x))
         return self.output_projection(x)
