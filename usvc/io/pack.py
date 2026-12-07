@@ -78,6 +78,7 @@ class PackWriter:
         self.idx.execute("CREATE INDEX IF NOT EXISTS idx_feat ON blocks(feature)")
         self._pending = 0
         self._lock = threading.Lock()
+        self._accepted = 0  # blocks submitted (written + queued) — for progress %, not correctness
         # meta
         mpath = self.dir / "pack.meta"
         base = {}
@@ -90,6 +91,7 @@ class PackWriter:
 
     def write_block(self, feature, speaker, stem, codec, payload, shape, nframes) -> None:
         data = payload if isinstance(payload, (bytes, memoryview)) else bytes(payload)
+        self._accepted += 1
         total = len(data)
         with self._lock:
             off = os.lseek(self.bin_fd, 0, os.SEEK_END)
@@ -104,6 +106,11 @@ class PackWriter:
             if self._pending >= 4000:
                 self.idx.commit()
                 self._pending = 0
+
+    def write_raw_block(self, block) -> None:
+        """Pre-encoded block (feature, speaker, stem, codec, payload, shape, nframes).
+        Lets a producer thread run codecs + zstd off the writer's critical path."""
+        self.write_block(*block)
 
     def has_block(self, feature, speaker, stem) -> bool:
         cur = self.idx.execute(

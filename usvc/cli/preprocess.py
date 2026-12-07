@@ -2,8 +2,12 @@
 
 Usage:
     usvc-preprocess init <dataset_dir> --src <audio_src> --sr 44100 --hop 512
+    usvc-preprocess init <dataset_dir> --src <audio_src> --packed   # container staging
     usvc-preprocess run <dataset_dir> --backend rift_dit [--force] [--device cuda]
-    usvc-preprocess run <dataset_dir> --features mel,f0,rms"""
+    usvc-preprocess run <dataset_dir> --features mel,f0,rms
+    usvc-preprocess mlx  <dataset_dir> --create --src <audio_src> --subset 1500
+    usvc-preprocess mlx  <dataset_dir>                    # Apple Silicon MLX fast path
+"""
 from __future__ import annotations
 
 import argparse
@@ -129,6 +133,31 @@ def main(argv=None) -> int:
     pi.add_argument("--subset", type=int, default=0, help="even-stride subset of N clips")
     pi.set_defaults(func=_cmd_init)
 
+    # Apple Silicon / MLX fast path: packed container, units+f0 only, bucketed
+    # batching + mx.compile + fp16/bf16 AMP. spec/mel/rms are never written (they
+    # are recomputed online from the packed audio).
+    pm = sub.add_parser("mlx", help="MLX GPU preprocessing into the packed container")
+    pm.add_argument("dataset_dir")
+    pm.add_argument("--src", default=None, help="source corpus (default: <dataset>/../M4Singer/flac)")
+    pm.add_argument("--create", action="store_true", help="(re)init meta + stage source audio into the pack")
+    pm.add_argument("--subset", type=int, default=0)
+    pm.add_argument("--sr", type=int, default=44100); pm.add_argument("--hop", type=int, default=512)
+    pm.add_argument("--f0-min", type=float, default=65.0); pm.add_argument("--f0-max", type=float, default=800.0)
+    pm.add_argument("--dtype", choices=["fp32", "fp16", "bf16"], default="fp32")
+    pm.add_argument("--f0", choices=["fcpe", "rmvpe"], default="fcpe")
+    pm.add_argument("--uv-policy", nargs="+", default=["raw"], choices=["raw", "interp"])
+    pm.add_argument("--units-batch", type=int, default=8)
+    pm.add_argument("--f0-batch", type=int, default=32)
+    pm.add_argument("--units-pad-ratio", type=float, default=0.0,
+                   help="0.0 = exact-length buckets only (contentvec padding perturbs every frame)")
+    pm.add_argument("--f0-pad-ratio", type=float, default=0.10)
+    pm.add_argument("--no-compile", dest="compile", action="store_false")
+    pm.add_argument("--decode-workers", type=int, default=None)
+    pm.add_argument("--encode-workers", type=int, default=3)
+    pm.add_argument("--force", action="store_true")
+    pm.add_argument("--progress", action="store_true")
+    pm.set_defaults(func=_cmd_mlx)
+
     pr = sub.add_parser("run", help="compute features")
     pr.add_argument("dataset_dir")
     pr.add_argument("--backend", nargs="*", default=None); pr.add_argument("--features", default=None, help="comma list: mel,f0,rms,units")
@@ -156,6 +185,59 @@ def main(argv=None) -> int:
         args.train_cfg = {}
     args.func(args)
     return 0
+
+def _cmd_run(args) -> None:
+    packed = args.packed
+    if packed is None:
+        packed = None  # engine default: cuda+fp16 -> packed
+    PreprocessEngine(args.dataset_dir).run(_resolve_specs(args), device=args.device,
+                                           force=args.force, dtype=args.dtype, packed=packed)
+    meta = load_meta(args.dataset_dir)
+    print("preprocess done. registered features:")
+    for kind, val in meta.features.items():
+        for enc, entries in (val.items() if kind == "units" else ((None, val),)):
+            for e in entries:
+                tag = f"units/{enc}" if enc else kind
+                print(f"  {tag}: {e['hash']} (count={e['count']})")
+
+def _cmd_mlx(args) -> None:
+    """Apple Silicon fast path: MLX units+f0 into the packed container."""
+    from ..data.meta import init_dataset_meta, save_meta
+    from ..data.mlx_engine import MlxPreprocessEngine, container_audio_tag
+
+    dataset_dir = Path(args.dataset_dir)
+    if args.create:
+        dataset_dir.mkdir(parents=True, exist_ok=True)
+        init_dataset_meta(dataset_dir, sr=args.sr, hop=args.hop,
+                          f0_min=args.f0_min, f0_max=args.f0_max)
+        save_meta(load_meta(dataset_dir))
+
+    eng = MlxPreprocessEngine(
+        dataset_dir, device="gpu", dtype=args.dtype, f0_method=args.f0,
+        f0_policies=tuple(args.uv_policy), units_batch=args.units_batch,
+        f0_batch=args.f0_batch, units_pad_ratio=args.units_pad_ratio,
+        f0_pad_ratio=args.f0_pad_ratio, compile=args.compile,
+        decode_workers=args.decode_workers, encode_workers=args.encode_workers)
+
+    if args.create:
+        eng.stage(args.src or eng._autodetect_src(), subset=args.subset)
+        n = eng.stage_audio_into_pack(progress=args.progress)
+        print(f"staged {n} clips of source audio into {dataset_dir / 'pack.bin'} "
+              f"(tag {container_audio_tag(eng.sr)})")
+
+    stats = eng.run(features=("f0", "units"), force=args.force, progress=args.progress)
+    mb = stats["feature_bytes"] / 2 ** 20
+    print(f"mlx-preprocess: {stats['clips']} clips, {stats['audio_h']:.2f} audio-h, "
+          f"{stats['wall_s']:.1f}s -> {stats['x_realtime']:.1f}x realtime, "
+          f"{stats['gb_per_audio_h']:.3f} GB/audio-h ({mb:.1f} MB written, "
+          f"{stats['blocks']} blocks)")
+    meta = load_meta(dataset_dir)
+    print("registered features:")
+    for kind, val in meta.features.items():
+        for enc, entries in (val.items() if kind == "units" else ((None, val),)):
+            for e in entries:
+                tag = f"units/{enc}" if enc else kind
+                print(f"  {tag}: {e['hash']} (count={e['count']})")
 
 def _cuda() -> bool:
     try:

@@ -1,0 +1,24 @@
+{
+ "mode": "optimized",
+ "dtype": "fp32",
+ "f0": "fcpe",
+ "compile": true,
+ "units_batch": 8,
+ "f0_batch": 32,
+ "clips": 60,
+ "audio_h": 0.08068454270597128,
+ "wall_s": 7.564793249999639,
+ "x_realtime": 38.39686613266139,
+ "s_per_audio_h": 93.7576516677684,
+ "stage_wall_s": 8.458162957977038,
+ "stage_x_realtime": 34.34130498367316,
+ "features_bytes": 15651221,
+ "stage_bytes": 16900537,
+ "gb_per_audio_h": 0.18065833862025574,
+ "stage_gb_per_audio_h": 0.19507889743619114,
+ "files_written": 3,
+ "stored_features": [
+  "units",
+  "f0"
+ ]
+}
