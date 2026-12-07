@@ -344,7 +344,7 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
             mask = lens_to_mask(frame_len, length=gt_spec.shape[1]).to(gt_spec.device)  # frame_len 可能在 CPU
         loss = self.objective.compute_loss(gt_spec, self._denoise_wrapper, cond,
                                            t_max=self.k_step, mask=mask)
-        return loss, {"eps_loss": loss.item()}
+        return loss, {"eps_loss": loss.detach()}  # tensor, not .item() — capture safety
 
     @torch.no_grad()
     def sample(self, units, f0, volume, spk_id, aug_shift=None, gt_spec=None,

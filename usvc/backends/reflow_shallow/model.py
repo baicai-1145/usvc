@@ -100,7 +100,7 @@ class ReflowShallowModel(nn.Module):
             mask = mask.to(real_mel.device)
         loss = self.reflow_model(condition=cond, gt_spec=real_mel, infer=False,
                                  t_start=t_start, mask=mask)
-        return loss, {"reflow_loss": float(loss.item())}
+        return loss, {"reflow_loss": loss.detach()}  # tensor, not .item() — capture safety
 
     def sample(self, units, f0, volume, sovits_mel, t_start=0.5, infer_step=10,
                method="euler", spk_id=None):

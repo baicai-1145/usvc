@@ -39,6 +39,7 @@ schedule:
 
 # ---- 后端选项 ----
 backend_opts:
+  cuda_graph_step: true             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
   out_dims: 128                    # mel 维度
   n_layers: 6                      # LYNXNet2 层数 (与 6.3_6x512_6x768 底模匹配)
   n_chans: 768                     # LYNXNet2 通道数 (与底模匹配)

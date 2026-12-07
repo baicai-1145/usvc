@@ -56,7 +56,7 @@ class RIFTModule(BaseSVCModule):
             drop_speaker = drop_speaker[torch.randperm(B)]
         loss, pred = self.model(batch.mel, spk_id, batch.f0, batch.rms, batch.units,
                                 batch.frame_len, drop_speaker=drop_speaker)
-        return loss, {"flow_loss": loss.item()}
+        return loss, {"flow_loss": loss.detach()}  # tensor, not .item() — capture safety
 
     def sample(self, batch, ds_cfg_strength=0.0, spk_cfg_strength=0.0,
                skip_cfg_strength=0.0, cfg_rescale=0.7, bad_cvec=None, steps=None,

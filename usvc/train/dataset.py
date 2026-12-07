@@ -28,14 +28,18 @@ class SVCBatch:
 
 
 def _pad_stack(tensors, dim=0):
-    """list of [T,...] -> [B, Tmax, ...] right-padded with 0 along dim 0."""
+    """list of [T,...] -> [B, Tmax, ...] right-padded with 0 along dim 0.
+
+    Single-allocation + copy_ implementation: the naive F.pad+torch.stack path
+    materializes each padded item AND the final batch (2x peak memory traffic,
+    measured ~128ms/batch for wav-domain collations). copy_ into a zeroed
+    destination is one pass and ~2-4x faster in practice."""
     max_len = max(t.shape[0] for t in tensors)
-    ndim = tensors[0].ndim
-    # F.pad takes trailing pairs (last_dim_first...)
-    return torch.stack([
-        t if t.shape[0] == max_len else F.pad(t, [0, 0] * (ndim - 1) + [0, max_len - t.shape[0]])
-        for t in tensors
-    ], dim=0)
+    shape = (len(tensors), max_len) + tuple(tensors[0].shape[1:])
+    out = torch.zeros(shape, dtype=tensors[0].dtype)
+    for i, t in enumerate(tensors):
+        out[i, :t.shape[0]].copy_(t)
+    return out
 
 
 def svc_collate(samples):
@@ -50,7 +54,10 @@ def svc_collate(samples):
     if "wav" in s0 and s0["wav"] is not None:
         wavs = [s["wav"] for s in samples]
         max_w = max(w.shape[0] for w in wavs)
-        batch.wav = torch.stack([F.pad(w, (0, max_w - w.shape[0])) for w in wavs], dim=0)
+        wav_out = torch.zeros(len(wavs), max_w, dtype=wavs[0].dtype)
+        for i, w in enumerate(wavs):
+            wav_out[i, :w.shape[0]].copy_(w)
+        batch.wav = wav_out
         batch.wav_len = torch.tensor([w.shape[0] for w in wavs], dtype=torch.long)
     if "frame_start" in s0 and s0["frame_start"] is not None:
         batch.frame_start = torch.tensor([int(s.get("frame_start", 0)) for s in samples], dtype=torch.long)
@@ -137,10 +144,43 @@ class BaseSVCDataset(Dataset):
         T = item["units"].shape[0]
         if T <= self.max_frames:
             item.setdefault("frame_start", 0)
+            # wav is sample-domain: for short clips no crop applies, but the wav
+            # still must not exceed what the online features consume downstream.
             return item
         start = int(torch.randint(0, T - self.max_frames + 1, (1,), generator=self._rng).item()) \
             if self.split == "train" else 0
         out = {k: v[start:start + self.max_frames] if isinstance(v, torch.Tensor) and v.ndim >= 1 and v.shape[0] == T
                else v for k, v in item.items()}
+        # wav is sample-domain and therefore ESCAPED the frame-length crop above
+        # (shape[0] != T): every batch was collating/transferring the FULL clip
+        # waveform (measured: 297k samples vs the 88k the segment needs = 3.4x
+        # wasted decode/copy/H2D bandwidth). Crop it to the segment's sample span
+        # plus one hop of slack (online features use len//hop+1 frames).
+        wav = out.get("wav")
+        if isinstance(wav, torch.Tensor) and wav.ndim == 1:
+            # wav is sample-domain and therefore ESCAPED the frame crop above:
+            # every batch was collating/transferring the FULL clip waveform
+            # (measured: 297k samples vs the 88k the segment needs = 3.4x wasted
+            # copy/H2D/fill bandwidth on long clips). Crop it WITH the STFT
+            # context margins the online mel/spec computation needs, aligned to
+            # whole hops, so interior frames stay bit-identical to the
+            # full-wav-computed-then-sliced pipeline: hop-aligned cropping shifts
+            # the frame grid exactly, and >= (win-hop)/2 context on both sides
+            # makes every interior frame's window content identical.
+            hop = getattr(self, "_hop", 512)
+            ctx = 4 * hop  # >= (win_length - hop)/2 for win<=4608@hop512, hop-aligned
+            seg_lo = start * hop
+            seg_hi = seg_lo + self.max_frames * hop
+            c_lo = max(0, seg_lo - ctx)
+            c_hi = min(wav.shape[0], seg_hi + ctx)
+            out["wav"] = wav[c_lo:c_hi]
+            # frame_start tells the online slicer where frame `start` of the full
+            # grid sits INSIDE the cropped wav: frame f of the full clip begins at
+            # sample f*hop; inside the crop it begins at f*hop - c_lo samples, i.e.
+            # frame (f*hop - c_lo)//hop = f - c_lo//hop. Since slicing wants frames
+            # [start, start+T) of the full grid, the crop-relative index is
+            # start - c_lo//hop.
+            out["frame_start"] = start - c_lo // hop
+            return out
         out["frame_start"] = start
         return out

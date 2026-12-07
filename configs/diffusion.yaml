@@ -49,6 +49,7 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 
 # ---- 模型架构 ----
 backend_opts:
+  cuda_graph_step: true             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
   denoiser: convnext               # [可调] convnext (Diffusion-SVC v2) | wavenet (v1/so-vits浅扩散)
 
   # --- ConvNext 去噪器参数 (denoiser=convnext 时生效) ---

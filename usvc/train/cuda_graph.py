@@ -68,6 +68,15 @@ class FlowStepGrapher:
 
     def try_capture(self, batch):
         module = self.module
+        # CUDA graph capture requires the optimizer to be capture-safe: fused
+        # AdamW reads hyperparams as GPU scalars only in capturable mode
+        # (otherwise step() syncs or errors). Flip it on in-place — the semantics
+        # are identical outside graphs (same math, device-side scalars).
+        opt = getattr(module, "_graph_opt", None)
+        if opt is not None:
+            for group in opt.param_groups:
+                if not group.get("capturable", False):
+                    group["capturable"] = True
         self._alloc_static(batch)
         bstatic = self._batch_view(batch)
         try:

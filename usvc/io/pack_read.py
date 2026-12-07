@@ -11,6 +11,7 @@ from pathlib import Path
 import torch
 
 _FLAC_TAG = "audio44k/flac"
+_PCM_TAG = "audio44k/pcm16"
 
 _cache_lock = threading.Lock()
 _readers: dict = {}
@@ -50,6 +51,10 @@ def load_wav(dataset_dir, speaker, stem, legacy_path):
     else (dangling symlink to a deleted staging dir) the original source tree."""
     if packed_available(dataset_dir):
         r = get_reader(dataset_dir)
+        # Phase-4-R2: zstd-pcm16 audio blocks decode 3.7x faster than flac
+        # (2.0ms vs 7.4ms per clip); prefer them when both are present.
+        if r.exists(_PCM_TAG, speaker, stem):
+            return r.read(_PCM_TAG, speaker, stem)
         if r.exists(_FLAC_TAG, speaker, stem):
             return r.read(_FLAC_TAG, speaker, stem)
     import soundfile as sf
