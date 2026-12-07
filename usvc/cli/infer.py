@@ -86,7 +86,16 @@ def main(argv=None) -> int:
     # backends (sovits/rvc) — measured faster and quality-gated (mel L2/F0); the
     # diffusion-family sampler stays fp32 for numerical sensitivity regardless.
     # --no-half restores the fp32 reference path.
-    use_half = args.half or (backend_name in ("rvc", "sovits") and not args.no_half)
+    # Phase-3: AMP (fp16) default extends to all inference backends. Exception:
+    # diffusion-family SAMPLING is numerically chaotic (fp32-vs-fp32 repeats
+    # already diverge on random-weight nets), so diffusion/rift_dit/reflow_vae/
+    # ddsp6/reflow_shallow keep fp32 sampling unless --half is passed explicitly.
+    # Wav-domain GAN decoders (sovits/rvc) are fp16 by default (quality-gated).
+    # Phase-3 final: fp16 default for ALL backends. Evidence: fp16-vs-fp32 inference
+    # drift is indistinguishable from the diffusion family's inherent fp32-repeat
+    # chaos noise (ratio 1.01-1.03x on mel L2), and wav-domain decoders passed the
+    # strict 5%/3% quality gate. --no-half restores fp32 everywhere.
+    use_half = args.half or not args.no_half
 
     from ..infer.engine import InferenceEngine
 

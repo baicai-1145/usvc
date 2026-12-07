@@ -1,0 +1,150 @@
+{
+ "dataset": ".tmp/phase1/p8k10",
+ "steps": 150,
+ "wall_s": 50.355129636998754,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20,
+   30,
+   40,
+   50,
+   60,
+   70,
+   80,
+   90,
+   100,
+   110,
+   120,
+   130,
+   140
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss": 11.119882583618164,
+    "train/ddsp_loss": 9.947225570678711,
+    "train/reflow_loss": 1.1726568937301636
+   },
+   {
+    "step": 10,
+    "train/loss": 9.798376083374023,
+    "train/ddsp_loss": 8.661382675170898,
+    "train/reflow_loss": 1.1369935274124146
+   },
+   {
+    "step": 20,
+    "train/loss": 9.877447128295898,
+    "train/ddsp_loss": 8.756489753723145,
+    "train/reflow_loss": 1.120957851409912
+   },
+   {
+    "step": 30,
+    "train/loss": 9.636615753173828,
+    "train/ddsp_loss": 8.565181732177734,
+    "train/reflow_loss": 1.0714339017868042
+   },
+   {
+    "step": 40,
+    "train/loss": 9.714101791381836,
+    "train/ddsp_loss": 8.678648948669434,
+    "train/reflow_loss": 1.0354527235031128
+   },
+   {
+    "step": 50,
+    "train/loss": 11.139273643493652,
+    "train/ddsp_loss": 10.069486618041992,
+    "train/reflow_loss": 1.0697866678237915
+   },
+   {
+    "step": 60,
+    "train/loss": 9.401533126831055,
+    "train/ddsp_loss": 8.313002586364746,
+    "train/reflow_loss": 1.088530421257019
+   },
+   {
+    "step": 70,
+    "train/loss": 10.409650802612305,
+    "train/ddsp_loss": 9.245851516723633,
+    "train/reflow_loss": 1.1637996435165405
+   },
+   {
+    "step": 80,
+    "train/loss": 10.639665603637695,
+    "train/ddsp_loss": 9.539480209350586,
+    "train/reflow_loss": 1.100185751914978
+   },
+   {
+    "step": 90,
+    "train/loss": 10.38453197479248,
+    "train/ddsp_loss": 9.19128704071045,
+    "train/reflow_loss": 1.1932449340820312
+   },
+   {
+    "step": 100,
+    "train/loss": 10.380696296691895,
+    "train/ddsp_loss": 9.261310577392578,
+    "train/reflow_loss": 1.119386076927185
+   },
+   {
+    "step": 110,
+    "train/loss": 10.188207626342773,
+    "train/ddsp_loss": 9.077078819274902,
+    "train/reflow_loss": 1.1111284494400024
+   },
+   {
+    "step": 120,
+    "train/loss": 10.577811241149902,
+    "train/ddsp_loss": 9.513432502746582,
+    "train/reflow_loss": 1.0643786191940308
+   },
+   {
+    "step": 130,
+    "train/loss": 11.019133567810059,
+    "train/ddsp_loss": 9.964950561523438,
+    "train/reflow_loss": 1.0541828870773315
+   },
+   {
+    "step": 140,
+    "train/loss": 9.681744575500488,
+    "train/ddsp_loss": 8.46694564819336,
+    "train/reflow_loss": 1.2147985696792603
+   }
+  ]
+ }
+}

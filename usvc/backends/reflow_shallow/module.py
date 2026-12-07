@@ -25,7 +25,7 @@ class ReflowShallowModule(BaseSVCModule):
             n_units=int(opts.get("n_units", opts.get("n_unit", 768))),
             n_spk=int(opts.get("num_speaker", opts.get("n_spk", 1))),
             n_hidden=int(opts.get("n_hidden", 256)),
-            infer_cuda_graph=opts.get("infer_cuda_graph", False),
+            infer_cuda_graph=opts.get("infer_cuda_graph", True),
             infer_solver=opts.get("infer_solver", "euler"),
         )
         self.t_start = float(opts.get("t_start", 0.0))  # training t_start lower bound (0.0 = uniform)

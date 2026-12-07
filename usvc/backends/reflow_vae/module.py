@@ -35,7 +35,7 @@ class ReflowVAEModule(BaseSVCModule):
             back_bone=opts.get("back_bone", "lynxnet"),
             use_attention=opts.get("use_attention", True),
             t_start=opts.get("t_start", 0.0),
-            infer_cuda_graph=opts.get("infer_cuda_graph", False),
+            infer_cuda_graph=opts.get("infer_cuda_graph", True),
             infer_solver=opts.get("infer_solver", "euler"),
         )
         if opts.get("triton_dwconv", False):
