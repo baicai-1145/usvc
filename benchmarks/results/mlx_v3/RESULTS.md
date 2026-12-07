@@ -258,6 +258,24 @@ Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microben
   - `G_fwd`: `104.5 ms` | `Batched Mel L1 loss`: `1.7 ms` | `MPDv2 D_step (compiled)`: `579.1 ms` (`DiscriminatorS = 162.2 ms`, `8x DiscriminatorP = 53–63 ms` each).
   - Isolated `DiscriminatorS` bottleneck: per-layer `dW` sums to only `28.7 ms`, while `dX` through `k=41, stride=4, groups=4/16/64/256` accounts for ~133 ms (key target for future custom grouped-conv1d VJP).
 
+---
+
+## Round 6: `FastGroupedConv1d` Metal `dX` VJP (`DiscriminatorS` 3.43x) & Full GAN (G+D) 2T HDD Verification
+
+- **`FastGroupedConv1d` Metal `dX` VJP** (`usvc/nn/mlx/_fast_conv.py`, `usvc/nn/mlx/_gan.py`): custom Metal kernel for grouped `Conv1d` input gradient (`dX` loops only over stride-congruent `k = r, r+S, ... < K`, avoiding MLX's slow grouped `conv_transpose1d` backward while reusing MLX's fast native `dW`).
+  - Layer-level `dX` speedups (`bf16`, `B=16, L=9600`, fp32 `err <= 1.1e-6`):
+    - `DiscS[1]` (`g=4, k=41, s=4`): `40.7 ms → 8.49 ms` (**4.8x**)
+    - `DiscS[2]` (`g=16, k=41, s=4`): `41.1 ms → 7.61 ms` (**5.4x**)
+    - `DiscS[3]` (`g=64, k=41, s=4`): `45.2 ms → 7.52 ms` (**6.0x**)
+    - `DiscS[4]` (`g=256, k=41, s=4`): `11.5 ms → 2.49 ms` (**4.6x**)
+  - **`DiscriminatorS` (compiled, bf16)**: `162.2 ms → 47.3 ms` (**3.43x speedup**)
+  - **`RVC_MPDv2` D_step (compiled, bf16)**: `579.1 ms → 467.8 ms` (`SoVITS_MPD`: **299.7 ms**)
+- **`DiscriminatorP` per-layer verification**: confirmed `DiscP[0..4]` `fwd / dW / dX` are balanced (`DiscP[4]`: `8.1 / 8.2 / 8.5 ms`), already near M4 compute bound.
+- **Full GAN (G + D + Batched Mel + Feature Matching + KL + AdamW) on real 2T HDD pack (`bf16 + compile`, `B=8, T=64`, zero NaN)**:
+  - `SoVITS` full GAN: **2280.2 ms/step (2.61x rt)**, `ld: 6.00 → 1.52`, `lg: 299.9 → 125.3`, `nan = False`
+  - `RVC` full GAN: **1431.3 ms/step (3.58x rt)**, `ld: 9.00 → 6.60`, `lg: 336.5 → 157.8`, `nan = False`
+
+
 
 
 
