@@ -88,12 +88,13 @@ def _run_chain_fused(convs, conv_post, x_nhwc):
 def disc_s_fused_forward(self, x):
     """DiscriminatorS.forward 替换实现。x [B,1,T] NCHW（训练态 bf16 autocast 输入 fp32 波形）。
     返回 (flattened_logits, fm) 与 eager 相同的消费契约。"""
+    _adt = torch.get_autocast_dtype("cuda")
     if not (_HAS_TRITON and x.is_cuda and torch.is_autocast_enabled()
-            and torch.get_autocast_dtype("cuda") == torch.bfloat16):
+            and _adt in (torch.bfloat16, torch.float16)):
         return _disc_s_eager(self, x)
     B, C, T = x.shape
-    # autocast 语义：conv 输入在算子内转 bf16——链首 cast 与之逐位一致
-    xn = x.permute(0, 2, 1).reshape(B, T, 1, C).contiguous().to(torch.bfloat16)
+    # autocast 语义：conv 输入在算子内转半精度——链首 cast 与之逐位一致
+    xn = x.permute(0, 2, 1).reshape(B, T, 1, C).contiguous().to(_adt)
     pre, fm = _run_chain_fused(self.convs, self.conv_post, xn)
     logits = pre.permute(0, 3, 1, 2).reshape(B, -1)
     return logits, fm
@@ -102,8 +103,9 @@ def disc_s_fused_forward(self, x):
 def disc_p_fused_forward(self, x):
     """DiscriminatorP.forward 替换实现。reflect-pad + reshape 语义与 eager 一致；
     W 维 ride-along 进 NHWC conv1d 等价形式。"""
+    _adt = torch.get_autocast_dtype("cuda")
     if not (_HAS_TRITON and x.is_cuda and torch.is_autocast_enabled()
-            and torch.get_autocast_dtype("cuda") == torch.bfloat16):
+            and _adt in (torch.bfloat16, torch.float16)):
         return _disc_p_eager(self, x)
     B, C, T = x.shape
     period = self.period
@@ -114,7 +116,7 @@ def disc_p_fused_forward(self, x):
     # [B,C,T] -> [B,H,W] with C=1：reshape 语义 b,h,w = t//period, t%period
     xr = x.reshape(B, T // period, period)  # [B,H,W]（C=1 已折叠）
     # conv 的 H 维 padding 为补零（kernel/cudnn padding 参数处理）；reflect 只是重排初值
-    xn = xr.unsqueeze(-1).contiguous().to(torch.bfloat16)  # [B,H,W,1] NHWC logical
+    xn = xr.unsqueeze(-1).contiguous().to(_adt)  # [B,H,W,1] NHWC logical
     convs4d = self.convs  # Conv2d list；权重视为 1d k=kh
     pre, fm = _run_chain_fused_2d(convs4d, self.conv_post, xn, period)
     logits = pre.permute(0, 3, 1, 2).reshape(B, -1)

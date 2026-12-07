@@ -81,7 +81,9 @@ class F0Extractor:
         if self.extractor == "rmvpe":
             f0_native = np.asarray(self.rmvpe.infer_from_audio(wav, sample_rate=self.sr, device=self.device, thred=self.thred, use_viterbi=self.use_viterbi), dtype=np.float32)
         else:
-            f0_native = self.fcpe(wav.to(self.device).unsqueeze(0), sr=self.sr, decoder_mode=self.fcpe_decoder, threshold=self.fcpe_threshold).float().squeeze().cpu().numpy().astype(np.float32)
+            f0_t = self.fcpe(wav.to(self.device).unsqueeze(0), sr=self.sr, decoder_mode=self.fcpe_decoder, threshold=self.fcpe_threshold).float().squeeze()
+            f0_t = torch.nan_to_num(f0_t, nan=0.0, posinf=0.0, neginf=0.0)  # fp16 fcpe NaN == fp32 unvoiced (verified); see packed_engine note
+            f0_native = f0_t.cpu().numpy().astype(np.float32)
         if self.uv_policy == "interp":
             f0_native = self._interp_unvoiced(f0_native)
         return self._align_to_hop(f0_native, n_frames)

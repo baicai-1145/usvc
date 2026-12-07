@@ -30,7 +30,7 @@ save_interval: 2000                # [可调] checkpoint 保存间隔(步)
 limit_val_batches: 0               # 跳过验证 (sample 慢; 开启设 1.0)
 # Checkpoint 策略: 保留完整 checkpoint (权重+优化器), 可从任意 checkpoint 完美 resume
 keep_last_n: 5                    # 保留最近 N 个 checkpoint + last (-1 = 全保留)
-precision: bf16-mixed              # [可调] bf16 AMP (GAN 已验证近无损)
+precision: 16-mixed               # [可调] fp16 AMP (Phase-2 实测: 300-step 收敛无损且略快于 bf16; 可回退 bf16-mixed)
 
 # ---- 优化器 (GAN: G/D 双优化器, 用相同配置) ----
 optimizer:
@@ -52,6 +52,7 @@ backend_opts:
   use_spectral_norm: false         # [可调] 判别器 spectral norm (原项目默认 false)
   cuda_graph_step: true            # task-7 默认开启: 全步 CUDA graph 捕获 (数学等价 kernel 重放,
                                    #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
+  fused_disc: true                   # [可调] Triton 融合判别器链 (task-21 内核 fp16/bf16 泛化; 实测 kernel -4~-13%, 无 triton 自动回退 eager)
 
   # RVC 采样率 (影响 mel 配置, 通常不改)
   sr: 48000                        # [可调] 采样率: 32000 | 40000 | 48000

@@ -535,8 +535,13 @@ class InferenceEngine:
                 f0_in = interp_unvoiced_f0(batch.f0[0]).unsqueeze(0)
                 wav = None
                 gi = getattr(self, "_graphed_infer", None)
-                if (gi is not None and not predict_f0 and formant_shift == 0.0
-                        and self._autocast_dtype is None):
+                # Phase-2 fix: the graphed path was gated on autocast being OFF, which
+                # silently excluded fp16 inference (the Phase-2 default!) from CUDA
+                # graphs entirely — fp16 then ran eager (CPU launch-bound) and ended up
+                # SLOWER than fp32+graph despite faster kernels. The graphed infer
+                # manages dtype internally (weights/inputs cast in build/copy), and
+                # graph replay is autocast-agnostic, so fp16 belongs here too.
+                if gi is not None and not predict_f0 and formant_shift == 0.0:
                     try:
                         wav = gi.infer(c_in.float(), f0_in.float(), batch.uv.float(),
                                        batch.spk_id.unsqueeze(-1), vol=batch.rms.float(),

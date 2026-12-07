@@ -23,15 +23,18 @@ _hann_window_cache = {}
 
 def _spectrogram_torch(y, n_fft, sampling_rate, hop_size, win_size, center=False, eps=1e-6):
     if y.dim() == 1: y = y.unsqueeze(0)
-    key = f"{win_size}_{str(y.dtype)}_{str(y.device)}"
-    if key not in _hann_window_cache:
-        _hann_window_cache[key] = torch.hann_window(win_size).to(dtype=y.dtype, device=y.device)
     pad = int((n_fft - hop_size) / 2)
-    y = F.pad(y.unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
     y_dtype = y.dtype
-    if y.dtype == torch.bfloat16: y = y.to(torch.float32)
-    spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size, window=_hann_window_cache[key],
-                      center=center, pad_mode="reflect", normalized=False, onesided=True, return_complex=True)
+    # STFT is precision-sensitive: autocast fp16 would otherwise hit the experimental
+    # ComplexHalf path (and bf16 was already fp32-cast). Force fp32 compute for both,
+    # matching the offline extractor exactly; magnitude is cast back afterwards.
+    with torch.autocast("cuda", enabled=False):
+        y = F.pad(y.float().unsqueeze(1), (pad, pad), mode="reflect").squeeze(1)
+        key = f"{win_size}_torch.float32_{str(y.device)}"
+        if key not in _hann_window_cache:
+            _hann_window_cache[key] = torch.hann_window(win_size).to(dtype=torch.float32, device=y.device)
+        spec = torch.stft(y, n_fft, hop_length=hop_size, win_length=win_size, window=_hann_window_cache[key],
+                          center=center, pad_mode="reflect", normalized=False, onesided=True, return_complex=True)
     if eps == 1e-6:  # so-vits: view_as_real -> sqrt(re^2+im^2+1e-6)
         return torch.sqrt(torch.view_as_real(spec).to(y_dtype).pow(2).sum(-1) + eps)
     return torch.sqrt(spec.real.pow(2) + spec.imag.pow(2) + eps).to(y_dtype)  # RVC: sqrt(real^2+imag^2+2e-7)

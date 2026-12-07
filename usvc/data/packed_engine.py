@@ -957,6 +957,13 @@ def _flush_batch(buf, extractors, units_fc, f0_fc, mel_fc, spec_fc, rms_fc,
                 torch.cuda.synchronize() if device.startswith("cuda") else None
             feat_time["f0_fwd"] = feat_time.get("f0_fwd", 0.0) + (time.perf_counter() - tq)
             tq = time.perf_counter()
+            # fp16 conformer NaN sanitize: fp16 overflow in the linear-attention
+            # softmax-kernel produces NaN exactly where fp32 outputs 0 (verified
+            # 100% of NaN frames are unvoiced fp32 frames across M4Singer) —
+            # mapping them to 0 is therefore bit-semantics-preserving, and it is
+            # REQUIRED downstream (NaN f0 corrupts rvc pitch_token to int64-min
+            # and crashes embedding gathers).
+            f0_gpu = torch.nan_to_num(f0_gpu, nan=0.0, posinf=0.0, neginf=0.0)
             f0_b = f0_gpu.cpu().numpy().astype("float32")
             feat_time["f0_d2h"] = feat_time.get("f0_d2h", 0.0) + (time.perf_counter() - tq)
             tq = time.perf_counter()

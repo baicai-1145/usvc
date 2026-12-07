@@ -82,7 +82,11 @@ def main(argv=None) -> int:
         with open(args.config) as f: backend_name = str(yaml.safe_load(f).get("backend", ""))
     except Exception:
         pass
-    use_half = args.half or (backend_name == "rvc" and not args.no_half)
+    # Phase-2: AMP (fp16) is the default inference route for ALL wav-domain GAN
+    # backends (sovits/rvc) — measured faster and quality-gated (mel L2/F0); the
+    # diffusion-family sampler stays fp32 for numerical sensitivity regardless.
+    # --no-half restores the fp32 reference path.
+    use_half = args.half or (backend_name in ("rvc", "sovits") and not args.no_half)
 
     from ..infer.engine import InferenceEngine
 
