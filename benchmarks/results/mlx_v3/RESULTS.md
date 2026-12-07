@@ -108,5 +108,28 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 | `sovits` | 1852.25 ms / 3.21x rt (B=8, T=64) | **1126.53 ms / 5.28x rt** (B=8, T=64) | **1.64x** | `259.3825 → 15.7407` | False |
 | `rvc` | 1152.39 ms / 4.44x rt (B=8, T=64) | **603.25 ms / 8.49x rt** (B=8, T=64) | **1.91x** | `225.9997 → 14.3342` | False |
 
+---
+
+## Stage 5: Preprocessing Sprint (`FCPE` GPU `decode_mlx` + `FastDepthwiseConv1d` + fp16 Fix + Compile Shape Bucketing)
+
+- **GPU-side `FCPE.decode_mlx`** (`usvc/nn/mlx/fcpe.py`): vectorized 9-bin local argmax±4 cents decoder fused directly into `mx.compile(_f0_impl)`, shrinking GPU→CPU transfer by **360x** (`[B, T, 360]` → `[B, T]`) and enabling `mx.async_eval` double-buffering in `_f0_chunk_multi`.
+- **Fixed `CFNaiveMelPE` fp32 dtype leak + enabled `FastDepthwiseConv1d`** (`k=31, groups=1024`) in `fcpe.py`: both preprocessing F0 extraction and single-clip inference `FRONTEND` benefit directly.
+- **Reduced `mx.compile` shape misses & transfer bandwidth** (`usvc/data/mlx_engine.py`): snapped batch sizes to coarse buckets (`{4, 8, 16, 24, 32}`) with `grid=16000` (1s), and kept native fp16/bf16 on GPU→CPU `units` transfer (halving copy bandwidth).
+- Fixed fp16 norm overflow bug in `benchmarks/bench_mlx_preprocess.py verify`.
+
+### Preprocessing Benchmark (M4Singer 2T HDD, fp16 + compile, `units_batch=16`, `f0_batch=32`)
+
+| Metric | v3 Start (`1813161`) | Stage 5 (`n=1500`, 2.06h audio) | Speedup vs v3 Start |
+| :--- | ---: | ---: | ---: |
+| Extract throughput (`x_realtime`) | 81.25x rt | **98.25x rt** (`75.55 s` for 2.06 h) | **1.21x** (~6.5x vs naive baseline) |
+| Inference `FRONTEND` (`6.755s` clip) | 94.26 ms (71.67x rt) | **80.91 ms (83.49x rt)** | **1.16x** |
+| Final `ReflowVAE` (5s) | 54.0 ms (92.0x rt) | **25.00 ms (200.03x rt)** | **2.16x** |
+
+### Preprocessing Quality Gate (`verify`, 30 clips from M4Singer)
+- `units_cosine_min = 0.9989` (>= 0.995 PASS)
+- `units_cosine_mean = 0.9997` (PASS)
+- `f0_uv_mismatch_mean = 0.17%` (<= 1.0% PASS)
+
+
 
 

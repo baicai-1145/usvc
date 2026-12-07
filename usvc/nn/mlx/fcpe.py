@@ -21,6 +21,8 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+from ._fast_conv import FastDepthwiseConv1d
+
 __all__ = ["FCPE", "CFNaiveMelPE", "ConformerNaiveEncoder", "CFNEncoderLayer",
            "ConformerConvModule", "DepthWiseConv1d", "FCPEMelExtractor"]
 
@@ -36,8 +38,8 @@ class DepthWiseConv1d(nn.Module):
     def __init__(self, chan_in: int, chan_out: int, kernel_size: int,
                  padding: int, groups: int):
         super().__init__()
-        self.conv = nn.Conv1d(chan_in, chan_out, kernel_size,
-                              padding=padding, groups=groups)
+        self.conv = FastDepthwiseConv1d(chan_in, chan_out, kernel_size,
+                                        padding=padding, groups=groups)
 
     def __call__(self, x):
         return self.conv(x)
@@ -148,9 +150,12 @@ class CFNaiveMelPE(nn.Module):
         self.output_proj = nn.Linear(hidden_dims, out_dims)
 
     def __call__(self, x):
+        dt = self.input_stack[0].weight.dtype
+        if x.dtype != dt:
+            x = x.astype(dt)
         x = self.input_stack[0](x)
         x = self.input_stack[1](x)
-        x = mx.maximum(x, 0.01 * x)  # LeakyReLU(negative_slope=0.01)
+        x = mx.maximum(x, mx.array(0.01, dtype=dt) * x)  # LeakyReLU(negative_slope=0.01)
         x = self.input_stack[3](x)
         x = self.net(x)
         return mx.sigmoid(self.output_proj(self.norm(x)))
@@ -251,11 +256,25 @@ class FCPE(nn.Module):
         return self.decode(self.model(self.mel_extractor(audio)),
                            threshold=threshold)  # [B, T, 360] → f0
 
+    def decode_mlx(self, latent: mx.array, threshold: float = THRESHOLD) -> mx.array:
+        """GPU-side vectorized local 9-bin argmax±4 decoder: (B, T, 360) -> (B, T) fp32."""
+        y = latent.astype(mx.float32)
+        confident = mx.max(y, axis=-1)
+        max_idx = mx.argmax(y, axis=-1)
+        offsets = mx.arange(-4, 5, dtype=mx.int32)[None, None, :]
+        idx = mx.clip(max_idx[:, :, None] + offsets, 0, self.model.out_dims - 1)
+        y_l = mx.take_along_axis(y, idx, axis=-1)
+        cent_l = self._cent[idx]
+        cents = mx.sum(y_l * cent_l, axis=-1) / (mx.sum(y_l, axis=-1) + 1e-12)
+        f0 = 10.0 * mx.power(2.0, cents / 1200.0)
+        valid = (confident > threshold) & (f0 >= self.f0_min)
+        return mx.where(valid, f0, mx.zeros_like(f0))
+
     def decode(self, latent, threshold: float = THRESHOLD):
         """salience (B, T, 360) → f0(纯 numpy;镜像 latent2cents_local_decoder:
         局部 9-bin argmax±4 加权平均于 cents 域,confident<=threshold → 0)。"""
-        latent_np = np.array(latent)
-        cent = np.array(self._cent)
+        latent_np = np.array(latent, dtype=np.float32)
+        cent = np.array(self._cent, dtype=np.float32)
         out = []
         for b in range(latent_np.shape[0]):
             y = latent_np[b]  # (T, 360)

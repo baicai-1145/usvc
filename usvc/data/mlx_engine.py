@@ -195,14 +195,18 @@ def _bucket(lengths, *, batch_size: int, pad_ratio: float = 0.0):
     return out
 
 
-def _pad_stack(wavs, dtype=None, grid: int = 8000):
-    """-> (mx [B, Lgrid], [B] lengths). Right zero pad to a coarse length grid so
-    mx.compile caches ~10-15 shapes across the entire corpus instead of hundreds."""
+def _pad_stack(wavs, dtype=None, grid: int = 16000, pad_b: int = 0):
+    """-> (mx [B_pad, Lgrid], [B_pad] lengths). Right zero pad to a coarse length grid and
+    optional batch-size bucket so mx.compile caches only a handful of shapes across the corpus."""
     import mlx.core as mx
-    lengths = np.asarray([len(w) for w in wavs], dtype=np.int32)
-    Lmax = max(1, int(lengths.max()))
+    B_real = len(wavs)
+    B = max(B_real, pad_b) if pad_b > 0 else B_real
+    lengths = np.ones((B,), dtype=np.int32)
+    for b, w in enumerate(wavs):
+        lengths[b] = max(1, len(w))
+    Lmax = max(1, int(lengths[:B_real].max()))
     L = ((Lmax + grid - 1) // grid) * grid if grid > 1 else Lmax
-    buf = np.zeros((len(wavs), L), dtype=np.float32)
+    buf = np.zeros((B, L), dtype=np.float32)
     for b, w in enumerate(wavs):
         buf[b, :len(w)] = w
     arr = mx.array(buf)
@@ -333,9 +337,12 @@ class MlxPreprocessEngine:
                                 audio_lengths=audio_lengths)
 
     def _f0_impl(self, x):
-        """wav16k [B, L] -> salience [B, T, 360]; f0 decoding is numpy."""
+        """wav16k [B, L] -> f0 [B, T] (FCPE GPU-decoded) or salience [B, T, 360] (RMVPE)."""
         if self.f0_method == "fcpe":
-            return self.f0.model(self.f0.mel_extractor(x))
+            return self.f0.decode_mlx(
+                self.f0.model(self.f0.mel_extractor(x)),
+                threshold=self.f0_threshold,
+            )
         return self.f0(x)  # rmvpe: 16k mel -> E2E0 salience
 
     # ---------------- staging ----------------
@@ -492,14 +499,21 @@ class MlxPreprocessEngine:
                           pad_ratio=self.units_pad_ratio)
         feats = [None] * len(todo)
         # Double-buffer GPU async_eval with CPU gather so M4 GPU never idles between batches
+        def _snap_b(n: int, cap: int) -> int:
+            for b in (4, 8, 16, 24, 32):
+                if n <= b and b <= cap:
+                    return b
+            return cap
+
         prev = None
         for bi in batches:
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000)
+            pb = _snap_b(len(bi), self.units_batch)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=16000, pad_b=pb)
             hidden = self._fn_units(x, mx.array(lens))
             mx.async_eval(hidden)
             if prev is not None:
                 p_bi, p_lens, p_hid = prev
-                hid = np.array(p_hid.astype(mx.float32))
+                hid = np.array(p_hid)  # keep native fp16/bf16 (halves transfer & avoids re-cast)
                 for row, i in enumerate(p_bi):
                     spk, fn, nsamp, _w = todo[i]
                     n_target = frame_len_for(nsamp, self.hop)
@@ -510,7 +524,7 @@ class MlxPreprocessEngine:
             prev = (bi, lens, hidden)
         if prev is not None:
             p_bi, p_lens, p_hid = prev
-            hid = np.array(p_hid.astype(mx.float32))
+            hid = np.array(p_hid)
             for row, i in enumerate(p_bi):
                 spk, fn, nsamp, _w = todo[i]
                 n_target = frame_len_for(nsamp, self.hop)
@@ -534,17 +548,43 @@ class MlxPreprocessEngine:
         batches = _bucket([len(w) for w in wavs], batch_size=self.f0_batch,
                           pad_ratio=self.f0_pad_ratio)
         raw_nat = [None] * len(todo)
+
+        def _snap_b(n: int, cap: int) -> int:
+            for b in (8, 16, 32):
+                if n <= b and b <= cap:
+                    return b
+            return cap
+
+        prev = None
         for bi in batches:
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000)
-            salience = self._fn_f0(x)
-            mx.eval(salience)
-            sal = np.array(salience.astype(mx.float32))
-            decoded = self.f0.decode(sal, threshold=self.f0_threshold)
-            decoded = np.asarray(decoded, dtype=np.float32)
+            pb = _snap_b(len(bi), self.f0_batch)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=16000, pad_b=pb)
+            out_gpu = self._fn_f0(x)
+            mx.async_eval(out_gpu)
+            if prev is not None:
+                p_bi, p_lens, p_out = prev
+                if self.f0_method == "fcpe":
+                    decoded = np.array(p_out, dtype=np.float32)
+                else:
+                    decoded = np.asarray(self.f0.decode(np.array(p_out.astype(mx.float32)),
+                                                        threshold=self.f0_threshold), dtype=np.float32)
+                if decoded.ndim == 1:
+                    decoded = decoded[None, :]
+                for row, i in enumerate(p_bi):
+                    native_cap = min(decoded.shape[1], max(1, int(p_lens[row]) // 160 + 1))
+                    raw_nat[i] = np.asarray(decoded[row][:native_cap], dtype=np.float32)
+            prev = (bi, lens, out_gpu)
+        if prev is not None:
+            p_bi, p_lens, p_out = prev
+            if self.f0_method == "fcpe":
+                decoded = np.array(p_out, dtype=np.float32)
+            else:
+                decoded = np.asarray(self.f0.decode(np.array(p_out.astype(mx.float32)),
+                                                    threshold=self.f0_threshold), dtype=np.float32)
             if decoded.ndim == 1:
                 decoded = decoded[None, :]
-            for row, i in enumerate(bi):
-                native_cap = min(decoded.shape[1], max(1, int(lens[row]) // 160 + 1))
+            for row, i in enumerate(p_bi):
+                native_cap = min(decoded.shape[1], max(1, int(p_lens[row]) // 160 + 1))
                 raw_nat[i] = np.asarray(decoded[row][:native_cap], dtype=np.float32)
 
         out_entries = []
