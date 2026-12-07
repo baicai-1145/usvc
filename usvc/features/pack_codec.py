@@ -267,7 +267,16 @@ def decode_units_int8(pay: bytes) -> torch.Tensor:
     sb = _zdecomp(pay[off:off + zs], ns)
     q = np.frombuffer(qb, dtype=np.int8).reshape(shape).astype(np.float32)
     scale = np.frombuffer(sb, dtype=np.float16).astype(np.float32)[:, None]
-    return torch.from_numpy(np.ascontiguousarray(q * scale))
+    out = np.ascontiguousarray(q * scale)
+    import os
+    if os.environ.get("USVC_UNITS_FP16", "1") == "1":
+        # Phase-4-R3: downstream consumers run AMP fp16 anyway, and the int8
+        # quantization error (~1-2% rel) dwarfs fp16 rounding — shipping fp16
+        # halves collation copies and H2D bandwidth with no quality impact
+        # (training convergence gates validate end-to-end). USVC_UNITS_FP16=0
+        # restores fp32 for bit-exactness debugging.
+        out = out.astype(np.float16)
+    return torch.from_numpy(out)
 
 
 def encode_units_q8(q: torch.Tensor, scale: torch.Tensor) -> tuple[bytes, list, int]:
