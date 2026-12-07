@@ -40,10 +40,21 @@ class _ConvLayer(nn.Module):
         # GroupNorm(out,out) = InstanceNorm;pytorch_compatible 必须置真才对齐
         self.layer_norm = nn.GroupNorm(out_ch, out_ch, pytorch_compatible=True) if has_norm else None
 
-    def __call__(self, x):
+    def __call__(self, x, valid_lens=None):
         x = self.conv(x)  # NLC
         if self.layer_norm is not None:
-            x = self.layer_norm(x)
+            if valid_lens is not None:
+                T = x.shape[1]
+                m = (mx.arange(T)[None, :, None] < valid_lens[:, None, None]).astype(mx.float32)
+                xf = x.astype(mx.float32) * m
+                cnt = mx.maximum(mx.sum(m, axis=1, keepdims=True), 1.0)
+                mean = mx.sum(xf, axis=1, keepdims=True) / cnt
+                var = mx.sum(((xf - mean) * m) ** 2, axis=1, keepdims=True) / cnt
+                w = self.layer_norm.weight.astype(mx.float32)
+                b = self.layer_norm.bias.astype(mx.float32)
+                x = (((xf - mean) * mx.rsqrt(var + self.layer_norm.eps) * w + b) * m).astype(x.dtype)
+            else:
+                x = self.layer_norm(x)
         return nn.gelu(x)
 
 
@@ -52,9 +63,10 @@ class HubertFeatureExtractor(nn.Module):
         super().__init__()
         self.conv_layers = [_ConvLayer(i, o, k, s, n) for (i, o, k, s, n) in _CONV_CFG]
 
-    def __call__(self, x):  # [B,T,1] -> [B,T',512]
-        for layer in self.conv_layers:
-            x = layer(x)
+    def __call__(self, x, audio_lengths=None):  # [B,T,1] -> [B,T',512]
+        vl0 = (audio_lengths - 10) // 5 + 1 if audio_lengths is not None else None
+        for idx, layer in enumerate(self.conv_layers):
+            x = layer(x, valid_lens=vl0 if idx == 0 else None)
         return x
 
 
@@ -170,11 +182,15 @@ class ContentVec(nn.Module):
         自动检测。audio_lengths → attn_mask:frame = (len//320-1).clamp(min=1)。"""
         if x.ndim == 3 and x.shape[1] == 1 and x.shape[2] != 1:
             x = x.transpose(0, 2, 1)  # torch 布局 [B,1,T] -> [B,T,1]
-        feats = self.feature_projection(self.feature_extractor(x))
+        feats = self.feature_projection(self.feature_extractor(x, audio_lengths=audio_lengths))
         attn_mask = None
         if audio_lengths is not None:
-            frame_lens = mx.maximum(audio_lengths // 320 - 1, 1)
+            fl = audio_lengths
+            for _, _, k, s, _ in _CONV_CFG:
+                fl = (fl - k) // s + 1
+            frame_lens = mx.maximum(fl, 1)
             attn_mask = mx.arange(feats.shape[1])[None, :] < frame_lens[:, None]
+            feats = mx.where(attn_mask[:, :, None], feats, mx.zeros((), dtype=feats.dtype))
         return self.encoder(feats, output_layer=layer, attn_mask=attn_mask)
 
     def projected(self, x: mx.array) -> mx.array:
