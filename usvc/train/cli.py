@@ -29,7 +29,18 @@ class _PruneCheckpoints(Callback):
                 pass
 
 
-def run_training(cfg: TrainConfig, resume=None, device=None):
+def run_training(cfg: TrainConfig, resume=None, device=None, cpu_procs: int = 1,
+                 sync_every: int = 1):
+    """Train one backend.
+
+    ``cpu_procs > 1`` enables pure-CPU multi-process Local-SGD: every rank consumes a
+    distinct 1/N shard (DistributedSampler) and the trainable parameters are averaged via
+    ONE bucketed gloo all_reduce every ``sync_every`` steps (see usvc/train/_local_sgd.py).
+    Lightning's own DDP strategy is deliberately NOT used -- measured 1.7x (non-GAN) to
+    6.9x (GAN) SLOWER than a single process on CPU. The caller must have already
+    initialised the gloo process group for this rank.
+    """
+    _local_sgd = int(cpu_procs) > 1
     import torch as _t
     _t.backends.cuda.matmul.allow_tf32 = True
     _t.backends.cudnn.allow_tf32 = True
@@ -90,8 +101,18 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
         else:
             _use_bucket = False
     if not _use_bucket:
-        train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
-                              persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
+        if _local_sgd:
+            import torch.distributed as _dist
+            from torch.utils.data import DistributedSampler as _DS
+            _sampler = _DS(train_ds, num_replicas=_dist.get_world_size(),
+                           rank=_dist.get_rank(), shuffle=True, drop_last=True)
+            train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, sampler=_sampler,
+                                  num_workers=cfg.num_workers,
+                                  persistent_workers=cfg.num_workers > 0,
+                                  collate_fn=svc_collate, drop_last=True, pin_memory=False)
+        else:
+            train_dl = DataLoader(train_ds, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
+                                  persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, drop_last=True, pin_memory=True)
     val_dl = DataLoader(val_ds, batch_size=max(1, cfg.batch_size // 4), shuffle=False, num_workers=cfg.num_workers,
                         persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate, pin_memory=True)
 
@@ -173,10 +194,17 @@ def run_training(cfg: TrainConfig, resume=None, device=None):
     else:
         accelerator, devices = "auto", "auto"
 
+    if _local_sgd:
+        # each rank must be its own single-device Trainer; the sync is OUR callback, so
+        # Lightning must not wrap the module in DDP.
+        accelerator, devices = "cpu", 1
+    _local_sync = __import__("usvc.train._local_sgd", fromlist=["LocalSyncCallback"]
+                             ).LocalSyncCallback(int(sync_every)) if _local_sgd else None
     trainer = pl.Trainer(
         max_epochs=cfg.max_epochs, max_steps=cfg.max_steps, accelerator=accelerator, devices=devices,
         precision=cfg.precision, gradient_clip_val=use_grad_clip,
-        callbacks=[checkpoint_cb, prune_cb, lr_monitor, ScheduleFreeModeCallback()],
+        callbacks=[checkpoint_cb, prune_cb, lr_monitor, ScheduleFreeModeCallback()]
+                  + ([_local_sync] if _local_sgd else []),
         # explicit logger so metrics/checkpoints land under exp_dir predictably
         logger=pl.loggers.TensorBoardLogger(save_dir=str(cfg.exp_dir), name="lightning_logs"),
         # val_check_interval: >1 = step count, <=1 = epoch fraction (resolve_val_interval clamps step counts
