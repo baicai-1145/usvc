@@ -24,20 +24,28 @@ class MlxInferenceEngine:
         vocoder_dir: str | Path | None = None,
         device: str = "gpu",
         compile_model: bool = True,
+        dtype: str | None = None,
     ):
+        import os
         if device == "gpu":
             mx.set_default_device(mx.gpu)
             # wired 上限避免独占; cache 控制中间结果峰值
             try:
                 mx.set_memory_limit(0)
-                mx.set_cache_limit(512 * 1024 * 1024)
-                mx.set_wired_limit(4 * 1024 * 1024 * 1024)
+                mx.set_cache_limit(1024 * 1024 * 1024)
+                mx.set_wired_limit(6 * 1024 * 1024 * 1024)
             except Exception:
                 pass  # 旧版 mlx 或 CPU 无效
         else:
             mx.set_default_device(mx.cpu)
 
         self.compile_model = compile_model
+        # 默认开启 AMP (fp16 在 M4 实测全面略快于 bf16 且 6/6 零 NaN；可用 USVC_MLX_DTYPE=fp32 关闭)
+        self.dtype = (dtype or os.environ.get("USVC_MLX_DTYPE", "fp16")).lower()
+        self._mx_dtype = (
+            mx.bfloat16 if self.dtype == "bf16"
+            else (mx.float16 if self.dtype == "fp16" else None)
+        )
         # 解析 config(纯 yaml,无 torch 依赖)
         from ..train.config import TrainConfig
         self.cfg = TrainConfig.from_yaml(config_path)
@@ -54,33 +62,50 @@ class MlxInferenceEngine:
 
         # 构建 mlx 推理管线
         self._build_pipeline()
+        # 默认开启 AMP 半精度 (M4 bf16/fp16)
+        if self._mx_dtype is not None:
+            self._apply_dtype(self._mx_dtype)
         # 编译模型 forward(图融合,降低峰值内存 + 加速)
         if compile_model:
             self._compile_models()
 
-    def _compile_models(self):
-        """编译 model/vocoder forward (mx.compile 图融合)。compile 后首次调用预热, 后续复用图。"""
-        import functools
+    def _apply_dtype(self, dt):
         m = getattr(self, "model", None)
-        if m is not None:
-            # diffusion:编译 denoiser(采样循环每步调用,compile 收益最大)
-            if self.backend_name in ("diffusion", "reflow_vae"):
-                decoder = getattr(m, "decoder", None)
-                if decoder is not None:
-                    try:
-                        m._compiled_decoder = mx.compile(decoder.__call__)
-                        decoder.__call__ = m._compiled_decoder
-                    except Exception:
-                        pass
-            # 通用:编译 model.__call__(rvc/sovits 等含 infer 的)
+        if m is not None and hasattr(m, "set_dtype"):
             try:
-                m._compiled_call = mx.compile(m.__call__)
-                m.__call__ = m._compiled_call
+                m.set_dtype(dt)
             except Exception:
                 pass
+        v = getattr(self, "vocoder", None)
+        if v is not None and hasattr(v, "generator") and hasattr(v.generator, "set_dtype"):
+            try:
+                v.generator.set_dtype(dt)
+            except Exception:
+                pass
+
+    def _compile_models(self):
+        """编译 model.infer / model.sample / vocoder.infer (真正生效的方法级 mx.compile)。"""
+        m = getattr(self, "model", None)
+        if m is not None:
+            # wav-domain: 编译 infer()（而非无效的实例 __call__ 赋值）
+            if self.backend_name == "sovits" and hasattr(m, "infer"):
+                _raw_infer = m.infer
+                _compiled = mx.compile(lambda c, f0, uv, g: _raw_infer(c, f0, uv, g))
+                m.infer = _compiled
+            elif self.backend_name == "rvc" and hasattr(m, "infer"):
+                _raw_infer = m.infer
+                _rvc_cache: dict = {}
+                def _rvc_infer(u, f, p, ln, spk_id=0, noice_scale=0.66666):
+                    key = (int(spk_id), round(float(noice_scale), 5))
+                    fn = _rvc_cache.get(key)
+                    if fn is None:
+                        fn = mx.compile(lambda a, b, c, d: _raw_infer(a, b, c, d, spk_id=spk_id, noice_scale=noice_scale))
+                        _rvc_cache[key] = fn
+                    return fn(u, f, p, ln)
+                m.infer = _rvc_infer
         # vocoder
         v = getattr(self, "vocoder", None)
-        if v is not None:
+        if v is not None and hasattr(v, "infer"):
             try:
                 v._compiled_infer = mx.compile(v.infer)
                 v.infer = v._compiled_infer
@@ -173,13 +198,12 @@ class MlxInferenceEngine:
     # ------------------------------------------------------------------
 
     def _max_chunk_frames(self) -> int:
-        """每块最大帧数 (wav-domain O(T) 更小; mel-domain 可大)。USVC_MLX_TILE_SEC* 可覆盖。"""
-        if self.backend_name in ("rvc", "sovits"):
-            import os
-            tile_sec = float(os.environ.get("USVC_MLX_TILE_SEC", "0.5"))
-            return int(tile_sec * self.sr / self.hop)
+        """每块最大帧数 (16GB 统一内存可整段推理, 消除 0.5s 碎片同步)。USVC_MLX_TILE_SEC* 可覆盖。"""
         import os
-        tile_sec = float(os.environ.get("USVC_MLX_TILE_SEC_MEL", "3.0"))
+        if self.backend_name in ("rvc", "sovits"):
+            tile_sec = float(os.environ.get("USVC_MLX_TILE_SEC", "8.0"))
+            return int(tile_sec * self.sr / self.hop)
+        tile_sec = float(os.environ.get("USVC_MLX_TILE_SEC_MEL", "8.0"))
         return int(tile_sec * self.sr / self.hop)
 
     # ------------------------------------------------------------------
@@ -198,7 +222,7 @@ class MlxInferenceEngine:
             f"{self.backend_name} mlx convert pending. Use impl='torch'."
         )
 
-    def _extract_feats_numpy(self, input_wav, f0_method="rmvpe"):
+    def _extract_feats_numpy(self, input_wav, f0_method="fcpe"):
         """特征提取: 优先 mlx GPU (快 2.3x), 失败回退 torch InferFeatures。"""
         # 尝试 mlx 特征提取(GPU,无 torch)
         try:
@@ -228,15 +252,12 @@ class MlxInferenceEngine:
                     rms_win_length=rms_win,
                     uv_policy=uv_policy,
                     units_layer=units_layer,
+                    dtype=self.dtype if self.dtype in ("fp16", "bf16") else None,
                 )
                 # compile 特征器核心(加速重复调用)
                 if self.compile_model:
                     try:
                         self._mlx_feats.cvec.encode = mx.compile(self._mlx_feats.cvec.encode)
-                    except Exception:
-                        pass
-                    try:
-                        self._mlx_feats.rmvpe.model.__call__ = mx.compile(self._mlx_feats.rmvpe.model.__call__)
                     except Exception:
                         pass
             feats = self._mlx_feats.extract(input_wav, f0_method=f0_method)
@@ -267,7 +288,7 @@ class MlxInferenceEngine:
     def _convert_sovits(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
         """sovits wav-domain: feats -> [cluster] -> SoVITSModel.infer -> [enhance] -> wav。"""
         import mlx.core as mx
-        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "rmvpe"))
+        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
         units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
         # sovits 聚类(cluster_infer_ratio)
         cluster_path = kwargs.get("cluster_path")
@@ -281,7 +302,7 @@ class MlxInferenceEngine:
         # 释放特征器
         import os
         mx.clear_cache()
-        if hasattr(self, "_mlx_feats") and not os.environ.get("USVC_MLX_KEEP_FEATS"):
+        if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats; self._mlx_feats = None
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
@@ -309,12 +330,12 @@ class MlxInferenceEngine:
     def _convert_mel_domain_chunked(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
         """分块 sample+vocoder (ddsp6): 每块独立 sample, 小 tile 控峰值。"""
         import mlx.core as mx, os
-        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "rmvpe"))
+        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
         units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
         vol_np = rms_np if rms_np is not None else np.ones_like(f0_np) * 0.5
-        if hasattr(self, "_mlx_feats") and not os.environ.get("USVC_MLX_KEEP_FEATS"):
+        if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats; self._mlx_feats = None
         T = units_np.shape[0]
         chunk = int(1.0 * self.sr / self.hop)  # 1s tile
@@ -332,20 +353,20 @@ class MlxInferenceEngine:
     def _convert_mel_domain_full_sample(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
         """全 mel sample + vocoder 0.5s 分块 (diffusion/reflow_vae: 峰值最优)。"""
         import os, mlx.core as mx
-        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "rmvpe"))
+        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
         units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
         vol_np = rms_np if rms_np is not None else np.ones_like(f0_np) * 0.5
         mx.clear_cache()
-        if hasattr(self, "_mlx_feats") and not os.environ.get("USVC_MLX_KEEP_FEATS"):
+        if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats; self._mlx_feats = None
         units = mx.array(units_np)[None]; f0 = mx.array(f0_np)[None]; vol = mx.array(vol_np)[None]
         mel = self._run_mel_backend_sample(units, f0, vol, spk, **kwargs)
         mel_np = np.array(mel)
         mx.clear_cache()
         T = mel_np.shape[1]
-        voc_tile = max(1, int(0.5 * self.sr / self.hop))
+        voc_tile = max(1, int(8.0 * self.sr / self.hop))
         wav_parts = []
         for s in range(0, T, voc_tile):
             e = min(s + voc_tile, T)
@@ -380,7 +401,7 @@ class MlxInferenceEngine:
     def _convert_rvc(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
         """RVC 端到端: feats -> [index/cluster/protect] -> 固定块 infer -> [rms_mix] -> wav。"""
         import os, mlx.core as mx
-        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "rmvpe"))
+        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
         units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
         # ---- 高级特征处理(RVC/sovits 调音核心)----
         from ..nn.mlx._postprocess import retrieve, apply_cluster, protect_units
@@ -408,7 +429,7 @@ class MlxInferenceEngine:
             units_np = protect_units(units_np, units_src, rms_np, protect)
         # 释放特征器
         mx.clear_cache()
-        if hasattr(self, "_mlx_feats") and not os.environ.get("USVC_MLX_KEEP_FEATS"):
+        if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats
             self._mlx_feats = None
         if trans != 0:

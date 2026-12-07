@@ -1,0 +1,46 @@
+{
+  "dtype": "bf16",
+  "compile": true,
+  "frontend": {
+    "dur_s": 6.755,
+    "med_ms": 95.25,
+    "x_rt": 70.92
+  },
+  "vocoder": {
+    "med_ms": 206.55,
+    "x_rt": 24.21,
+    "nan": false
+  },
+  "backends": {
+    "sovits": {
+      "med_ms": 229.95,
+      "x_rt": 21.74,
+      "nan": false
+    },
+    "rvc": {
+      "med_ms": 407.29,
+      "x_rt": 12.28,
+      "nan": false
+    },
+    "ddsp6": {
+      "med_ms": 110.37,
+      "x_rt": 45.3,
+      "nan": false
+    },
+    "diffusion": {
+      "med_ms": 389.08,
+      "x_rt": 12.85,
+      "nan": false
+    },
+    "reflow_vae": {
+      "med_ms": 54.5,
+      "x_rt": 91.75,
+      "nan": false
+    },
+    "rift_dit": {
+      "med_ms": 162.68,
+      "x_rt": 30.74,
+      "nan": false
+    }
+  }
+}

@@ -1,0 +1,11 @@
+{
+ "clips": 40,
+ "units_cosine_min": 0.9999851347467973,
+ "units_cosine_mean": 0.9999922066432054,
+ "units_relerr_mean": 0.0009034280526253752,
+ "f0_rmse_hz_mean": 5.985827894695103,
+ "f0_uv_mismatch_mean": 0.001464829062908853,
+ "recompute_mel_max_abs": null,
+ "recompute_spec_max_abs": null,
+ "recompute_rms_max_abs": null
+}

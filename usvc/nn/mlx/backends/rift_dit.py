@@ -519,6 +519,7 @@ class RIFTDiTModel(nn.Module):
         t = mx.linspace(t_start, 1.0, steps, dtype=mx.float32)
 
         x = y0
+        eval_step = bool(getattr(self, "_eval_per_step", False))
         for i in range(steps - 1):
             dt = t[i + 1] - t[i]
             x = x + dt * self._ode_velocity(
@@ -526,7 +527,8 @@ class RIFTDiTModel(nn.Module):
                 ds_cfg_strength, spk_cfg_strength, skip_cfg_strength,
                 cfg_skip_layers, cfg_rescale,
             )
-            mx.eval(x)  # 强制计算,释放上步中间结果(控峰值)
+            if eval_step:
+                mx.eval(x)
 
         out = self.denorm_spec(x)
         if gt_spec is not None:

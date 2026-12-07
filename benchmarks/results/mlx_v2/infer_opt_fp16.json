@@ -1,0 +1,46 @@
+{
+  "dtype": "fp16",
+  "compile": true,
+  "frontend": {
+    "dur_s": 6.755,
+    "med_ms": 91.99,
+    "x_rt": 73.44
+  },
+  "vocoder": {
+    "med_ms": 201.1,
+    "x_rt": 24.86,
+    "nan": false
+  },
+  "backends": {
+    "sovits": {
+      "med_ms": 222.85,
+      "x_rt": 22.44,
+      "nan": false
+    },
+    "rvc": {
+      "med_ms": 396.52,
+      "x_rt": 12.61,
+      "nan": false
+    },
+    "ddsp6": {
+      "med_ms": 110.29,
+      "x_rt": 45.33,
+      "nan": false
+    },
+    "diffusion": {
+      "med_ms": 387.24,
+      "x_rt": 12.91,
+      "nan": false
+    },
+    "reflow_vae": {
+      "med_ms": 54.35,
+      "x_rt": 92.0,
+      "nan": false
+    },
+    "rift_dit": {
+      "med_ms": 162.79,
+      "x_rt": 30.71,
+      "nan": false
+    }
+  }
+}

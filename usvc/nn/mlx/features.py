@@ -19,31 +19,33 @@ class MlxFeatureExtractor:
                  rmvpe_ckpt: str | Path | None = None,
                  fcpe_ckpt: str | Path | None = None, device: str = "gpu",
                  rms_win_length: int | None = None, uv_policy: str = "interp",
-                 units_layer: int = 12):
+                 units_layer: int = 12, dtype: str | None = None):
         mx.set_default_device(mx.gpu if device == "gpu" else mx.cpu)
         self.sr, self.hop, self.device = int(sr), int(hop), device
         self.uv_policy = uv_policy
         self.units_layer = int(units_layer)
         self.rms_win_length = int(rms_win_length) if rms_win_length else int(hop)
+        self._dtype_name = dtype
+        self._mx_dtype = (
+            mx.float16 if dtype == "fp16" else (mx.bfloat16 if dtype == "bf16" else None)
+        )
 
         from ...hub import ensure_pretrained
         if units_ckpt is None:
             units_ckpt = ensure_pretrained("contentvec/pytorch_model.bin")
-        if rmvpe_ckpt is None:
-            rmvpe_ckpt = ensure_pretrained("rmvpe/model.pt")
+        self._rmvpe_ckpt = rmvpe_ckpt
+        self._fcpe_ckpt = fcpe_ckpt
 
         from .contentvec import contentvec_from_hf_ckpt
         self.cvec = contentvec_from_hf_ckpt(str(units_ckpt))
         self.cvec.eval()
+        if self._mx_dtype is not None:
+            self.cvec.set_dtype(self._mx_dtype)
 
-        from .rmvpe import RMVPE
-        self.rmvpe = RMVPE.from_ckpt(str(rmvpe_ckpt))
-        self.rmvpe.eval()
-
+        self.rmvpe = None
         self.fcpe = None
-        self._fcpe_ckpt = fcpe_ckpt  # FCPE 惰性加载(f0_method='fcpe' 时)
 
-    def extract(self, wav_path: str | Path | None = None, f0_method: str = "rmvpe",
+    def extract(self, wav_path: str | Path | None = None, f0_method: str = "fcpe",
                 *, wav: np.ndarray | None = None) -> dict:
         assert f0_method in ("rmvpe", "fcpe"), f"unsupported f0 method: {f0_method}"
 
@@ -52,9 +54,16 @@ class MlxFeatureExtractor:
             from ...io.audio import load_audio
             wav = load_audio(wav_path, sr=self.sr)  # [L] float32
 
-        units = self._extract_units(wav)  # [T, 768]
-        mx.clear_cache()  # ContentVec 中间结果清理,避免与 RMVPE 峰值叠加
-        f0 = self._extract_f0(wav, f0_method=f0_method)  # [T]
+        # 单次 44.1k -> 16k 重采样，由 contentvec 与 fcpe/rmvpe 共享
+        if self.sr != 16000:
+            import librosa
+            wav16k = librosa.resample(wav, orig_sr=self.sr, target_sr=16000,
+                                      res_type="soxr_hq").astype(np.float32)
+        else:
+            wav16k = wav
+
+        units = self._extract_units(wav16k)  # [T, 768]
+        f0 = self._extract_f0(wav, f0_method=f0_method, wav16k=wav16k)  # [T]
         rms = self._extract_rms(wav)  # [T]
         uv = (f0 > 0).astype(np.float32)
 
@@ -66,24 +75,21 @@ class MlxFeatureExtractor:
         return {"units": units, "f0": f0, "rms": rms, "uv": uv,
                 "wav": wav, "sr": self.sr}
 
-    def _extract_units(self, wav: np.ndarray) -> np.ndarray:
-        """wav [L]@sr → units [T_target, 768](16k 重采样 → encode layer12 →
+    def _extract_units(self, wav16k: np.ndarray) -> np.ndarray:
+        """wav16k [L]@16k → units [T_target, 768](encode layer12 →
         floor-gather 映射,等价 torch UnitsExtractor._gather_align)。"""
-        import librosa
-        if self.sr != 16000:
-            wav16k = librosa.resample(wav, orig_sr=self.sr, target_sr=16000,
-                                      res_type="soxr_hq").astype(np.float32)
-        else:
-            wav16k = wav
-        hidden = self.cvec.encode(mx.array(wav16k)[None, :, None],
-                                  layer=self.units_layer)  # [1, T_native, 768]
+        x = mx.array(wav16k)[None, :, None]
+        if self._mx_dtype is not None:
+            x = x.astype(self._mx_dtype)
+        hidden = self.cvec.encode(x, layer=self.units_layer)  # [1, T_native, 768]
         ratio = (self.hop / self.sr) / (320.0 / 16000.0)
         T_target = max(1, (int(round(len(wav16k) * self.sr / 16000.0)) - self.hop) // self.hop + 1)
         idx = mx.clip(mx.floor(ratio * mx.arange(T_target)).astype(mx.int32),
                       0, hidden.shape[1] - 1)
-        return np.array(hidden[0][idx], dtype=np.float32)
+        return np.array(hidden[0][idx].astype(mx.float32), dtype=np.float32)
 
-    def _extract_f0(self, wav: np.ndarray, f0_method: str = "rmvpe") -> np.ndarray:
+    def _extract_f0(self, wav: np.ndarray, f0_method: str = "fcpe",
+                    wav16k: np.ndarray | None = None) -> np.ndarray:
         if f0_method == "fcpe":
             if self.fcpe is None:
                 from ...hub import ensure_pretrained
@@ -91,12 +97,24 @@ class MlxFeatureExtractor:
                 from .fcpe import FCPE
                 self.fcpe = FCPE.from_ckpt(str(ckpt))
                 self.fcpe.eval()
-            f0_native = np.asarray(self.fcpe.infer_from_audio(mx.array(wav),
-                                                              sample_rate=self.sr),
+                if self._mx_dtype is not None:
+                    self.fcpe.set_dtype(self._mx_dtype)
+            src = wav16k if wav16k is not None else wav
+            src_sr = 16000 if wav16k is not None else self.sr
+            f0_native = np.asarray(self.fcpe.infer_from_audio(mx.array(src),
+                                                              sample_rate=src_sr),
                                    dtype=np.float32)
         else:
-            f0_native = np.asarray(self.rmvpe.infer_from_audio(mx.array(wav),
-                                                               sample_rate=self.sr),
+            if self.rmvpe is None:
+                from ...hub import ensure_pretrained
+                ckpt = self._rmvpe_ckpt or ensure_pretrained("rmvpe/model.pt")
+                from .rmvpe import RMVPE
+                self.rmvpe = RMVPE.from_ckpt(str(ckpt))
+                self.rmvpe.eval()
+            src = wav16k if wav16k is not None else wav
+            src_sr = 16000 if wav16k is not None else self.sr
+            f0_native = np.asarray(self.rmvpe.infer_from_audio(mx.array(src),
+                                                               sample_rate=src_sr),
                                    dtype=np.float32)
         if self.uv_policy == "interp":
             f0_native = self._interp_unvoiced(f0_native)
