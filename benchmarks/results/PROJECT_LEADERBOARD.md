@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R9 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R10 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -229,3 +229,70 @@ capture 障碍根治（见下），NSF 谐波源链的 Triton 化留待 R10。
    若无解则可考虑 Trition sinegen 替换（已有 fused_sinegen 资产）
 2. GAN 训练 m_source/NSF 链（R8/R9 两次让位，ROI 仍高）
 3. 推理端: rif_dit/diffusion 的采样步数 kernel 融合（比 vocoder ROI 高得多）
+
+## 14. R10 本轮结果（1 项真提速 + 1 项里程碑 + 1 项诚实负结果）
+
+### Target 1 ✅✅ ddsp6 全步训练 CUDA Graph 打通 → **6/7 生产级覆盖**
+三个连环根因，全部定位并修复:
+1. **复数 filter 炸 capture**（R9 已改实数极坐标，保留）
+2. **register_buffer 的 sampling_rate/block_size 是 CUDA tensor**，却被喂给
+   `torch.arange()` / `tensor.unfold()` / 除法 / `win_length // 2` 这些需要 host
+   读取的位置 → `cudaErrorStreamCaptureInvalidated`。改**缓存纯 Python int**
+   (`_sr_blk_ints` / `_wl_int`)，buffer 保留仅为 checkpoint 兼容。
+   *决定性实验: 同一个 body 用 python int 捕获成功、用 CUDA tensor 标量失败。*
+3. **AccumulateGrad stale default-stream**：ddsp6 部分参数的累积节点是懒创建，
+   warmup 在 default stream 建、capture 在 side stream 用 → autograd 判定
+   "stale reference to the default stream (stream 0) from warmup"。
+   改 **warmup 与 capture 共用同一条显式 side stream**（`torch.cuda.graph(g, stream=side)`）。
+   此修复对全部后端生效（cuda_graph.py 通用路径）。
+
+| 后端 | eager | R10 graph | 提速 | 门控 |
+|---|---|---|---|---|
+| **ddsp6** | 148.3 ms | **112.9 ms** | **1.31x** | 100/100 精确，零 NaN（另跑 150/150 亦精确）|
+configs/ddsp6.yaml 已设 `cuda_graph_step: true`。
+
+### Target 3 ✅✅ diffusion 推理采样循环整体 CUDA Graph → **93x → 146x (1.57x)**
+diffusion 此前**完全没有推理 graph**：`sample()` 是 `steps` 次 Python for 循环，
+每次一次 denoise_fn 前向。现在整条 DDIM/PLMS 采样链捕获成单图，replay 一次出结果。
+三个 capture 杀手逐个拔掉:
+1. **`ti = torch.full((b,), i, ...)` 每步新建 device tensor** → 改持久 `ti.fill_()`
+2. **`zip(schedule, intervals)` 迭代 device tensor 逐元素 host 同步** → 调度表改
+   Python list（capture 前构建）
+3. 初始 latent `x` 需在 replay 时可重采样 → 引入 `x_static` 静态缓冲，replay 前
+   `.normal_()` 重新随机（否则每次输出冻结在同一噪声）
+
+| 指标 | 改动前 | 改动后 |
+|---|---|---|
+| 采样循环 (steps=8, B=1, T=120) | 89.2 ms | **12.4 ms (7.2x)** |
+| 端到端推理 x-realtime | 93x | **146x (1.57x)** |
+默认开启（`infer_cuda_graph: true`），capture 失败自动回落 eager。
+
+### Target 2 ⚠️ GAN 训练 m_source/NSF 链：实测无 ROI（不动）
+用真实 batch 拆解 sovits 的 GAN 步（bf16）:
+| 段 | 耗时 |
+|---|---|
+| forward_generator | 90.0 ms |
+| discriminator_loss | 18.0 ms |
+| generator_loss | 28.8 ms |
+| 合计（不含 backward/opt） | 136.7 ms |
+其中 **SineGen 实测仅 0.73ms**（`flag_for_pulse=False` 走快速路径，无 python 循环），
+占比 0.8% —— 不是瓶颈。G 前向主体是 HiFiGAN decoder，该链 R4/R5 已全程 CL-train，
+R8 铁律复测也证明单 stage 收益 <1ms。**裁决: 不做 m_source 融合**，ROI 与风险不匹配。
+
+## 15. 全系覆盖现状（R10 末）—— 训练 6/7 + 推理 graph 全覆盖
+| 后端 | 训练 graph | 稳态 ms/step | 推理 x-realtime |
+|---|---|---|---|
+| reflow_vae | ✅ | 76.8 | ~200x |
+| reflow_shallow | ✅ | 73.4 | — |
+| diffusion | ✅ | 106.8 | **146x**（R10 新）|
+| sovits | ✅ | 165.9 | 207x |
+| rvc | ✅ | 201.6 | 149x |
+| **ddsp6** | ✅ **（R10 新）** | **112.9** | 70x |
+| rift_dit | ❌ eager | 240.6 | 194x |
+→ **训练 6/7**（唯一缺口 rift_dit 的 x_transformers RoPE 链）
+
+## 16. R11 靶点
+1. **rift_dit 最后一公里**（6/7→7/7）：x_transformers 深层 RoPE / attention 的
+   capture 非法点，需在该库源码层做设备/流约束，代价评估后决定是否值得
+2. diffusion 训练步（106.8ms）的 denoise_fn 融合（convnext 的 DWConv/AdaLN）
+3. 推理端复利: sovits/rvc 的 vocoder_fused 已证无益，转而做 **decoder 推理 graph**

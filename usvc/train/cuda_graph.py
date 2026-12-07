@@ -95,17 +95,26 @@ class FlowStepGrapher:
         bstatic = self._batch_view(batch)
         try:
             torch.cuda.synchronize()
-            # Keep warmup, parameter AccumulateGrad creation, and capture on the
-            # Lightning default stream. A side stream triggers autograd's stream
-            # mismatch warning and can hide an asynchronous graph-capture error.
-            current = torch.cuda.current_stream()
-            with torch.cuda.stream(current):
+            # Phase-4-R10: warmup AND capture must share one stream. The first
+            # backward of a never-trained parameter creates its AccumulateGrad node,
+            # which latches onto whatever stream was current at that moment. If warmup
+            # ran on the default stream while capture used torch.cuda.graph's internal
+            # side stream, capture aborts with "autograd node AccumulateGrad has a
+            # stale reference to the default stream" — exactly what blocked ddsp6
+            # (its lazily-created accumulation nodes had never existed before).
+            # Using one explicit side stream for both makes the references consistent.
+            side = getattr(self, "_capture_stream", None)
+            if side is None:
+                side = self._capture_stream = torch.cuda.Stream()
+            side.wait_stream(torch.cuda.current_stream())
+            with torch.cuda.stream(side):
                 for _ in range(self.warmup_steps):
                     self._step_body(bstatic)
-            torch.cuda.synchronize()
+            side.synchronize()
             g = torch.cuda.CUDAGraph()
-            with torch.cuda.graph(g):
+            with torch.cuda.graph(g, stream=side):
                 self.loss_tensors = self._step_body(bstatic)
+            torch.cuda.current_stream().wait_stream(side)
             torch.cuda.synchronize()
             self.graph, self._sig = g, self._signature(batch)
             return True

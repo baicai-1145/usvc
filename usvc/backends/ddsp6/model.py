@@ -301,6 +301,13 @@ class CombSubSuperFast(nn.Module):
         self.register_buffer('sampling_rate', torch.tensor(sampling_rate))
         self.register_buffer('block_size', torch.tensor(block_size))
         self.register_buffer('win_length', torch.tensor(win_length))
+        # plain-python copies for capture-safe kernel launches (see fast_source_gen).
+        # The registered buffers stay for checkpoint compatibility; every compute path
+        # below uses these ints, because passing a device tensor to unfold()/arange()
+        # or using one in a python-side branch (win_length // 2) forces a host read
+        # that invalidates CUDA-graph capture.
+        self._sr_blk_ints = (int(sampling_rate), int(block_size))
+        self._wl_int = int(win_length)
         self.register_buffer('window', torch.hann_window(win_length))
         s = win_length // 2 + 1
         self.unit2ctrl = Unit2Control(n_unit, block_size, n_spk,
@@ -308,12 +315,13 @@ class CombSubSuperFast(nn.Module):
                                       num_layers, dim_model, use_norm, use_attention, use_pitch_aug, conv_block)
 
     def fast_source_gen(self, f0_frames):
-        sr = self.sampling_rate
-        blk = self.block_size
-        if torch.is_tensor(sr):
-            sr = sr.to(f0_frames.device) if sr.device != f0_frames.device else sr
-        if torch.is_tensor(blk):
-            blk = blk.to(f0_frames.device) if blk.device != f0_frames.device else blk
+        # Phase-4-R10: sampling_rate/block_size are registered CUDA buffers. Feeding a
+        # device tensor as torch.arange's bound (and as a divisor producing mixed
+        # tensor/tensor arithmetic) forces a host-side read of that value, which
+        # invalidates CUDA-graph capture — this was ddsp6's last capture blocker
+        # (reproduced: identical body captures with python ints, fails with CUDA
+        # tensor scalars). They are config constants, so cache plain ints.
+        sr, blk = self._sr_blk_ints
         n = torch.arange(blk, device=f0_frames.device)
         s0 = f0_frames / sr
         ds0 = F.pad(s0[:, 1:, :] - s0[:, :-1, :], (0, 0, 0, 1))
@@ -329,8 +337,9 @@ class CombSubSuperFast(nn.Module):
                 aug_shift=None, initial_phase=None, infer=True, **kwargs):
         combtooth = self.fast_source_gen(f0_frames)  # combtooth exciter
         noise = torch.randn_like(combtooth)  # noise exciter
-        ctrls, hidden = self.unit2ctrl(units_frames, combtooth.unfold(1, self.block_size, self.block_size),
-                                       noise.unfold(1, self.block_size, self.block_size), volume_frames,
+        bs_int = self._sr_blk_ints[1]
+        ctrls, hidden = self.unit2ctrl(units_frames, combtooth.unfold(1, bs_int, bs_int),
+                                       noise.unfold(1, bs_int, bs_int), volume_frames,
                                        spk_id=spk_id, spk_mix_dict=spk_mix_dict, aug_shift=aug_shift)
         # Phase-4-R9: build the filters as REAL magnitude/phase pairs instead of
         # complex tensors. `torch.exp(real + 1.j*imag)` routes through complex
@@ -350,7 +359,8 @@ class CombSubSuperFast(nn.Module):
         noise_cos = torch.cat((noise_cos, noise_cos[:, -1:, :]), 1)
         noise_sin = torch.cat((noise_sin, noise_sin[:, -1:, :]), 1)
         noise_mag = torch.cat((noise_mag, noise_mag[:, -1:, :]), 1)
-        mode = 'reflect' if combtooth.shape[-1] > self.win_length // 2 else 'constant'
+        wl_int = self._wl_int
+        mode = 'reflect' if combtooth.shape[-1] > wl_int // 2 else 'constant'
         # capture-safe real-valued STFT/iSTFT (usvc/nn/real_stft.py): torch.stft/istft
         # break CUDA graph capture (cuFFT plan ops are capture-invalidating). The
         # matrix formulation is the mathematically identical transform, verified to
@@ -358,7 +368,7 @@ class CombSubSuperFast(nn.Module):
         # fast path active unless USVC_CUFFT_STFT=1 (bit-exactness debug escape hatch).
         import os as _os
         if _os.environ.get("USVC_CUFFT_STFT", "") == "1":
-            stft = lambda s: torch.stft(s, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
+            stft = lambda s: torch.stft(s, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                         window=self.window, center=True, return_complex=True, pad_mode=mode)
             sc = stft(combtooth); nc = stft(noise)
             sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
@@ -368,15 +378,15 @@ class CombSubSuperFast(nn.Module):
                                 sc.real * sm * ssin + sc.imag * sm * scos) \
                 + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
                                 nc.real * nm * nsin + nc.imag * nm * ncos)
-            return torch.istft(sig, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
+            return torch.istft(sig, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                window=self.window, center=True), hidden
         from ...nn.real_stft import istft_real as _istft_real, stft_real as _stft_real
-        n_fft_ = self.win_length
-        hop_ = self.block_size
+        n_fft_ = wl_int
+        hop_ = bs_int
         win_ = self.window
         # real-valued filter application (capture-safe; see note above)
-        sc_r = _stft_real(combtooth, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode)
-        nc_r = _stft_real(noise, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode)
+        sc_r = _stft_real(combtooth, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
+        nc_r = _stft_real(noise, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
         sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
         scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
         ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
@@ -384,7 +394,7 @@ class CombSubSuperFast(nn.Module):
                             sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
             + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
                             nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
-        return _istft_real(sig, n_fft_, hop_, self.win_length, win_, center=True), hidden
+        return _istft_real(sig, n_fft_, hop_, wl_int, win_, center=True), hidden
 
 
 class RectifiedFlow(nn.Module):
