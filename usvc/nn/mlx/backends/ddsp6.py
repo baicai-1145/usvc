@@ -14,6 +14,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
+
 from .._convert import load_torch_ckpt_to_mlx
 from .._ops import (
     hann_window,
@@ -74,11 +76,11 @@ def _glu_net(dim, inner, k, drop, conv=False, act=None, in_norm=True):
     if conv:
         net = [nn.LayerNorm(dim) if in_norm else nn.Identity(), nop(),
                nn.Conv1d(dim, inner * 2, 1), SwiGLU(),
-               nn.Conv1d(inner, inner, k, padding=k // 2, groups=inner),
+               FastDepthwiseConv1d(inner, inner, k, padding=k // 2, groups=inner),
                act, nn.Conv1d(inner, dim, 1), nop(), nn.Dropout(drop)]
     else:
         net = [nn.LayerNorm(dim) if in_norm else nn.Identity(), nop(),
-               nn.Conv1d(dim, dim, k, padding=k // 2, groups=dim), nop(),
+               FastDepthwiseConv1d(dim, dim, k, padding=k // 2, groups=dim), nop(),
                nn.Linear(dim, inner * 2), SwiGLU(),
                nn.Linear(inner, inner * 2), SwiGLU(),
                nn.Linear(inner, dim), nn.Dropout(drop)]
@@ -112,13 +114,21 @@ class LYNXNet2(nn.Module):
         self.output_projection.weight = mx.zeros_like(self.output_projection.weight)  # torch nn.init.zeros_
 
     def __call__(self, spec, diffusion_step, cond):
+        dt = self.input_projection.weight.dtype
         t4 = spec.ndim == 4
         x = spec[:, 0] if t4 else spec  # [B,1,M,T] -> [B,M,T]
+        if x.dtype != dt:
+            x = x.astype(dt)
+        if cond.dtype != dt:
+            cond = cond.astype(dt)
         x = self.input_projection(x.transpose(0, 2, 1)) + \
             self.conditioner_projection(cond.transpose(0, 2, 1))
         if diffusion_step.ndim == 2:
             diffusion_step = diffusion_step.reshape(-1)
-        x = x + self.diffusion_embedding(diffusion_step)[:, None, :]
+        step_emb = self.diffusion_embedding[0](diffusion_step).astype(dt)
+        for m in self.diffusion_embedding[1:]:
+            step_emb = m(step_emb)
+        x = x + step_emb[:, None, :]
         for layer in self.residual_layers:
             x = layer(x)
         x = self.output_projection(self.norm(x)).transpose(0, 2, 1)  # [B,in_dims,T]
@@ -463,7 +473,8 @@ class RectifiedFlow(nn.Module):
     def __call__(self, condition, gt_spec=None, infer: bool = True,
                  infer_step: int = 10, method: str = "euler",
                  t_start: float = 0.0, use_tqdm: bool = True, mask=None):
-        cond = condition.transpose(0, 2, 1)  # [B,T,M] -> [B,M,T]
+        dt_w = self.velocity_fn.input_projection.weight.dtype
+        cond = condition.transpose(0, 2, 1).astype(dt_w)  # [B,T,M] -> [B,M,T]
         b = condition.shape[0]
         t_start = max(t_start, 0.0)
 
@@ -474,13 +485,13 @@ class RectifiedFlow(nn.Module):
 
         shape = (b, 1, self.out_dims, cond.shape[2])  # [B,1,M,T]
         if gt_spec is None:
-            x = mx.random.normal(shape)
-            t = mx.zeros((b,))
+            x = mx.random.normal(shape, dtype=dt_w)
+            t = mx.zeros((b,), dtype=dt_w)
             dt = 1.0 / infer_step
         else:
-            norm_spec = self.norm_spec(gt_spec).transpose(0, 2, 1)[:, None]
-            x = t_start * norm_spec + (1 - t_start) * mx.random.normal(shape)
-            t = mx.full((b,), t_start)
+            norm_spec = self.norm_spec(gt_spec).transpose(0, 2, 1)[:, None].astype(dt_w)
+            x = t_start * norm_spec + (1 - t_start) * mx.random.normal(shape, dtype=dt_w)
+            t = mx.full((b,), t_start, dtype=dt_w)
             dt = (1.0 - t_start) / infer_step
 
         step = {"euler": self.sample_euler, "rk4": self.sample_rk4}.get(method)
@@ -490,7 +501,7 @@ class RectifiedFlow(nn.Module):
             x, t = step(x, t, dt, cond)
 
         x = mx.clip(x.squeeze(1).transpose(0, 2, 1), -1.0, 1.0)  # [B,1,M,T]->[B,T,M]
-        return self.denorm_spec(x)
+        return self.denorm_spec(x).astype(dt_w)
 
     def norm_spec(self, x):
         return _norm_spec(x, self.spec_min, self.spec_max, cast=False)

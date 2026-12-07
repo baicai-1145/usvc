@@ -13,6 +13,7 @@ import numpy as np
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
 from .._ops import denorm_spec as _denorm_spec, norm_spec as _norm_spec
 
 __all__ = [
@@ -66,7 +67,7 @@ class ConvNeXtBlock(nn.Module):
         layer_scale_init_value=1e-6,
     ):
         super().__init__()
-        self.dwconv = nn.Conv1d(
+        self.dwconv = FastDepthwiseConv1d(
             dim, dim, kernel_size=7, groups=dim, dilation=dilation,
             padding=int(dilation * (7 - 1) / 2),
         )
@@ -80,10 +81,10 @@ class ConvNeXtBlock(nn.Module):
         self.diffusion_step_projection = nn.Conv1d(dim, dim, 1)
         self.condition_projection = nn.Conv1d(dim, dim, 1)
 
-    def __call__(self, x, condition, diffusion_step):
+    def __call__(self, x, condition, diffusion_step, cond_proj=None):
         residual = x
-        x = (x + self.diffusion_step_projection(diffusion_step)
-             + self.condition_projection(condition))
+        c = cond_proj if cond_proj is not None else self.condition_projection(condition)
+        x = x + self.diffusion_step_projection(diffusion_step) + c
         x = self.dwconv(x)
         x = self.norm(x)
         x = self.pwconv1(x)
@@ -126,17 +127,33 @@ class ConvNext(nn.Module):
         ]
         self.gradient_checkpointing = gradient_checkpointing
 
-    def __call__(self, spec, diffusion_step, cond):
+    def precompute_cond(self, cond):
+        dt = self.input_projection.weight.dtype
+        condition = cond.astype(dt) if cond.dtype != dt else cond
+        for m in self.conditioner_projection:
+            condition = m(condition)
+        return [layer.condition_projection(condition) for layer in self.residual_layers]
+
+    def __call__(self, spec, diffusion_step, cond, cond_projs=None):
+        dt = self.input_projection.weight.dtype
+        if spec.dtype != dt:
+            spec = spec.astype(dt)
         x = nn.gelu(self.input_projection(spec))
-        step_emb = diffusion_step
-        for m in self.diffusion_embedding:
+        step_emb = self.diffusion_embedding[0](diffusion_step).astype(dt)
+        for m in self.diffusion_embedding[1:]:
             step_emb = m(step_emb)              # [B] → [B, dim]
         diffusion_step = step_emb[:, None, :]   # [B, 1, dim]
-        condition = cond
-        for m in self.conditioner_projection:
-            condition = m(condition)            # [B, T, dim]
-        for layer in self.residual_layers:
-            x = layer(x, condition, diffusion_step)
+        if cond_projs is not None:
+            for layer, cp in zip(self.residual_layers, cond_projs):
+                x = layer(x, None, diffusion_step, cond_proj=cp)
+        else:
+            if cond.dtype != dt:
+                cond = cond.astype(dt)
+            condition = cond
+            for m in self.conditioner_projection:
+                condition = m(condition)            # [B, T, dim]
+            for layer in self.residual_layers:
+                x = layer(x, condition, diffusion_step)
         for m in self.output_projection:
             x = m(x)
         return x
@@ -186,15 +203,20 @@ class WaveNet(nn.Module):
         self.output_projection.weight = mx.zeros_like(self.output_projection.weight)
 
     def __call__(self, spec, diffusion_step, cond):
+        dt = self.input_projection.weight.dtype
+        if spec.dtype != dt:
+            spec = spec.astype(dt)
+        if cond.dtype != dt:
+            cond = cond.astype(dt)
         x = nn.relu(self.input_projection(spec))
-        step_emb = self.diffusion_embedding(diffusion_step)  # [B, C]
+        step_emb = self.diffusion_embedding(diffusion_step).astype(dt)  # [B, C]
         for m in self.mlp:
             step_emb = m(step_emb)
-        skip = []
+        skip_sum = None
         for layer in self.residual_layers:
             x, skip_connection = layer(x, cond, step_emb)
-            skip.append(skip_connection)
-        x = mx.sum(mx.stack(skip), axis=0) / math.sqrt(len(self.residual_layers))
+            skip_sum = skip_connection if skip_sum is None else skip_sum + skip_connection
+        x = skip_sum * mx.array(1.0 / math.sqrt(len(self.residual_layers)), dtype=dt)
         x = nn.relu(self.skip_projection(x))
         return self.output_projection(x)
 
@@ -289,14 +311,19 @@ class GaussianDiffusion(nn.Module):
             b, *((1,) * (len(x.shape) - 1)))
         return model_mean + nonzero_mask * mx.exp(0.5 * model_log_variance) * noise
 
-    def p_sample_ddim(self, x, t, interval, cond):
+    def p_sample_ddim(self, x, t, interval, cond, cond_projs=None):
+        dt = x.dtype
         a_t = _extract(self.alphas_cumprod, t, x.shape)
         a_prev = _extract(self.alphas_cumprod, mx.maximum(t - interval, 0), x.shape)
-        noise_pred = self.denoise_fn(x, t, cond=cond)
-        return mx.sqrt(a_prev) * (
-            x / mx.sqrt(a_t)
-            + (mx.sqrt((1 - a_prev) / a_prev) - mx.sqrt((1 - a_t) / a_t)) * noise_pred
+        if cond_projs is not None:
+            noise_pred = self.denoise_fn(x, t, cond=cond, cond_projs=cond_projs)
+        else:
+            noise_pred = self.denoise_fn(x, t, cond=cond)
+        out = mx.sqrt(a_prev) * (
+            x.astype(mx.float32) / mx.sqrt(a_t)
+            + (mx.sqrt((1 - a_prev) / a_prev) - mx.sqrt((1 - a_t) / a_t)) * noise_pred.astype(mx.float32)
         )
+        return out.astype(dt)
 
     def p_sample_plms(self, x, t, interval, cond):
         """PLMS(伪数值方法):noise_list 长度 → 一阶/二阶/三阶外推系数。"""
@@ -338,38 +365,43 @@ class GaussianDiffusion(nn.Module):
                k_step=None, use_tqdm=False):
         """condition [B,T,C] → denormalized mel [B,T,M]。"""
         b, T = condition.shape[0], condition.shape[1]
-        cond = condition.astype(mx.float32)
+        dt = self.denoise_fn.input_projection.weight.dtype
+        cond = condition.astype(dt)
         shape = (b, T, self.out_dims)
 
         if gt_spec is None or k_step is None:
             t = self.k_step
-            x = mx.random.normal(shape, dtype=mx.float32)
+            x = mx.random.normal(shape, dtype=dt)
         else:
             t = int(k_step)
             x = self.q_sample(x_start=self.norm_spec(gt_spec),
-                              t=mx.array([t - 1], dtype=mx.int32))
+                              t=mx.array([t - 1], dtype=mx.int32)).astype(dt)
 
         eval_step = bool(getattr(self, "_eval_per_step", False))
         if method == "plms":
             self.noise_list = []
             for i in range(t - infer_speedup, -1, -infer_speedup):
-                x = self.p_sample_plms(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond)
+                x = self.p_sample_plms(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond).astype(dt)
                 if eval_step:
                     mx.eval(x)
         elif method == "ddim":
+            cond_projs = (
+                self.denoise_fn.precompute_cond(cond)
+                if hasattr(self.denoise_fn, "precompute_cond") else None
+            )
             for i in range(t - infer_speedup, -1, -infer_speedup):
-                x = self.p_sample_ddim(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond)
+                x = self.p_sample_ddim(x, mx.full((b,), i, dtype=mx.int32), infer_speedup, cond=cond, cond_projs=cond_projs)
                 if eval_step:
                     mx.eval(x)
         elif method == "ddpm":
             for i in range(t - 1, -1, -1):
-                x = self.p_sample(x, mx.full((b,), i, dtype=mx.int32), cond)
+                x = self.p_sample(x, mx.full((b,), i, dtype=mx.int32), cond).astype(dt)
                 if eval_step:
                     mx.eval(x)
         else:
             raise NotImplementedError(method)
 
-        return self.denorm_spec(x)
+        return self.denorm_spec(x).astype(dt)
 
     def norm_spec(self, x):
         return _norm_spec(x, self.spec_min, self.spec_max, cast=True)
