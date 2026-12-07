@@ -51,11 +51,21 @@ class RIFTModule(BaseSVCModule):
         if self.drop_spk_prob > 0 and self.training:
             B = spk_id.shape[0]
             num_drop = int(B * self.drop_spk_prob)
-            drop_speaker = torch.zeros(B, dtype=torch.bool, device=spk_id.device)
+            # Phase-4-R6: spk_id can arrive CPU-resident from collation; allocating
+            # on its device would then be a host tensor feeding the captured graph.
+            dev = spk_id.device if spk_id.is_cuda else next(iter(self.parameters())).device
+            drop_speaker = torch.zeros(B, dtype=torch.bool, device=dev)
             drop_speaker[:num_drop] = True
             drop_speaker = drop_speaker[torch.randperm(B)]
+        # Phase-4-R6: index tensors may be CPU-resident from collation; hoist them
+        # to the compute device BEFORE anything consumes them so the graph never
+        # performs an unpinned host->device copy (capture-illegal).
+        dev = next(iter(self.parameters())).device
+        spk_id = spk_id.to(dev, non_blocking=True) if spk_id.device != dev else spk_id
+        fl = batch.frame_len
+        fl = fl.to(dev, non_blocking=True) if fl is not None and fl.device != dev else fl
         loss, pred = self.model(batch.mel, spk_id, batch.f0, batch.rms, batch.units,
-                                batch.frame_len, drop_speaker=drop_speaker)
+                                fl, drop_speaker=drop_speaker)
         return loss, {"flow_loss": loss.detach()}  # tensor, not .item() — capture safety
 
     def sample(self, batch, ds_cfg_strength=0.0, spk_cfg_strength=0.0,

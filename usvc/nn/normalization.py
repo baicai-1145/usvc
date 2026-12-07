@@ -23,9 +23,15 @@ class MelNormalizer:
     def __init__(self, spec_min: float = -12.0, spec_max: float = 2.0):
         self.spec_min = spec_min
         self.spec_max = spec_max
+        # pre-folded constants: (x - min)/(max - min)*2 - 1 == x*scale + shift
+        self._scale = 2.0 / (spec_max - spec_min)
+        self._shift = -(spec_min * self._scale) - 1.0
 
     def norm(self, x: torch.Tensor) -> torch.Tensor:
-        return (x - self.spec_min) / (self.spec_max - self.spec_min) * 2 - 1
+        # Phase-4-R6: arithmetic on python floats forces on-the-fly CPU scalar
+        # tensor creation, which is an illegal host->device copy inside a captured
+        # CUDA graph. Constants are pre-folded to a single scale/shift pair.
+        return x * self._scale + self._shift
 
     def denorm(self, x: torch.Tensor) -> torch.Tensor:
-        return (x + 1) / 2 * (self.spec_max - self.spec_min) + self.spec_min
+        return (x - self._shift) / self._scale

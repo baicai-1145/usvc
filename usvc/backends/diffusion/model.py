@@ -110,7 +110,11 @@ class ConvNext(nn.Module):  # ConvNeXt denoiser；输入/输出 [B,M,T]（支持
         x = F.gelu(self.input_projection(spec))
         # diffusion_step 为 long；embedding 固定 f32 计算 → 显式 cast 到 x.dtype，
         # 让后续 Linear 保持 half/bf16 推理 dtype
-        ds = self.diffusion_embedding(diffusion_step.to(x.dtype)).unsqueeze(-1)
+        # Phase-4-R6: dtype cast on the timestep must not happen inside a captured
+        # graph (int64->bf16 on a CPU-resident tensor is an unpinned host->device
+        # copy). Cast the module's embedding input instead, which stays device-local.
+        ts = diffusion_step if diffusion_step.device == x.device else diffusion_step.to(x.device)
+        ds = self.diffusion_embedding(ts.to(x.dtype)).unsqueeze(-1)
         cond = self.conditioner_projection(cond)
         for l in self.residual_layers:
             if self.training and self.gradient_checkpointing:
@@ -341,7 +345,11 @@ class DiffusionModel(nn.Module):  # Unit2MelV2 提取：cond embeds + denoiser +
         if frame_len is not None:
             from ...train.objective import lens_to_mask
             # frame 掩码：padding mel=0 是响亮的非静音目标，会污染梯度
-            mask = lens_to_mask(frame_len, length=gt_spec.shape[1]).to(gt_spec.device)  # frame_len 可能在 CPU
+            # frame_len arrives on CPU from collation; move it BEFORE building the
+            # mask so nothing inside the graph does an unpinned CPU->CUDA copy
+            # (CUDA-graph capture rejects those — Phase-4-R6).
+            fl = frame_len if frame_len.device == gt_spec.device else frame_len.to(gt_spec.device, non_blocking=True)
+            mask = lens_to_mask(fl, length=gt_spec.shape[1])
         loss = self.objective.compute_loss(gt_spec, self._denoise_wrapper, cond,
                                            t_max=self.k_step, mask=mask)
         return loss, {"eps_loss": loss.detach()}  # tensor, not .item() — capture safety

@@ -44,14 +44,28 @@ class FlowStepGrapher:
                      for f in self._FIELDS)
 
     def _alloc_static(self, batch):
+        dev = None
+        for f in self._FIELDS:
+            t = getattr(batch, f, None)
+            if torch.is_tensor(t) and t.is_cuda:
+                dev = t.device
+                break
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
+                # graph-captured copies must never cross CPU<->CUDA unpinned; the
+                # batch tensors here are already device-resident (Lightning moved
+                # them), so allocate in-place. (diffusion's aug_shift arrives as a
+                # tiny CPU tensor via collation — moving it here, before capture,
+                # keeps the in-graph copy device-to-device.)
                 self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
 
     def _copy_inputs(self, batch):
         for f, t in self.static.items():
-            t.copy_(getattr(batch, f), non_blocking=True)
+            src = getattr(batch, f)
+            if src.device != t.device:
+                src = src.to(t.device, non_blocking=True)
+            t.copy_(src, non_blocking=True)
 
     def _batch_view(self, batch):
         import dataclasses
@@ -98,6 +112,13 @@ class FlowStepGrapher:
         except Exception as e:
             self.failed, self.graph = True, None
             print(f"[cuda_graph] flow capture failed ({type(e).__name__}: {str(e)[:300]}); falling back to eager")
+            import traceback, os
+            if os.environ.get("CG_TB"):
+                traceback.print_exc()
+            if os.environ.get("CG_DEEP"):
+                import gc
+                for o in gc.get_referrers(e)[:0]:
+                    pass
             return False
 
     def step(self, batch):
@@ -130,9 +151,20 @@ class GANStepGrapher:
                      for f in self._FIELDS)
 
     def _alloc_static(self, batch):
+        dev = None
+        for f in self._FIELDS:
+            t = getattr(batch, f, None)
+            if torch.is_tensor(t) and t.is_cuda:
+                dev = t.device
+                break
         for f in self._FIELDS:
             t = getattr(batch, f, None)
             if torch.is_tensor(t):
+                # graph-captured copies must never cross CPU<->CUDA unpinned; the
+                # batch tensors here are already device-resident (Lightning moved
+                # them), so allocate in-place. (diffusion's aug_shift arrives as a
+                # tiny CPU tensor via collation — moving it here, before capture,
+                # keeps the in-graph copy device-to-device.)
                 self.static[f] = torch.empty_like(t, device=t.device).copy_(t)
 
     def _copy_inputs(self, batch):

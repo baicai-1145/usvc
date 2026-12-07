@@ -35,12 +35,15 @@ class BaseSVCModule(LightningModule):
                 if grapher.try_capture(batch):
                     self._grapher = grapher
                     loss, sub = grapher.loss_tensors
+                    self._mark_graph_step()
                     return self._log_flow_step(batch, loss, sub)
                 self._graph_failed = True
                 self._defer_items = False
             elif grapher is not None and grapher.matches(batch):
                 loss, sub = grapher.step(batch)
+                self._mark_graph_step()
                 return self._log_flow_step(batch, loss, sub)
+            # direct raw-optimizer fallback (graph off this step)
             return self._eager_manual_step(batch)
         loss, sub = self.forward_loss(batch)
         self.log("train/loss", loss, prog_bar=True, batch_size=self._bs(batch))
@@ -58,6 +61,24 @@ class BaseSVCModule(LightningModule):
         for name, val in sub.items():
             self.log(f"train/{name}", val, batch_size=self._bs(batch))
         return loss.detach()
+
+    def _mark_graph_step(self):
+        """Advance Lightning's manual-mode step counter for an in-graph step.
+
+        In manual optimization Lightning increments `optim_step_progress` from
+        the LightningOptimizer's before/after-step hooks, which a raw
+        optimizer.step() inside a captured graph never triggers. Without this the
+        loop cannot see progress and `max_steps` is unreachable (R4 measured 377
+        steps for a 5-step budget). We drive the exact same progress object the
+        loop reads, so termination/scheduler accounting matches eager behavior.
+        """
+        try:
+            loop = self.trainer.fit_loop.epoch_loop
+            prog = loop.manual_optimization.optim_step_progress
+            prog.increment_ready()
+            prog.increment_completed()
+        except Exception:
+            pass
 
     def _eager_manual_step(self, batch):
         opt = self._graph_opt

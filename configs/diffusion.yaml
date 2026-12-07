@@ -49,7 +49,11 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 
 # ---- 模型架构 ----
 backend_opts:
-  cuda_graph_step: false             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
+  wavenet_cl: true                   # [可调] Phase-4-R6: WaveNet NHWC 直通（训练态现算-CL 权重）
+                                     #   消除 capture 内布局转换拷贝, 解锁 diffusion 全步 CUDA graph
+  cuda_graph_step: true              # [可调] Phase-4-R6: 全步训练 CUDA graph（bf16 绕开 GradScaler +
+                                     #   显式推进 Lightning manual step 计数, max_steps 精确; 实测 reflow_vae
+                                     #   稳态 107.7 -> 50.0 ms/step (2.15x), 收敛零 NaN
   denoiser: convnext               # [可调] convnext (Diffusion-SVC v2) | wavenet (v1/so-vits浅扩散)
 
   # --- ConvNext 去噪器参数 (denoiser=convnext 时生效) ---
