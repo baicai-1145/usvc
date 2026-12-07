@@ -48,7 +48,7 @@ docs/
 *.local.md
 # Local agent constraints (never published)
 AGENTS.md
-data
+/data
 # Frontend repo (independent git repo, not tracked here)
 webui/
 

@@ -1,0 +1,13 @@
+{
+ "mode": "baseline",
+ "dtype": "fp32",
+ "f0": "fcpe",
+ "clips": 1500,
+ "audio_h": 2.061877387251197,
+ "wall_s": 490.8962973749731,
+ "x_realtime": 15.12082823561084,
+ "s_per_audio_h": 238.08219655069507,
+ "disk_bytes": 4924458359,
+ "gb_per_audio_h": 2.2243123019088884,
+ "files_written": 7500
+}
