@@ -14,6 +14,7 @@ import mlx.nn as nn
 __all__ = [
     "PolyphaseConvTranspose1d",
     "FastDepthwiseConv1d",
+    "fused_add_dwconv1d",
     "fast_conv1d_with_vjp",
     "fused_resblock_pair_fp16",
     "fused_lrelu_conv1d_fp16",
@@ -596,6 +597,88 @@ class FastDepthwiseConv1d(nn.Conv1d):
                 output_dtypes=[x.dtype],
             )[0]
         return super().__call__(x)
+
+
+_SRC_ADD_DWCONV1D = """
+uint c = thread_position_in_grid.x;
+uint t_blk = thread_position_in_grid.y;
+uint b = thread_position_in_grid.z;
+if (c >= C) return;
+
+int T_len = (int)x_shape[1];
+int t0 = (int)(t_blk * 4);
+if (t0 >= T_len) return;
+
+constexpr int PAD = (K / 2) * D;
+device const T* x_b = x + (size_t)b * T_len * C + c;
+device const T* c_b = cond + (size_t)b * T_len * C + c;
+device T* out_b = out + (size_t)b * T_len * C + c;
+device const T* w_c = w + (size_t)c * K;
+float sv = (float)step[(size_t)b * C + c];
+float bv = (float)bias[c];
+
+float acc0 = bv, acc1 = bv, acc2 = bv, acc3 = bv;
+for (int k = 0; k < K; ++k) {
+    float wk = (float)w_c[k];
+    int base_t = t0 - PAD + k * D;
+    if (base_t >= 0 && base_t < T_len) {
+        size_t o = (size_t)base_t * C;
+        acc0 += ((float)x_b[o] + (float)c_b[o] + sv) * wk;
+    }
+    if (base_t + 1 >= 0 && base_t + 1 < T_len) {
+        size_t o = (size_t)(base_t + 1) * C;
+        acc1 += ((float)x_b[o] + (float)c_b[o] + sv) * wk;
+    }
+    if (base_t + 2 >= 0 && base_t + 2 < T_len) {
+        size_t o = (size_t)(base_t + 2) * C;
+        acc2 += ((float)x_b[o] + (float)c_b[o] + sv) * wk;
+    }
+    if (base_t + 3 >= 0 && base_t + 3 < T_len) {
+        size_t o = (size_t)(base_t + 3) * C;
+        acc3 += ((float)x_b[o] + (float)c_b[o] + sv) * wk;
+    }
+}
+out_b[(size_t)t0 * C] = (T)acc0;
+if (t0 + 1 < T_len) out_b[(size_t)(t0 + 1) * C] = (T)acc1;
+if (t0 + 2 < T_len) out_b[(size_t)(t0 + 2) * C] = (T)acc2;
+if (t0 + 3 < T_len) out_b[(size_t)(t0 + 3) * C] = (T)acc3;
+"""
+
+_K_ADD_DWCONV1D = None
+
+
+def fused_add_dwconv1d(
+    x: mx.array,
+    cond: mx.array,
+    step: mx.array,
+    w: mx.array,
+    bias: mx.array,
+    dilation: int,
+) -> mx.array:
+    """Fused dwconv1d(x + cond + step[:, None, :], w, bias, dilation=D) for ConvNeXtBlock."""
+    global _K_ADD_DWCONV1D
+    if _K_ADD_DWCONV1D is None:
+        _K_ADD_DWCONV1D = mx.fast.metal_kernel(
+            name="usvc_fused_add_dwconv1d",
+            input_names=["x", "cond", "step", "w", "bias"],
+            output_names=["out"],
+            source=_SRC_ADD_DWCONV1D,
+            compile_options={"math_mode": "fast"},
+        )
+    B, T, C = x.shape
+    K = int(w.shape[1])
+    gx = ((C + 63) // 64) * 64
+    gy = (T + 3) // 4
+    tg_y = min(4, gy) if gy > 0 else 1
+    step_2d = step.reshape(B, C)
+    return _K_ADD_DWCONV1D(
+        inputs=[x, cond, step_2d, w, bias],
+        template=[("T", x.dtype), ("C", C), ("K", K), ("D", int(dilation))],
+        grid=(gx, gy, B),
+        threadgroup=(64, tg_y, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[x.dtype],
+    )[0]
 
 
 # ---------------------------------------------------------------------------

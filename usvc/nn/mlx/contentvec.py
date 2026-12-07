@@ -113,8 +113,16 @@ class _Attention(nn.Module):
     def __call__(self, x, attn_mask=None):
         B, T, D = x.shape
         h, hd = self.h, self.head_dim
-        q, k, v = [i.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
-                   for i in (self.q_proj(x), self.k_proj(x), self.v_proj(x))]
+        if not self.training:
+            w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0)
+            b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
+            qkv = mx.addmm(b_qkv, x, w_qkv.T)
+            q, k, v = mx.split(qkv, 3, axis=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = q.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
+        k = k.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
+        v = v.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
         sdpa_mask = attn_mask[:, None, None, :] if attn_mask is not None else None
         out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale,
                                                    mask=sdpa_mask)

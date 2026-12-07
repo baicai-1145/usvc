@@ -145,6 +145,26 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 | `rvc` | 4.44x → 6.31x rt | 8.49x → **10.32x rt** (496.2 ms) | **2.32x** | `226.00 → 14.32` | False |
 | `sovits` | 3.21x → 3.55x rt | 5.28x → **5.55x rt** (1070.1 ms) | **1.73x** | `259.38 → 15.78` | False |
 
+---
+
+## Round 2 Stage 2: Diffusion `fused_add_dwconv1d` + RIFT-DiT / ContentVec QKV Fusion & ODE Precompute
+
+- **`fused_add_dwconv1d`** (`usvc/nn/mlx/_fast_conv.py`, `diffusion.py`): fused `dwconv1d(x + cond_proj + step_proj)` into a single Metal kernel + replaced k=1 `diffusion_step_projection` Conv1d with direct matmul + `mx.fast.layer_norm`.
+- **QKV GEMM fusion & ODE precompute** (`rift_dit.py`, `contentvec.py`): merged `q_proj`/`k_proj`/`v_proj` into a single `mx.addmm` + `mx.split` in eval mode; hoisted `cond_embed` and RoPE `cos/sin` out of the RIFT-DiT ODE loop; enabled `mx.fast.layer_norm`.
+
+### Inference Update (`bench_mlx_phase2.py --dtype fp16 --compile`, 5s audio)
+
+| Backend | v3 Start | Round 1 | Round 2 Stage 2 | Total Speedup vs Start | Quality Gate (rel L2) | NaN |
+| :--- | ---: | ---: | ---: | ---: | ---: | :---: |
+| Diffusion | 387.0 ms (12.9x rt) | 227.66 ms | **218.56 ms (22.88x rt)** | **1.77x** | 0.130% | False |
+| RIFT-DiT | 163.0 ms (30.7x rt) | 109.27 ms | **104.34 ms (47.92x rt)** | **1.56x** | 0.083% | False |
+| NSF-HiFiGAN | 207.0 ms (24.2x rt) | 123.27 ms | **123.04 ms (40.64x rt)** | **1.68x** | 0.686% (mel L2) | False |
+| SoVITS | 223.0 ms (22.4x rt) | 137.89 ms | **137.45 ms (36.38x rt)** | **1.62x** | 0.053% | False |
+| RVC | 396.0 ms (12.6x rt) | 249.08 ms | **248.87 ms (20.09x rt)** | **1.59x** | 0.042% | False |
+| DDSP6 | 110.0 ms (45.3x rt) | 70.92 ms | **71.27 ms (70.16x rt)** | **1.54x** | 0.046% | False |
+| ReflowVAE | 54.0 ms (92.0x rt) | 25.00 ms | **25.10 ms (199.19x rt)** | **2.15x** | 0.056% | False |
+
+
 
 
 
