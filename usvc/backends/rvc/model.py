@@ -17,7 +17,7 @@ from torch import nn
 from torch.nn import Conv1d, ConvTranspose1d
 from torch.nn.utils import remove_weight_norm, weight_norm
 
-from ...nn.cl_helper import conv2d_cl, convT2d_cl
+from ...nn.cl_helper import conv2d_cl, convT2d_cl, conv2d_cl_train, convT2d_cl_train
 from ..sovits.model import (
     DiscriminatorP,
     DiscriminatorS,
@@ -103,6 +103,9 @@ class ResBlock1(nn.Module):  # RVC hifigan resblock 1（dilation 组 + 1-dilatio
     def forward_cl(self, x, x_mask=None):
         return self._fwd(x, x_mask, conv2d_cl)
 
+    def forward_cl_train(self, x, x_mask=None):  # Phase-4-R5: 训练态 CL（权重现算+显式 CL）
+        return self._fwd(x, x_mask, conv2d_cl_train)
+
     def remove_weight_norm(self):
         for l in (*self.convs1, *self.convs2):
             remove_weight_norm(l)
@@ -126,6 +129,9 @@ class ResBlock2(nn.Module):  # RVC hifigan resblock 2（单 dilation 组）
 
     def forward_cl(self, x, x_mask=None):
         return self._fwd(x, x_mask, conv2d_cl)
+
+    def forward_cl_train(self, x, x_mask=None):  # Phase-4-R5
+        return self._fwd(x, x_mask, conv2d_cl_train)
 
     def remove_weight_norm(self):
         for l in self.convs:
@@ -195,6 +201,8 @@ class GeneratorNSF(nn.Module):
         return uncl(torch.tanh(cnv(F.leaky_relu(x), self.conv_post)))
 
     def forward(self, x, f0, g=None, n_res=None, noise_sg=None):
+        if getattr(self, "_use_cl_train", False) and torch.is_grad_enabled():
+            return self.forward_cl_train(x, f0, g, n_res, noise_sg)
         if getattr(self, "_use_cl", False):
             return self.forward_cl(x, f0, g, n_res, noise_sg)
         return self._synth(x, f0, g, n_res,
@@ -207,6 +215,14 @@ class GeneratorNSF(nn.Module):
                            conv2d_cl, convT2d_cl,
                            lambda t: t[:, :, None, :].to(memory_format=torch.channels_last),
                            lambda r, t: r.forward_cl(t), lambda t: t[:, :, 0, :], noise_sg)
+
+    def forward_cl_train(self, x, f0, g=None, n_res=None, noise_sg=None):
+        """Phase-4-R5 训练态 CL：权重现算并显式转 channels_last（不缓存），激活全程 NHWC，
+        消除 cudnn 内部 nchwToNhwc/nhwwToNchw 往返；无 channels_last 2-3x 激活膨胀。"""
+        return self._synth(x, f0, g, n_res,
+                           conv2d_cl_train, convT2d_cl_train,
+                           lambda t: t[:, :, None, :].to(memory_format=torch.channels_last),
+                           lambda r, t: r.forward_cl_train(t), lambda t: t[:, :, 0, :], noise_sg)
 
     def remove_weight_norm(self):
         for l in self.ups:
