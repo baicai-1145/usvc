@@ -82,6 +82,31 @@ def _worker(job):
     return r
 
 
+def _local_sgd_rank(rank_job):
+    """One Local-SGD rank: plain single-device Trainer + our own bucketed allreduce."""
+    import os
+
+    rank, world, backend, ds, steps, bs, frames, nw, threads, every = rank_job
+    import torch
+    import torch.distributed as dist
+    torch.set_num_threads(threads)
+    os.environ["MASTER_ADDR"] = "127.0.0.1"
+    os.environ["MASTER_PORT"] = "29700"
+    os.environ["LOCAL_RANK"] = os.environ["RANK"] = str(rank)
+    os.environ["WORLD_SIZE"] = str(world)
+    dist.init_process_group("gloo", rank=rank, world_size=world)
+    from bench_cpu_train import train_cpu
+    r = train_cpu(backend, ds, steps, bs, frames, "32-true", nw, warmup=2,
+                  local_sgd_every=every, served_batch_size=bs * world)
+    import json as _json
+    from pathlib import Path as _P
+    _P(".tmp").mkdir(exist_ok=True)
+    _json.dump(r, open(f".tmp/lsgd_{backend}_rank{rank}.json", "w"))
+    dist.barrier()
+    dist.destroy_process_group()
+    return r
+
+
 def _ddp_worker(rank_job):
     """One gloo DDP rank, launched by torch.multiprocessing.spawn (file_init_method)."""
     import os
@@ -115,7 +140,37 @@ def main():
     ap.add_argument("--out", default=None)
     ap.add_argument("--ddp", type=int, default=0,
                     help="use REAL gloo DDP with N ranks (single process, Lightning spawns)")
+    ap.add_argument("--local-sgd", type=int, default=0,
+                    help="N ranks with OUR OWN bucketed allreduce every --sync-every steps")
+    ap.add_argument("--sync-every", type=int, default=1, help="Local-SGD sync cadence")
     args = ap.parse_args()
+
+    if args.local_sgd and args.local_sgd > 1:
+        import torch.multiprocessing as mp
+        job = (0, args.local_sgd, args.backend, args.ds, args.steps, args.batch_size,
+               args.max_frames, 0, args.threads, args.sync_every)
+        t0 = time.perf_counter()
+        ctx = mp.get_context("spawn")
+        # spawn the ranks ourselves: Lightning must NOT be told devices>1 here, because
+        # we deliberately bypass its DDP strategy (that is the whole point).
+        procs = []
+        for rank in range(args.local_sgd):
+            j = (rank,) + job[1:]
+            p = ctx.Process(target=_local_sgd_rank, args=(j,))
+            p.start()
+            procs.append(p)
+        for p in procs:
+            p.join()
+        wall = time.perf_counter() - t0
+        out = {"backend": args.backend, "mode": "local_sgd", "world_size": args.local_sgd,
+               "sync_every": args.sync_every, "batch_size_per_rank": args.batch_size,
+               "effective_batch_size": args.batch_size * args.local_sgd,
+               "wall_s": round(wall, 1), "note": "per-rank metrics printed by ranks"}
+        print(json.dumps(out, indent=2))
+        if args.out:
+            Path(args.out).parent.mkdir(parents=True, exist_ok=True)
+            json.dump(out, open(args.out, "w"), indent=2)
+        return
 
     if args.ddp and args.ddp > 1:
         # Real data-parallel: one effective batch of batch_size*N, true gradient allreduce.

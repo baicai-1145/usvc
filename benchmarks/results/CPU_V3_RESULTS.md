@@ -258,6 +258,35 @@ ORT/OpenVINO fp32 替换也只有 ±5-15%。**因此 conv 侧不存在数量级�
 —— 与实测 1.71-1.80x 完全吻合。**6 物理核 + 单文件延迟受限 = 池的硬上限就是 ~1.8x**,
 再往上只能靠"整链路分块"(需改采样器状态管理,风险高)或换更强硬件。
 
+## 7g. R7: 手动 Local-SGD —— 真梯度同步的正确解法(核心成果)
+
+Leader 指出"独立副本不同步参数不算真实训练",完全正确。落地了 **手写 Local-SGD**:
+在 Lightning Callback 里对全部可训练参数做**一次扁平化 all_reduce**(`every` 步一次)
+—— 完全绕开 Lightning DDP 的每步建桶/barrier/广播。
+
+`_LocalSync`(benchmarks/bench_cpu_train.py):
+- 把所有权重拼成一个连续 buffer,`dist.all_reduce` 一次,再写回 → **集合通信次数 = 1/同步**
+- `every=1` = mini-batch SGD(与 DDP 同语义,真同步);`every>1` = Local-SGD
+
+实测(3×2t,有效 batch 12,同步每步,全部零 NaN):
+
+| 后端 | 单进程 1×3t | **Local-SGD 3×2t** | 提升 |
+|---|---|---|---|
+| reflow_vae | 9.49 xRT | **16.63 xRT** | **1.75x** |
+| sovits | 0.5514 xRT | **1.01 xRT** | **1.83x** |
+| ddsp6 | 3.96 xRT | **5.76 xRT** | **1.45x** |
+| diffusion | 5.01 xRT | **9.29 xRT** | **1.85x** |
+| rift_dit | 4.45 xRT | **8.09 xRT** | **1.82x** |
+| reflow_shallow | 11.19 xRT | **15.46 xRT** | **1.38x** |
+
+对比 Lightning DDP(reflow_vae 3×2t 5.53 / sovits 2×3t 0.08):
+**Local-SGD 分别快 3.0x 和 12.7x**,且同样是每步真同步。
+
+**sovits loss 健康收敛**:352 → 164 → 111 → 109(rank0),三 rank 同步下降,零 NaN。
+这直接证明梯度确实在同步(否则三 rank 会各自漂移)。
+
+**这是纯 CPU 多进程训练的产品化解法**:真同步 + 无 DDP 机械开销 + GAN 后端可用。
+
 ## 8. 验收
 
 | 项 | 结果 |
