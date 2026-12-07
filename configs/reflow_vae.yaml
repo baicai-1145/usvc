@@ -23,8 +23,10 @@ dataset_dir: data/my_dataset       # 预处理后的数据集目录
 exp_dir: experiments/reflow_vae
 
 # ---- 训练超参 ----
-batch_size: 48                     # 原项目默认 48
-max_frames: 172                    # 训练片段 (帧), 对应原项目 duration=2s @ 44.1k/512
+batch_size: 256                    # [可调] Phase-4-R12 吞吐甜点: bs256/f344 实测
+                                   #   27664 audio-hours/hour @ 8.34GB peak (原 bs48/f172 仅
+                                   #   10660, 即 2.6x)。再大 (bs256/f512) 会 OOM。
+max_frames: 344                    # 训练片段 (帧) ≈ 4s @ 44.1k/512
 num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
 max_steps: 500000
 val_interval: 2000

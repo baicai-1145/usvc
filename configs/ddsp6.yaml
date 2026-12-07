@@ -15,8 +15,9 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/ddsp6         # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 48                     # [可调] 原项目默认 48; A10G 24GB 安全
-max_frames: 128                    # [可调] 训练片段长度(帧), 原项目 duration=2s ≈ 128 帧
+batch_size: 64                    # [可调] Phase-4-R12: bs64/f256 = 747x realtime @6.71GB
+                                  #   (bs96 = 756x @9.57GB, 收益 1.2% 不值 3GB)
+max_frames: 256                    # [可调] 训练片段长度(帧) ≈3s @ 44.1k/512
 num_workers: 2                     # [可调] 8+ 会 SIGTERM, 2 稳定
 max_steps: 500000                  # [可调] 总训练步数
 val_interval: 2000                 # [可调] 验证间隔(步)

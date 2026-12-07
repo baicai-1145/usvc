@@ -20,6 +20,7 @@ codec contract guarantees (see usvc/features/pack_codec.py).
 from __future__ import annotations
 
 import json
+import mmap
 import os
 import sqlite3
 import struct
@@ -32,6 +33,18 @@ from ..features.pack_codec import decode_block, encode_tensor
 
 MAGIC = b"USVCPACK"
 SCHEMA = 1
+
+
+def _available_ram_bytes():
+    """Best-effort MemAvailable from /proc/meminfo (Linux); 0 when unknown."""
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                if line.startswith("MemAvailable:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 0
 
 
 def _idx_connect(path: Path, *, write=False) -> sqlite3.Connection:
@@ -123,6 +136,20 @@ class PackReader:
         if not (self.dir / "pack.idx").is_file():
             raise FileNotFoundError(f"no packed dataset at {self.dir}")
         self.bin_fd = os.open(str(self.dir / "pack.bin"), os.O_RDONLY)
+        # Phase-4-R12: when the pack fits comfortably in available RAM, memory-map it
+        # so reads come from the page cache instead of per-access pread syscalls.
+        # Measured motivation: DataLoader p50 ~24ms but p90 ~298ms / max ~356ms —
+        # the tail is cold random disk reads. Packs too large for RAM keep the
+        # streaming pread path unchanged (hundreds-of-hours datasets still work).
+        self._mmap = None
+        if os.environ.get("USVC_PACK_MMAP", "auto") != "0":
+            try:
+                bin_size = os.fstat(self.bin_fd).st_size
+                avail = _available_ram_bytes()
+                if avail and bin_size <= avail * float(os.environ.get("USVC_PACK_MMAP_FRAC", "0.60")):
+                    self._mmap = mmap.mmap(self.bin_fd, bin_size, access=mmap.ACCESS_READ)
+            except Exception:
+                self._mmap = None
         self.idx = sqlite3.connect(str(self.dir / "pack.idx"), check_same_thread=False)
         self.idx.execute("PRAGMA query_only=ON")
         self.meta = json.loads((self.dir / "pack.meta").read_text()) if (self.dir / "pack.meta").is_file() else {}
@@ -161,7 +188,7 @@ class PackReader:
         if row is None:
             raise KeyError(f"block not in pack: {key}")
         off, length, codec, shape_json, _nf = row
-        buf = os.pread(self.bin_fd, length, off)
+        buf = self._mmap[off:off + length] if self._mmap is not None else os.pread(self.bin_fd, length, off)
         val = decode_block(codec, buf, json.loads(shape_json))
         with self._lock:
             self._cache[key] = val
@@ -170,6 +197,31 @@ class PackReader:
                 old = self._order.pop(0)
                 self._cache.pop(old, None)
         return val
+
+    def prewarm(self, chunk_mb: int = 64, background: bool = True):
+        """Fault the mapped pack into the page cache.
+
+        Measured motivation: with the pack mmapped, DataLoader p50 is ~16ms but p90
+        hits ~226ms — the tail is page-cache misses turning into disk reads. Faulting
+        sequentially (instead of per-access random faults) turns those into one
+        linear read, so the tail collapses. Streaming (non-mmap) packs are untouched.
+        """
+        if self._mmap is None:
+            return 0
+        size = len(self._mmap)
+        chunk = max(1, chunk_mb) * 1024 * 1024
+
+        def _fault():
+            for off in range(0, size, chunk):
+                self._mmap[off:off + chunk]
+
+        if background:
+            t = threading.Thread(target=_fault, name="pack-prewarm", daemon=True)
+            t.start()
+            self._prewarm_thread = t
+        else:
+            _fault()
+        return size
 
     def read_many(self, feature, keys):
         """keys: list[(speaker, stem)] — sorted-by-offset batch pread; HDD-friendly
@@ -185,7 +237,7 @@ class PackReader:
             if row is None:
                 continue
             off, length, codec, shape_json, _nf = row
-            buf = os.pread(self.bin_fd, length, off)
+            buf = self._mmap[off:off + length] if self._mmap is not None else os.pread(self.bin_fd, length, off)
             out[(speaker, stem)] = decode_block(codec, buf, json.loads(shape_json))
         return out
 
