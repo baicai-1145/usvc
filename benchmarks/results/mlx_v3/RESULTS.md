@@ -249,6 +249,16 @@ Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microben
   - **`ReflowVAE` training (2T HDD, bf16+compile)**: `109.39x rt` → **`122.55x rt`** (`388.0 ms/step`, **1.58x** vs fp32 eager; fp32 eager `77.7x → 112.1x`)
   - **`ReflowShallow` training (2T HDD, bf16+compile)**: **`125.26x rt`** (`379.6 ms/step`, loss `1.24 → 0.34`)
 
+---
+
+## Round 5 Stage 2: ContentVec/RIFT-DiT QKV Weight Cache + `mx.fast.layer_norm` & Full GAN Step Breakdown
+
+- **Cached QKV merged weights + `mx.fast.layer_norm`** (`contentvec.py`, `rift_dit.py`): cached concatenated QKV matrices keyed by `id(weight)` (auto-invalidated on weight reload, zero eager concatenation overhead) and switched all 25 ContentVec LayerNorms to `mx.fast.layer_norm`. Verified `ContentVec (B=16, 5s) = 168.5x rt` (~3.2 TFLOPS compute-bound on M4) and `RIFT-DiT = 104.99 ms / 47.63x rt` (zero NaN).
+- **Full RVC GAN step breakdown** (`bf16`, `B=8, T=64`):
+  - `G_fwd`: `104.5 ms` | `Batched Mel L1 loss`: `1.7 ms` | `MPDv2 D_step (compiled)`: `579.1 ms` (`DiscriminatorS = 162.2 ms`, `8x DiscriminatorP = 53–63 ms` each).
+  - Isolated `DiscriminatorS` bottleneck: per-layer `dW` sums to only `28.7 ms`, while `dX` through `k=41, stride=4, groups=4/16/64/256` accounts for ~133 ms (key target for future custom grouped-conv1d VJP).
+
+
 
 
 
