@@ -36,31 +36,29 @@ class RVCSineGen(nn.Module):
 
     def __call__(self, f0, upp: int):
         """f0 [B, T_frames] → (sine_waves [B,L,dim], uv [B,L,1], noise [B,L,dim])。"""
-        f0 = f0[:, None, :].transpose(0, 2, 1)  # → [B, T, 1]
+        f0 = f0[:, :, None]  # → [B, T, 1]
         B, T, _ = f0.shape
-        f0_buf = mx.zeros((B, T, self.dim))
-        f0_buf[:, :, 0] = f0[:, :, 0]
-        for idx in range(self.harmonic_num):
-            f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+        harm = mx.arange(1, self.dim + 1, dtype=f0.dtype)[None, None, :]
+        f0_buf = f0 * harm
         rad_values = (f0_buf / self.sampling_rate) % 1.0
-        rand_ini = mx.random.uniform(shape=(B, self.dim))
-        rand_ini[:, 0] = 0.0
-        rad_values = rad_values.at[:, 0, :].add(rand_ini)
+        if self.dim > 1:
+            rand_ini = mx.concatenate([
+                mx.zeros((B, 1), dtype=rad_values.dtype),
+                mx.random.uniform(shape=(B, self.dim - 1)).astype(rad_values.dtype),
+            ], axis=1)
+            rad_values = rad_values.at[:, 0, :].add(rand_ini)
         tmp_over_one = mx.cumsum(rad_values, axis=1) * upp
         tmp_t = interpolate_linear(tmp_over_one.transpose(0, 2, 1), size=T * upp,
                                    align_corners=True).transpose(0, 2, 1)
-        rad_values = interpolate_nearest(
-            rad_values.transpose(0, 2, 1), scale_factor=float(upp)
-        ).transpose(0, 2, 1)
+        rad_values = mx.repeat(rad_values, upp, axis=1)
         tmp_over_one = tmp_t % 1.0
         # 相位卷绕检测(<0 处需 shift)
         tmp_diff = tmp_over_one[:, 1:, :] - tmp_over_one[:, :-1, :]
-        cumsum_shift = mx.zeros_like(rad_values)
-        cumsum_shift[:, 1:, :] = (tmp_diff < 0) * -1.0
+        cumsum_shift = mx.pad((tmp_diff < 0).astype(rad_values.dtype) * (-1.0),
+                              [(0, 0), (1, 0), (0, 0)])
         sine_waves = mx.sin(mx.cumsum(rad_values + cumsum_shift, axis=1) * 2 * math.pi)
         sine_waves = sine_waves * self.sine_amp
-        uv = self._f02uv(f0)
-        uv = interpolate_nearest(uv.transpose(0, 2, 1), scale_factor=float(upp)).transpose(0, 2, 1)
+        uv = mx.repeat(self._f02uv(f0), upp, axis=1)
         noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
         noise = noise_amp * mx.random.normal(shape=sine_waves.shape)
         sine_waves = sine_waves * uv + noise
@@ -219,6 +217,7 @@ class GeneratorNSF(nn.Module):
 
     def __call__(self, x, f0, g=None, n_res=None):
         """x [B,T,initial]; f0 [B,T_frames] Hz; g [B,gin] 或 [B,1,gin] → [B,T_out,1]。"""
+        w_dtype = self.conv_pre.weight.dtype
         har_source, _, _ = self.m_source(f0, self.upp)   # [B, L, 1] (NLC)
         if n_res is not None:
             n = int(n_res)
@@ -229,11 +228,15 @@ class GeneratorNSF(nn.Module):
             if n != x.shape[1]:
                 x = interpolate_linear(x.transpose(0, 2, 1), size=n,
                                        align_corners=True).transpose(0, 2, 1)
+        if har_source.dtype != w_dtype:
+            har_source = har_source.astype(w_dtype)
+        if x.dtype != w_dtype:
+            x = x.astype(w_dtype)
         x = self.conv_pre(x)
         if g is not None:
             if g.ndim == 2:
                 g = g[:, None, :]  # [B, 1, gin]
-            x = x + self.cond(g)
+            x = x + self.cond(g.astype(w_dtype) if g.dtype != w_dtype else g)
         for i, (ups, noise_conv) in enumerate(zip(self.ups, self.noise_convs)):
             if i < self.num_upsamples:
                 x = ups(nn.leaky_relu(x, self.lrelu_slope))

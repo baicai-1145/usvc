@@ -11,7 +11,12 @@ import math
 import mlx.core as mx
 import mlx.nn as nn
 
-__all__ = ["PolyphaseConvTranspose1d"]
+__all__ = [
+    "PolyphaseConvTranspose1d",
+    "fused_resblock_pair_fp16",
+    "fused_lrelu_conv1d_fp16",
+    "fused_lrelu_conv1d_add_fp16",
+]
 
 
 class PolyphaseConvTranspose1d(nn.Module):
@@ -96,3 +101,397 @@ class PolyphaseConvTranspose1d(nn.Module):
         if "bias" in self:
             y = y + self.bias
         return y
+
+
+# ---------------------------------------------------------------------------
+# Hand-written Metal SIMD-Matrix Fused ResBlock Kernels (Apple Silicon fp16)
+# ---------------------------------------------------------------------------
+
+_METAL_HEADER = """
+#include <metal_stdlib>
+#include <metal_simdgroup_matrix>
+using namespace metal;
+"""
+
+# 1) Full fused ResBlock1 pair for small channels C in {16, 32}:
+#    out = x + conv2(lrelu(conv1(lrelu(x)) + b1)) + b2
+#    Zero intermediate DRAM traffic; uses simdgroup_half8x8 + threadgroup SRAM tiling.
+_SRC_RESBLOCK_PAIR_SMALL = """
+constexpr uint BM = 64;
+constexpr uint PAD1 = (K / 2) * D;
+constexpr uint PAD2 = K / 2;
+constexpr uint T_H = BM + 2 * PAD2;
+constexpr uint SG_HM = (T_H <= 64) ? 2 : 3;
+constexpr uint T_H_AL = SG_HM * 32;
+constexpr uint T_X = T_H_AL + 2 * PAD1;
+constexpr uint N_TILES = C / 8;
+constexpr uint C4 = C / 4;
+constexpr uint W_V4 = C * C4;
+
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid / 32;
+uint tg_t = threadgroup_position_in_grid.x;
+uint b = threadgroup_position_in_grid.y;
+
+int T_len = (int)x_shape[1];
+int t_base = (int)(tg_t * BM);
+int t_h_base = t_base - (int)PAD2;
+
+device const half4* x_b4 = (device const half4*)(x + (size_t)b * T_len * C);
+device half4* out_b4 = (device half4*)(out + (size_t)b * T_len * C);
+device const half4* w1_4 = (device const half4*)w1;
+device const half4* w2_4 = (device const half4*)w2;
+device const half4* b1_4 = (device const half4*)b1;
+device const half4* b2_4 = (device const half4*)b2;
+
+threadgroup half sh_x[T_X * C];
+threadgroup half sh_h[T_H_AL * C];
+threadgroup half sh_w[C * C];
+
+threadgroup half4* sh_x4 = (threadgroup half4*)sh_x;
+threadgroup half4* sh_h4 = (threadgroup half4*)sh_h;
+threadgroup half4* sh_w4 = (threadgroup half4*)sh_w;
+
+uint x_v4 = T_X * C4;
+for (uint idx = tid; idx < x_v4; idx += 128) {
+    uint t_off = idx / C4;
+    uint c4 = idx % C4;
+    int t_src = t_h_base - (int)PAD1 + (int)t_off;
+    half4 v = half4(0.0h);
+    if (t_src >= 0 && t_src < T_len) {
+        v = x_b4[(size_t)t_src * C4 + c4];
+        v = select(v * half4(0.1h), v, v > half4(0.0h));
+    }
+    sh_x4[idx] = v;
+}
+
+simdgroup_half8x8 acc1[SG_HM][N_TILES];
+#pragma unroll
+for (uint m = 0; m < SG_HM; ++m)
+    #pragma unroll
+    for (uint n = 0; n < N_TILES; ++n)
+        acc1[m][n] = make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h));
+
+uint sg_h_off = sg * (SG_HM * 8);
+for (uint k = 0; k < K; ++k) {
+    for (uint idx = tid; idx < W_V4; idx += 128) {
+        uint co = idx / C4;
+        uint ci4 = idx % C4;
+        sh_w4[idx] = w1_4[(size_t)co * (K * C4) + k * C4 + ci4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint t_row = sg_h_off + k * D;
+    #pragma unroll
+    for (uint ki = 0; ki < N_TILES; ++ki) {
+        simdgroup_half8x8 a[SG_HM];
+        #pragma unroll
+        for (uint m = 0; m < SG_HM; ++m)
+            simdgroup_load(a[m], sh_x + (t_row + m * 8) * C + ki * 8, C);
+        #pragma unroll
+        for (uint n = 0; n < N_TILES; ++n) {
+            simdgroup_half8x8 bmat;
+            simdgroup_load(bmat, sh_w + (n * 8) * C + ki * 8, C, ulong2(0, 0), true);
+            #pragma unroll
+            for (uint m = 0; m < SG_HM; ++m)
+                simdgroup_multiply_accumulate(acc1[m][n], a[m], bmat, acc1[m][n]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#pragma unroll
+for (uint m = 0; m < SG_HM; ++m)
+    #pragma unroll
+    for (uint n = 0; n < N_TILES; ++n)
+        simdgroup_store(acc1[m][n], sh_h + (sg_h_off + m * 8) * C + n * 8, C);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint h_v4 = T_H * C4;
+for (uint idx = tid; idx < h_v4; idx += 128) {
+    uint t_off = idx / C4;
+    uint c4 = idx % C4;
+    int t_h = t_h_base + (int)t_off;
+    half4 v = half4(0.0h);
+    if (t_h >= 0 && t_h < T_len) {
+        v = sh_h4[idx] + b1_4[c4];
+        v = select(v * half4(0.1h), v, v > half4(0.0h));
+    }
+    sh_h4[idx] = v;
+}
+
+simdgroup_half8x8 acc2[2][N_TILES];
+#pragma unroll
+for (uint m = 0; m < 2; ++m)
+    #pragma unroll
+    for (uint n = 0; n < N_TILES; ++n)
+        acc2[m][n] = make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h));
+
+uint sg_o_off = sg * 16;
+for (uint k = 0; k < K; ++k) {
+    for (uint idx = tid; idx < W_V4; idx += 128) {
+        uint co = idx / C4;
+        uint ci4 = idx % C4;
+        sh_w4[idx] = w2_4[(size_t)co * (K * C4) + k * C4 + ci4];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint t_row = sg_o_off + k;
+    #pragma unroll
+    for (uint ki = 0; ki < N_TILES; ++ki) {
+        simdgroup_half8x8 a0, a1;
+        simdgroup_load(a0, sh_h + (t_row + 0) * C + ki * 8, C);
+        simdgroup_load(a1, sh_h + (t_row + 8) * C + ki * 8, C);
+        #pragma unroll
+        for (uint n = 0; n < N_TILES; ++n) {
+            simdgroup_half8x8 bmat;
+            simdgroup_load(bmat, sh_w + (n * 8) * C + ki * 8, C, ulong2(0, 0), true);
+            simdgroup_multiply_accumulate(acc2[0][n], a0, bmat, acc2[0][n]);
+            simdgroup_multiply_accumulate(acc2[1][n], a1, bmat, acc2[1][n]);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+#pragma unroll
+for (uint m = 0; m < 2; ++m)
+    #pragma unroll
+    for (uint n = 0; n < N_TILES; ++n)
+        simdgroup_store(acc2[m][n], sh_x + (sg_o_off + m * 8) * C + n * 8, C);
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+uint o_v4 = BM * C4;
+for (uint idx = tid; idx < o_v4; idx += 128) {
+    uint t_off = idx / C4;
+    uint c4 = idx % C4;
+    int t_dst = t_base + (int)t_off;
+    if (t_dst < T_len) {
+        out_b4[(size_t)t_dst * C4 + c4] = sh_x4[idx] + b2_4[c4] + x_b4[(size_t)t_dst * C4 + c4];
+    }
+}
+"""
+
+# 2) Fused LeakyReLU + dilated Conv1d + bias (+ optional residual) for C % 64 == 0:
+#    BM=64, BN=64, BK=32, 4 simdgroups (2x2 -> 32x32 each), zero inner-K barrier.
+_SRC_LRELU_CONV1D_LARGE_BODY = """
+constexpr uint BM = 64;
+constexpr uint BN = 64;
+constexpr uint BK = 32;
+constexpr uint PAD = (K / 2) * D;
+constexpr uint T_TILE = BM + 2 * PAD;
+constexpr uint C4 = C / 4;
+constexpr uint BK4 = BK / 4;
+constexpr uint BN4 = BN / 4;
+
+uint tid = thread_position_in_threadgroup.x;
+uint sg = tid / 32;
+uint sg_m = sg / 2;
+uint sg_n = sg % 2;
+
+uint tg_n = threadgroup_position_in_grid.x;
+uint tg_t = threadgroup_position_in_grid.y;
+uint b = threadgroup_position_in_grid.z;
+
+int T_len = (int)x_shape[1];
+int t_base = (int)(tg_t * BM);
+uint co_base = tg_n * BN;
+
+device const half4* x_b4 = (device const half4*)(x + (size_t)b * T_len * C);
+device half4* out_b4 = (device half4*)(out + (size_t)b * T_len * C);
+device const half4* bias4 = (device const half4*)bias;
+__RES_PTR_DECL__
+
+threadgroup half sh_x[T_TILE * BK];
+threadgroup half4* sh_x4 = (threadgroup half4*)sh_x;
+
+simdgroup_half8x8 acc[4][4];
+#pragma unroll
+for (uint m = 0; m < 4; ++m)
+    #pragma unroll
+    for (uint n = 0; n < 4; ++n)
+        acc[m][n] = make_filled_simdgroup_matrix<half, 8, 8>(half(0.0h));
+
+constexpr uint X_V4 = T_TILE * BK4;
+
+for (uint ci_base = 0; ci_base < C; ci_base += BK) {
+    uint ci4_base = ci_base / 4;
+    for (uint idx = tid; idx < X_V4; idx += 128) {
+        uint t_off = idx / BK4;
+        uint k4 = idx % BK4;
+        int t_src = t_base - (int)PAD + (int)t_off;
+        half4 v = half4(0.0h);
+        if (t_src >= 0 && t_src < T_len) {
+            v = x_b4[(size_t)t_src * C4 + ci4_base + k4];
+            v = select(v * half4(0.1h), v, v > half4(0.0h));
+        }
+        sh_x4[idx] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    uint n_off = co_base + sg_n * 32;
+    for (uint k = 0; k < K; ++k) {
+        uint t_row = sg_m * 32 + k * D;
+        #pragma unroll
+        for (uint ki = 0; ki < 4; ++ki) {
+            simdgroup_half8x8 a0, a1, a2, a3;
+            simdgroup_load(a0, sh_x + (t_row + 0) * BK + ki * 8, BK);
+            simdgroup_load(a1, sh_x + (t_row + 8) * BK + ki * 8, BK);
+            simdgroup_load(a2, sh_x + (t_row + 16) * BK + ki * 8, BK);
+            simdgroup_load(a3, sh_x + (t_row + 24) * BK + ki * 8, BK);
+            #pragma unroll
+            for (uint n = 0; n < 4; ++n) {
+                simdgroup_half8x8 bmat;
+                simdgroup_load(bmat, w + (size_t)(n_off + n * 8) * (K * C) + k * C + (ci_base + ki * 8), K * C, ulong2(0, 0), true);
+                simdgroup_multiply_accumulate(acc[0][n], a0, bmat, acc[0][n]);
+                simdgroup_multiply_accumulate(acc[1][n], a1, bmat, acc[1][n]);
+                simdgroup_multiply_accumulate(acc[2][n], a2, bmat, acc[2][n]);
+                simdgroup_multiply_accumulate(acc[3][n], a3, bmat, acc[3][n]);
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+for (uint p = 0; p < 2; ++p) {
+    if (sg_m == p) {
+        #pragma unroll
+        for (uint m = 0; m < 4; ++m)
+            #pragma unroll
+            for (uint n = 0; n < 4; ++n)
+                simdgroup_store(acc[m][n], sh_x + (m * 8) * BN + (sg_n * 32 + n * 8), BN);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    constexpr uint P_V4 = 32 * BN4;
+    for (uint idx = tid; idx < P_V4; idx += 128) {
+        uint t_off = p * 32 + (idx / BN4);
+        uint n4 = idx % BN4;
+        int t_dst = t_base + (int)t_off;
+        if (t_dst < T_len) {
+            size_t dst_idx = (size_t)t_dst * C4 + (co_base / 4) + n4;
+            half4 v = sh_x4[idx] + bias4[(co_base / 4) + n4];
+            __RES_ADD__
+            out_b4[dst_idx] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+"""
+
+_K_PAIR_SMALL = None
+_K_LARGE_NORES = None
+_K_LARGE_RES = None
+
+
+def _get_pair_small_kernel():
+    global _K_PAIR_SMALL
+    if _K_PAIR_SMALL is None:
+        _K_PAIR_SMALL = mx.fast.metal_kernel(
+            name="usvc_fused_resblock_pair_small_fp16",
+            input_names=["x", "w1", "b1", "w2", "b2"],
+            output_names=["out"],
+            header=_METAL_HEADER,
+            source=_SRC_RESBLOCK_PAIR_SMALL,
+            compile_options={"math_mode": "fast"},
+        )
+    return _K_PAIR_SMALL
+
+
+def _get_large_kernel(with_res: bool):
+    global _K_LARGE_NORES, _K_LARGE_RES
+    if with_res:
+        if _K_LARGE_RES is None:
+            src = (
+                _SRC_LRELU_CONV1D_LARGE_BODY
+                .replace("__RES_PTR_DECL__", "device const half4* res_b4 = (device const half4*)(res + (size_t)b * T_len * C);")
+                .replace("__RES_ADD__", "v = v + res_b4[dst_idx];")
+            )
+            _K_LARGE_RES = mx.fast.metal_kernel(
+                name="usvc_fused_lrelu_conv1d_add_large_fp16",
+                input_names=["x", "w", "bias", "res"],
+                output_names=["out"],
+                header=_METAL_HEADER,
+                source=src,
+                compile_options={"math_mode": "fast"},
+            )
+        return _K_LARGE_RES
+    else:
+        if _K_LARGE_NORES is None:
+            src = (
+                _SRC_LRELU_CONV1D_LARGE_BODY
+                .replace("__RES_PTR_DECL__", "")
+                .replace("__RES_ADD__", "")
+            )
+            _K_LARGE_NORES = mx.fast.metal_kernel(
+                name="usvc_fused_lrelu_conv1d_large_fp16",
+                input_names=["x", "w", "bias"],
+                output_names=["out"],
+                header=_METAL_HEADER,
+                source=src,
+                compile_options={"math_mode": "fast"},
+            )
+        return _K_LARGE_NORES
+
+
+def fused_resblock_pair_fp16(
+    x: mx.array,
+    w1: mx.array,
+    b1: mx.array,
+    w2: mx.array,
+    b2: mx.array,
+    dilation: int,
+) -> mx.array:
+    """Fused out = x + conv2(lrelu(conv1(lrelu(x)))) for fp16, C in {16, 32}."""
+    B, T, C = x.shape
+    K = int(w1.shape[1])
+    grid_t = (T + 63) // 64
+    return _get_pair_small_kernel()(
+        inputs=[x, w1, b1, w2, b2],
+        template=[("C", C), ("K", K), ("D", dilation)],
+        grid=(grid_t * 128, B, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
+def fused_lrelu_conv1d_fp16(
+    x: mx.array,
+    w: mx.array,
+    bias: mx.array,
+    dilation: int,
+) -> mx.array:
+    """Fused out = conv1d(lrelu(x)) + bias for fp16, C % 64 == 0."""
+    B, T, C = x.shape
+    K = int(w.shape[1])
+    grid_n = C // 64
+    grid_t = (T + 63) // 64
+    return _get_large_kernel(with_res=False)(
+        inputs=[x, w, bias],
+        template=[("C", C), ("K", K), ("D", dilation)],
+        grid=(grid_n * 128, grid_t, B),
+        threadgroup=(128, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.float16],
+    )[0]
+
+
+def fused_lrelu_conv1d_add_fp16(
+    x: mx.array,
+    w: mx.array,
+    bias: mx.array,
+    res: mx.array,
+    dilation: int,
+) -> mx.array:
+    """Fused out = conv1d(lrelu(x)) + bias + res for fp16, C % 64 == 0."""
+    B, T, C = x.shape
+    K = int(w.shape[1])
+    grid_n = C // 64
+    grid_t = (T + 63) // 64
+    return _get_large_kernel(with_res=True)(
+        inputs=[x, w, bias, res],
+        template=[("C", C), ("K", K), ("D", dilation)],
+        grid=(grid_n * 128, grid_t, B),
+        threadgroup=(128, 1, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.float16],
+    )[0]

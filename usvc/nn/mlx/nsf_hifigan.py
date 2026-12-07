@@ -15,7 +15,12 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
-from ._fast_conv import PolyphaseConvTranspose1d
+from ._fast_conv import (
+    PolyphaseConvTranspose1d,
+    fused_lrelu_conv1d_add_fp16,
+    fused_lrelu_conv1d_fp16,
+    fused_resblock_pair_fp16,
+)
 from ._ops import interpolate_linear, interpolate_nearest
 
 __all__ = ["NSFHiFiGAN", "AttrDict"]
@@ -48,16 +53,15 @@ def fastsinegen(f0, source_sr: float, upp: int):
     保证帧间相位连续;rad += shift(rad_acc)。返回 [B, T*upp, 1]。
     """
     B, T = f0.shape
-    n = mx.arange(1, upp + 1)  # [upp]
-    s0 = (f0 / source_sr)[:, :, None]  # [B, T, 1]
-    ds0 = mx.zeros((B, T, 1))
-    ds0[:, 1:, 0] = f0[:, 1:] / source_sr - f0[:, :-1] / source_sr
+    n = mx.arange(1, upp + 1, dtype=f0.dtype)  # [upp]
+    f0_norm = f0 / source_sr
+    s0 = f0_norm[:, :, None]  # [B, T, 1]
+    ds0 = mx.pad(f0_norm[:, 1:] - f0_norm[:, :-1], [(0, 0), (1, 0)])[:, :, None]
     rad = s0 * n + 0.5 * ds0 * n * (n - 1) / upp  # [B, T, upp]
-    rad_last = rad[:, :, -1:]
+    rad_last = rad[:, :, -1]
     rad2 = (rad_last + 0.5) % 1.0 - 0.5  # fmod 卷绕
-    rad_acc = mx.cumsum(rad2[:, :, 0], axis=1) % 1.0  # 帧间相位连续
-    rad_acc_shifted = mx.zeros((B, T))
-    rad_acc_shifted[:, 1:] = rad_acc[:, :-1]
+    rad_acc = mx.cumsum(rad2, axis=1) % 1.0  # 帧间相位连续
+    rad_acc_shifted = mx.pad(rad_acc[:, :-1], [(0, 0), (1, 0)])
     rad = (rad + rad_acc_shifted[:, :, None]).reshape(B, T * upp, 1)
     return mx.sin(2 * math.pi * rad)
 
@@ -82,31 +86,29 @@ class SineGen(nn.Module):
 
     def __call__(self, f0, upp: int):
         """f0 [B, T] → (sine [B, L, dim], uv [B, L, 1], noise [B, L, dim])。"""
-        f0 = f0[:, None, :].transpose(0, 2, 1)  # [B, T, 1]
+        f0 = f0[:, :, None]  # [B, T, 1]
         B, T, _ = f0.shape
-        f0_buf = mx.zeros((B, T, self.dim))
-        f0_buf[:, :, 0] = f0[:, :, 0]
-        for idx in range(self.harmonic_num):
-            f0_buf[:, :, idx + 1] = f0_buf[:, :, 0] * (idx + 2)
+        harm = mx.arange(1, self.dim + 1, dtype=f0.dtype)[None, None, :]
+        f0_buf = f0 * harm
         rad_values = (f0_buf / self.sampling_rate) % 1.0
         rand_ini = mx.random.uniform(shape=(B, self.dim))
-        rand_ini[:, 0] = 0.0  # 首谐波相位 0,其余随机
+        if self.dim > 1:
+            rand_ini = mx.concatenate([mx.zeros((B, 1), dtype=rand_ini.dtype), rand_ini[:, 1:]], axis=1)
+        else:
+            rand_ini = mx.zeros((B, 1), dtype=rand_ini.dtype)
         rad_values = rad_values + rand_ini[:, None, :]
         tmp_over_one = mx.cumsum(rad_values, axis=1) * upp
-        tmp_t = tmp_over_one.transpose(0, 2, 1)
-        tmp_t = interpolate_linear(tmp_t, size=T * upp, align_corners=True)
-        tmp_over_one = tmp_t.transpose(0, 2, 1)
-        rad_values = interpolate_nearest(
-            rad_values.transpose(0, 2, 1), scale_factor=float(upp)
+        tmp_over_one = interpolate_linear(
+            tmp_over_one.transpose(0, 2, 1), size=T * upp, align_corners=True
         ).transpose(0, 2, 1)
+        rad_values = mx.repeat(rad_values, upp, axis=1)
         tmp_over_one = tmp_over_one % 1.0
         tmp_diff = tmp_over_one[:, 1:, :] - tmp_over_one[:, :-1, :]
-        cumsum_shift = mx.zeros_like(rad_values)
-        cumsum_shift[:, 1:, :] = (tmp_diff < 0) * -1.0  # 卷绕点相位 shift
+        cumsum_shift = mx.pad((tmp_diff < 0).astype(rad_values.dtype) * (-1.0),
+                              [(0, 0), (1, 0), (0, 0)])  # 卷绕点相位 shift
         sine_waves = mx.sin(mx.cumsum(rad_values + cumsum_shift, axis=1)
                             * 2 * math.pi) * self.sine_amp
-        uv = interpolate_nearest(self._f02uv(f0).transpose(0, 2, 1),
-                                 scale_factor=float(upp)).transpose(0, 2, 1)
+        uv = mx.repeat(self._f02uv(f0), upp, axis=1)
         noise_amp = uv * self.noise_std + (1 - uv) * self.sine_amp / 3
         noise = noise_amp * mx.random.normal(shape=sine_waves.shape)
         sine_waves = sine_waves * uv + noise
@@ -137,6 +139,9 @@ class SourceModuleHnNSF(nn.Module):
 class ResBlock1(nn.Module):
     def __init__(self, channels: int, kernel_size: int = 3, dilation=(1, 3, 5)):
         super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.dilation = tuple(dilation)
         self.convs1 = [
             nn.Conv1d(channels, channels, kernel_size, stride=1,
                       dilation=dilation[i], padding=get_padding(kernel_size, dilation[i]))
@@ -149,6 +154,22 @@ class ResBlock1(nn.Module):
         ]
 
     def __call__(self, x):
+        if (
+            not self.training
+            and x.dtype == mx.float16
+            and (self.kernel_size % 2 == 1)
+            and self.convs1[0].weight.dtype == mx.float16
+        ):
+            C = self.channels
+            if C in (16, 32):
+                for c1, c2, d in zip(self.convs1, self.convs2, self.dilation):
+                    x = fused_resblock_pair_fp16(x, c1.weight, c1.bias, c2.weight, c2.bias, d)
+                return x
+            if C >= 64 and (C % 64 == 0):
+                for c1, c2, d in zip(self.convs1, self.convs2, self.dilation):
+                    h = fused_lrelu_conv1d_fp16(x, c1.weight, c1.bias, d)
+                    x = fused_lrelu_conv1d_add_fp16(h, c2.weight, c2.bias, x, 1)
+                return x
         for c1, c2 in zip(self.convs1, self.convs2):
             xt = nn.leaky_relu(x, LRELU_SLOPE)
             xt = c2(nn.leaky_relu(c1(xt), LRELU_SLOPE))
@@ -159,6 +180,9 @@ class ResBlock1(nn.Module):
 class ResBlock2(nn.Module):
     def __init__(self, channels: int, kernel_size: int = 3, dilation=(1, 3)):
         super().__init__()
+        self.channels = channels
+        self.kernel_size = kernel_size
+        self.dilation = tuple(dilation)
         self.convs = [
             nn.Conv1d(channels, channels, kernel_size, stride=1,
                       dilation=dilation[i], padding=get_padding(kernel_size, dilation[i]))
@@ -166,6 +190,17 @@ class ResBlock2(nn.Module):
         ]
 
     def __call__(self, x):
+        if (
+            not self.training
+            and x.dtype == mx.float16
+            and (self.kernel_size % 2 == 1)
+            and self.channels >= 64
+            and (self.channels % 64 == 0)
+            and self.convs[0].weight.dtype == mx.float16
+        ):
+            for c, d in zip(self.convs, self.dilation):
+                x = fused_lrelu_conv1d_add_fp16(x, c.weight, c.bias, x, d)
+            return x
         for c in self.convs:
             xt = nn.leaky_relu(x, LRELU_SLOPE)
             xt = c(xt)
@@ -225,14 +260,19 @@ class Generator(nn.Module):
 
     def __call__(self, x, f0=None, g=None):
         """x [B, T, inter](mel/latent);f0 [B, T_frames];g [B, T, gin]→ wav [B, 1, L]。"""
+        w_dtype = self.conv_pre.weight.dtype
         if self.mini_nsf:
             har_source = fastsinegen(f0, self.source_sr, self.upp)  # [B, L, 1]
         else:
             har_source, _, _ = self.m_source(f0, self.upp)
+        if har_source.dtype != w_dtype:
+            har_source = har_source.astype(w_dtype)
+        if x.dtype != w_dtype:
+            x = x.astype(w_dtype)
 
         x = self.conv_pre(x)
         if g is not None and self.cond is not None:
-            x = x + self.cond(g)
+            x = x + self.cond(g.astype(w_dtype) if g.dtype != w_dtype else g)
 
         for i in range(self.num_upsamples):
             x = nn.leaky_relu(x, LRELU_SLOPE)
