@@ -221,6 +221,23 @@ Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microben
 | `rift_dit` | **273.1 ms (18.31x rt)** | **820.5 ms (18.28x rt)** | False |
 | `diffusion` | **386.6 ms (12.93x rt)** | **1071.6 ms (14.00x rt)** | False (mel) |
 
+---
+
+## Round 4 Stage 2: Metal `FastDepthwiseConv1d` Custom VJP + Batched `MelExtractor` Training Acceleration
+
+- **`FastDepthwiseConv1d` Metal Custom VJP** (`usvc/nn/mlx/_fast_conv.py`): added `@mx.custom_function` backward (`dX` reuses coalesced forward Metal kernel with flipped weights; `dW` uses a dedicated 32x8 coalesced Metal reduction kernel with fp32 accumulation; op-level backward speedup **1.41x–3.94x**, fp32 `err_x ~ 1e-7`). Training no longer falls back to slow native MLX grouped `nn.Conv1d`.
+- **`MelExtractor.extract_batched`** (`usvc/nn/mlx/mel.py`, `ddsp6.py`): vectorized 2D `[B, L] -> [B, T, n_mels]` batched STFT + matmul, eliminating the 16x per-sample Python loop in `DDSP6Model._ddsp_mel`.
+
+### Training Throughput Update (real 2T HDD `MlxPackDataLoader`, zero NaN)
+
+| Backend | R1 fp32 eager | R1 bf16+compile | **R4 bf16+compile** | Speedup vs R1 fp32 | Loss (`start → end`) | NaN |
+| :--- | ---: | ---: | ---: | ---: | :--- | :---: |
+| `rift_dit` | 68.80x rt | 103.91x rt | **118.28x rt** (201.0 ms, B=16) | **1.72x** | `35.00 → 4.19` | False |
+| `diffusion` | 58.96x rt | 102.43x rt | **114.03x rt** (417.1 ms, B=32) | **1.93x** | `1.01 → 0.73` | False |
+| `reflow_vae` | 77.66x rt | 116.26x rt | **109.39x rt** (fp32 eager `77.7x → 97.0x`) | **1.41x** | `1.43 → 0.83` | False |
+| `ddsp6` | 37.04x rt | 49.94x rt | **49.02x rt** (fp32 eager `37.0x → 39.2x`) | **1.32x** | `10.59 → 2.36` | False |
+
+
 
 
 
