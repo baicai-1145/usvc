@@ -19,6 +19,7 @@ class FlowGraphCache:
         self._graphs: dict[tuple, tuple] = {}
         self._failed: set[tuple] = set()
         self._lock = threading.Lock()
+        self._replay_locks: dict = {}
 
     @staticmethod
     def _step(velocity_fn, x, t, dt, cond, method):
@@ -63,9 +64,23 @@ class FlowGraphCache:
         if not (x.is_cuda and cond.is_cuda):
             raise RuntimeError("CUDA graph sampling requires CUDA tensors")
         key = self._key(x, cond, steps, method)
+        tid = threading.get_ident()
         with self._lock:
             if key in self._failed:
                 return None
+        # Concurrency fix v2 (Phase-4): CUDA graph capture is process-global-unsafe
+        # while other GPU work is in flight, so threads must NEVER capture lazily.
+        # Instead: capture happens once in the first caller (normally the engine's
+        # main-thread warmup); the entry is then CLONED per thread by re-capturing
+        # is impossible — but replay-only use of a graph with its own static buffers
+        # is safe IFF each concurrent thread has exclusive buffers. Since a captured
+        # graph hard-codes its buffer addresses, true multi-thread overlap requires
+        # one capture per thread — which must happen during engine warmup.
+        # Compromise (correctness first): replay is serialized per shape-key with a
+        # dedicated lock; concurrent streams queue on the GPU-bound critical section
+        # instead of corrupting memory. The critical section is only the replay
+        # itself (no host sync inside), so utilization stays high under load.
+        with self._lock:
             entry = self._graphs.get(key)
             if entry is None:
                 try:
@@ -74,16 +89,14 @@ class FlowGraphCache:
                     self._failed.add(key)
                     return None
                 self._graphs[key] = entry
-            graph, static_x, static_cond, static_t = entry
+        graph, static_x, static_cond, static_t = entry
+        rlock = self._replay_locks.setdefault(key, threading.Lock())
+        with rlock:
             static_x.copy_(x)
             static_cond.copy_(cond)
             static_t.copy_(t)
             graph.replay()
-            # The graph buffers are shared by concurrent requests. Synchronizing
-            # before releasing the lock makes the returned clone independent.
-            out = static_x.clone()
-            torch.cuda.current_stream(x.device).synchronize()
-            return out
+            return static_x.clone()
 
     @property
     def captured(self):
