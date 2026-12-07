@@ -1,0 +1,41 @@
+# Apple Silicon M4 MLX v3 Deep Optimization Results (`opt/mlx-v3`)
+
+Hardware: Apple Silicon M4 (MLX GPU)  
+Data / Pretrained / Tmp: `/Volumes/2T/usvc_work/` (zero writes to `/`)  
+Precision Policy: fp16 / bf16 only (no INT8 / 4-bit weight quantization; zero calibration for user fine-tuned weights).
+
+---
+
+## Stage 1: Polyphase ConvTranspose1d (`usvc/nn/mlx/_fast_conv.py`)
+
+Algebraically exact reformulation of `ConvTranspose1d(K=2*S, stride=S, padding=S//2)` into `Conv1d(k=3, stride=1, padding=1, out_channels=S*Cout) + reshape(B, T*S, Cout)` with identical weight/bias parameter layout `(Cout, K, Cin)` and full autograd support. Enabled in `NSFHiFiGAN`, `SoVITS`, and `RVC`.
+
+### Operator Microbenchmark (5s audio shapes, MLX M4 GPU)
+
+| Layer | Shape `(T, Cin→Cout, K, S, P)` | fp32 ref | fp32 poly | fp32 speedup | fp16 ref | fp16 poly | fp16 speedup | fp16 max_diff |
+| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `ups0_hifi` | `(430, 512→256, 16, 8, 4)` | 10.58 ms | 1.97 ms | **5.37x** | 7.40 ms | 1.59 ms | **4.66x** | 4.88e-4 |
+| `ups1_hifi` | `(3440, 256→128, 16, 8, 4)` | 20.78 ms | 2.91 ms | **7.14x** | 18.12 ms | 2.51 ms | **7.21x** | 4.88e-4 |
+| `ups2_hifi` | `(27520, 128→64, 4, 2, 1)` | 4.30 ms | 1.73 ms | **2.48x** | 3.79 ms | 1.41 ms | **2.68x** | 9.77e-4 |
+| `ups3_hifi` | `(55040, 64→32, 4, 2, 1)` | 3.89 ms | 1.24 ms | **3.14x** | 3.18 ms | 0.92 ms | **3.44x** | 9.77e-4 |
+| `ups4_hifi` | `(110080, 32→16, 4, 2, 1)` | 3.83 ms | 0.86 ms | **4.43x** | 3.17 ms | 0.68 ms | **4.67x** | 9.77e-4 |
+| `ups0_rvc` | `(500, 512→256, 20, 10, 5)` | 15.80 ms | 2.77 ms | **5.71x** | 13.33 ms | 2.16 ms | **6.18x** | 4.88e-4 |
+
+Autograd check (fp32): `dw=4.07e-10`, `db=2.91e-10`, `dx=6.55e-11`.
+
+### End-to-End Inference (`bench_mlx_phase2.py --dtype fp16 --compile`, 5s audio)
+
+| Component / Backend | Baseline (v2/v3 start) | Stage 1 (Polyphase) | Speedup vs start | NaN |
+| :--- | ---: | ---: | ---: | :---: |
+| NSF-HiFiGAN Vocoder | 207.0 ms (24.2x rt) | **173.64 ms (28.80x rt)** | **1.19x** | False |
+| SoVITS | 223.0 ms (22.4x rt) | **190.66 ms (26.22x rt)** | **1.17x** | False |
+| RVC | 396.0 ms (12.6x rt) | **319.61 ms (15.64x rt)** | **1.24x** | False |
+| DDSP6 | 110.0 ms (45.3x rt) | 110.21 ms (45.37x rt) | 1.00x | False |
+| Diffusion | 387.0 ms (12.9x rt) | 387.34 ms (12.91x rt) | 1.00x | False |
+| ReflowVAE | 54.0 ms (92.0x rt) | 54.80 ms (91.24x rt) | 0.99x | False |
+| RIFT-DiT | 163.0 ms (30.7x rt) | 162.46 ms (30.78x rt) | 1.00x | False |
+
+### Quality Gate (NSF-HiFiGAN fp16 vs fp32 on real M4Singer `2001_0.flac`)
+- `mel_l2 = 0.0879%` (<= 5.0% PASS)
+- `f0_dev = 0.0009%` (<= 3.0% PASS)
+- `nan = False` (PASS)
