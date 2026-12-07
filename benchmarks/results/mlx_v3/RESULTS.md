@@ -201,6 +201,27 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
   - Stage audio: **`59.10 s` → `125.61x rt`**
   - Quality gate (`verify`, 30 clips): `units_cosine_min = 0.9980`, `units_cosine_mean = 0.9997`, `f0_rmse = 5.94 Hz`, `f0_uv_mismatch = 0.19%` (ALL PASS)
 
+---
+
+## Round 4 Stage 1: End-to-End `MlxInferenceEngine.convert()` Single-Graph Fusion
+
+Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microbenchmarks and real end-to-end `convert()`:
+- **Single-graph `mx.compile` fusion (`backend.sample + vocoder.infer`)**: for audio <= 8s, fuses acoustic model sampling and NSF-HiFiGAN vocoder into a single compiled MLX graph with zero intermediate CPU↔GPU `np.array(mel)` copy; for > 8s audio, slices `mel` directly on GPU into compiled vocoder.
+- **Eliminated 1s `DDSP6` fragmentation & RVC 8s over-padding**: `DDSP6` now runs in 8s fused chunks instead of 1s eager loops; `RVC` runs at exact frame length `T <= tile` instead of zero-padding 5s clips to 8s (saves 37.5% wasted compute).
+- **Removed per-call `mx.clear_cache()` thrashing & compiled `fcpe.model`** inside `MlxFeatureExtractor`.
+
+### Real End-to-End `MlxInferenceEngine.convert()` (disk wav → ContentVec + FCPE → Backend → Vocoder → float32 wav, fp16 + compile)
+
+| Backend | 5s real audio (ms / x_rt) | 15s real audio (ms / x_rt) | NaN |
+| :--- | ---: | ---: | :---: |
+| `sovits` | **184.6 ms (27.09x rt)** | **545.7 ms (27.49x rt)** | False |
+| `reflow_vae` | **194.3 ms (25.73x rt)** | **565.1 ms (26.55x rt)** | False |
+| `ddsp6` | **239.1 ms (20.91x rt)** | **693.0 ms (21.65x rt)** | False |
+| `rvc` (48kHz) | **263.3 ms (18.99x rt)** | **778.9 ms (19.26x rt)** | False |
+| `rift_dit` | **273.1 ms (18.31x rt)** | **820.5 ms (18.28x rt)** | False |
+| `diffusion` | **386.6 ms (12.93x rt)** | **1071.6 ms (14.00x rt)** | False (mel) |
+
+
 
 
 

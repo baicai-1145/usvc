@@ -84,14 +84,12 @@ class MlxInferenceEngine:
                 pass
 
     def _compile_models(self):
-        """编译 model.infer / model.sample / vocoder.infer (真正生效的方法级 mx.compile)。"""
+        """编译 model.infer / model.sample / vocoder.infer 及 mel-domain backend+vocoder 单图融合。"""
         m = getattr(self, "model", None)
         if m is not None:
-            # wav-domain: 编译 infer()（而非无效的实例 __call__ 赋值）
             if self.backend_name == "sovits" and hasattr(m, "infer"):
                 _raw_infer = m.infer
-                _compiled = mx.compile(lambda c, f0, uv, g: _raw_infer(c, f0, uv, g))
-                m.infer = _compiled
+                m.infer = mx.compile(lambda c, f0, uv, g: _raw_infer(c, f0, uv, g))
             elif self.backend_name == "rvc" and hasattr(m, "infer"):
                 _raw_infer = m.infer
                 _rvc_cache: dict = {}
@@ -103,14 +101,16 @@ class MlxInferenceEngine:
                         _rvc_cache[key] = fn
                     return fn(u, f, p, ln)
                 m.infer = _rvc_infer
-        # vocoder
         v = getattr(self, "vocoder", None)
         if v is not None and hasattr(v, "infer"):
             try:
+                v._raw_infer = v.infer
                 v._compiled_infer = mx.compile(v.infer)
                 v.infer = v._compiled_infer
             except Exception:
                 pass
+        self._mel_sample_cache: dict = {}
+        self._mel_fused_cache: dict = {}
 
     def _build_pipeline(self):
         """backend 模型分发; 特征提取由 _extract_feats_numpy 按需调用 (torch 管线, backend 无关)。"""
@@ -260,6 +260,12 @@ class MlxInferenceEngine:
                         self._mlx_feats.cvec.encode = mx.compile(self._mlx_feats.cvec.encode)
                     except Exception:
                         pass
+                    if getattr(self._mlx_feats, "fcpe", None) is not None:
+                        try:
+                            _fcpe = self._mlx_feats.fcpe
+                            _fcpe.model = mx.compile(_fcpe.model)
+                        except Exception:
+                            pass
             feats = self._mlx_feats.extract(input_wav, f0_method=f0_method)
             units = np.array(feats["units"], dtype=np.float32)
             f0 = np.asarray(feats["f0"], dtype=np.float32)
@@ -299,19 +305,22 @@ class MlxInferenceEngine:
             data = _t.load(cluster_path, map_location="cpu", weights_only=False)
             centers = data.get("cluster_centers_", data) if isinstance(data, dict) else data
             units_np = apply_cluster(np.asarray(centers), units_np, ratio=cluster_ratio)
-        # 释放特征器
+        # 释放特征器(仅在显式请求时清空缓存, 避免反复销毁 Metal buffer 池)
         import os
-        mx.clear_cache()
         if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats; self._mlx_feats = None
+            mx.clear_cache()
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
         uv_np = (f0_np > 0).astype(np.float32)
-        c = mx.array(units_np)[None]; f0 = mx.array(f0_np)[None]
+        c = mx.array(units_np)[None]
+        if self._mx_dtype is not None:
+            c = c.astype(self._mx_dtype)
+        f0 = mx.array(f0_np)[None]
         uv = mx.array(uv_np)[None]; g = mx.array([spk])
         ret = self.model.infer(c, f0, uv, g)
         o = ret[0] if isinstance(ret, (tuple, list)) else ret
-        wav = np.array(o).reshape(-1).astype(np.float32)
+        wav = np.array(o.astype(mx.float32)).reshape(-1)
         # 浅扩散增强
         if kwargs.get("shallow_diffusion") and kwargs.get("enhancer_ckpt"):
             if not hasattr(self, "enhancer_model"):
@@ -321,82 +330,107 @@ class MlxInferenceEngine:
         return wav
 
     def _convert_mel_domain(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
-        """mel-domain: ddsp6 分块 sample+vocoder; diffusion/reflow_vae 全 mel sample + vocoder 0.5s 分块。"""
-        import mlx.core as mx
-        if self.backend_name == "ddsp6":
-            return self._convert_mel_domain_chunked(input_wav, spk, trans, **kwargs)
-        return self._convert_mel_domain_full_sample(input_wav, spk, trans, **kwargs)
-
-    def _convert_mel_domain_chunked(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
-        """分块 sample+vocoder (ddsp6): 每块独立 sample, 小 tile 控峰值。"""
-        import mlx.core as mx, os
+        """mel-domain 统一高速链路:
+        - 短/中音频 (<= 8s): backend.sample + vocoder.infer 融合为单个 mx.compile 图, 零中间 CPU↔GPU 同步;
+        - 长音频 (> 8s): 全段 compiled sample 留在 GPU, 按 8s GPU 切片直喂 compiled vocoder (零 mel 拷回 CPU)。
+        """
+        import os
         f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
         units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
-        vol_np = rms_np if rms_np is not None else np.ones_like(f0_np) * 0.5
+        vol_np = rms_np if rms_np is not None else np.ones_like(f0_np, dtype=np.float32) * 0.5
         if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats; self._mlx_feats = None
-        T = units_np.shape[0]
-        chunk = int(1.0 * self.sr / self.hop)  # 1s tile
-        wav_parts = []
-        for s in range(0, T, chunk):
-            e = min(s + chunk, T)
-            u = mx.array(units_np[s:e])[None]; f = mx.array(f0_np[s:e])[None]
-            v = mx.array(vol_np[s:e])[None]
-            mel = self._run_mel_backend_sample(u, f, v, spk, **kwargs)
-            mel = mel if mel.shape[0] == 1 else mel[0:1]
-            w = np.array(self.vocoder.infer(mel, f)).reshape(-1).astype(np.float32)
-            wav_parts.append(w); mx.eval(mel)
-        return np.concatenate(wav_parts)
+            mx.clear_cache()
 
-    def _convert_mel_domain_full_sample(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
-        """全 mel sample + vocoder 0.5s 分块 (diffusion/reflow_vae: 峰值最优)。"""
-        import os, mlx.core as mx
-        f0_method = kwargs.get("f0_extractor", kwargs.get("f0_method", "fcpe"))
-        units_np, f0_np, rms_np = self._extract_feats_numpy(input_wav, f0_method)
-        if trans != 0:
-            f0_np = f0_np * (2.0 ** (trans / 12.0))
-        vol_np = rms_np if rms_np is not None else np.ones_like(f0_np) * 0.5
-        mx.clear_cache()
-        if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
-            del self._mlx_feats; self._mlx_feats = None
-        units = mx.array(units_np)[None]; f0 = mx.array(f0_np)[None]; vol = mx.array(vol_np)[None]
+        units = mx.array(units_np)[None]
+        if self._mx_dtype is not None:
+            units = units.astype(self._mx_dtype)
+        f0 = mx.array(f0_np)[None]
+        vol = mx.array(vol_np)[None]
+        T = units.shape[1]
+        voc_tile = self._max_chunk_frames()
+
+        if T <= voc_tile:
+            wav_mx = self._run_mel_fused_wav(units, f0, vol, spk, **kwargs)
+            return np.array(wav_mx.astype(mx.float32)).reshape(-1)
+
         mel = self._run_mel_backend_sample(units, f0, vol, spk, **kwargs)
-        mel_np = np.array(mel)
-        mx.clear_cache()
-        T = mel_np.shape[1]
-        voc_tile = max(1, int(8.0 * self.sr / self.hop))
+        mel = mel if mel.shape[0] == 1 else mel[0:1]
         wav_parts = []
         for s in range(0, T, voc_tile):
             e = min(s + voc_tile, T)
-            m = mx.array(mel_np[0:1, s:e]); f_blk = mx.array(f0_np[s:e])[None]
-            w = np.array(self.vocoder.infer(m, f_blk)).reshape(-1).astype(np.float32)
-            wav_parts.append(w)
+            w = self.vocoder.infer(mel[:, s:e, :], f0[:, s:e])
+            wav_parts.append(np.array(w.astype(mx.float32)).reshape(-1))
         return np.concatenate(wav_parts)
 
-    def _run_mel_backend_sample(self, units, f0, vol, spk, **kwargs):
-        """backend.sample -> mel (按 backend 分发)。"""
+    def _mel_sample_key_and_fn(self, spk, **kwargs):
         be = self.backend_name
         if be == "diffusion":
-            return self.model.sample(units, f0, vol, spk_id=mx.array([spk]),
-                infer_speedup=int(kwargs.get("diffusion_speedup", 10)),
-                method=kwargs.get("diffusion_method", "ddim"),
-                k_step=int(kwargs.get("k_step", 1000)))
+            speedup = int(kwargs.get("diffusion_speedup", 10))
+            method = kwargs.get("diffusion_method", "ddim")
+            k_step = int(kwargs.get("k_step", 1000))
+            key = (be, int(spk), speedup, method, k_step)
+            fn = lambda u, f, v: self.model.sample(
+                u, f, v, spk_id=mx.array([spk]),
+                infer_speedup=speedup, method=method, k_step=k_step)
         elif be == "ddsp6":
-            return self.model.sample(units, f0, vol, spk_id=spk,
-                infer_step=int(kwargs.get("steps", 10)),
-                method=kwargs.get("method", "euler"))
+            steps = int(kwargs.get("steps", 10))
+            method = kwargs.get("method", "euler")
+            key = (be, int(spk), steps, method)
+            fn = lambda u, f, v: self.model.sample(
+                u, f, v, spk_id=mx.array([spk]), infer_step=steps, method=method)
         elif be == "rift_dit":
-            return self.model.sample(units, f0, vol, spk_id=mx.array([spk]),
-                steps=int(kwargs.get("steps", 32)),
-                t_start=float(kwargs.get("t_start", 0.0)),
-                ds_cfg_strength=float(kwargs.get("ds_cfg_strength", 0.0)),
-                spk_cfg_strength=float(kwargs.get("spk_cfg_strength", 0.0)),
-                skip_cfg_strength=float(kwargs.get("skip_cfg_strength", 0.0)))
+            steps = int(kwargs.get("steps", 32))
+            t_start = float(kwargs.get("t_start", 0.0))
+            ds_cfg = float(kwargs.get("ds_cfg_strength", 0.0))
+            spk_cfg = float(kwargs.get("spk_cfg_strength", 0.0))
+            skip_cfg = float(kwargs.get("skip_cfg_strength", 0.0))
+            key = (be, int(spk), steps, round(t_start, 4), round(ds_cfg, 4), round(spk_cfg, 4), round(skip_cfg, 4))
+            fn = lambda u, f, v: self.model.sample(
+                u, f, v, spk_id=mx.array([spk]), steps=steps, t_start=t_start,
+                ds_cfg_strength=ds_cfg, spk_cfg_strength=spk_cfg, skip_cfg_strength=skip_cfg)
         else:  # reflow_vae
-            return self.model.sample(units, f0, vol, spk_id=spk,
-                infer_step=int(kwargs.get("steps", 10)))
+            steps = int(kwargs.get("steps", 10))
+            key = (be, int(spk), steps)
+            fn = lambda u, f, v: self.model.sample(u, f, v, spk_id=spk, infer_step=steps)
+        return key, fn
+
+    def _run_mel_fused_wav(self, units, f0, vol, spk, **kwargs):
+        """将 backend.sample + vocoder.infer 融为单个 mx.compile 图(零中间同步)。"""
+        key, sample_fn = self._mel_sample_key_and_fn(spk, **kwargs)
+        voc_raw = getattr(self.vocoder, "_raw_infer", self.vocoder.infer)
+        if self.compile_model:
+            cache = getattr(self, "_mel_fused_cache", None)
+            if cache is None:
+                cache = self._mel_fused_cache = {}
+            fused = cache.get(key)
+            if fused is None:
+                def _both(u, f, v):
+                    mel = sample_fn(u, f, v)
+                    mel = mel if mel.shape[0] == 1 else mel[0:1]
+                    return voc_raw(mel, f)
+                fused = mx.compile(_both)
+                cache[key] = fused
+            return fused(units, f0, vol)
+        mel = sample_fn(units, f0, vol)
+        mel = mel if mel.shape[0] == 1 else mel[0:1]
+        return voc_raw(mel, f0)
+
+    def _run_mel_backend_sample(self, units, f0, vol, spk, **kwargs):
+        """backend.sample -> mel (compiled, 按 backend + 超参缓存)。"""
+        key, sample_fn = self._mel_sample_key_and_fn(spk, **kwargs)
+        if self.compile_model:
+            cache = getattr(self, "_mel_sample_cache", None)
+            if cache is None:
+                cache = self._mel_sample_cache = {}
+            fn = cache.get(key)
+            if fn is None:
+                fn = mx.compile(sample_fn)
+                cache[key] = fn
+            return fn(units, f0, vol)
+        return sample_fn(units, f0, vol)
 
     def _convert_rvc(self, input_wav, spk: int, trans: int, **kwargs) -> np.ndarray:
         """RVC 端到端: feats -> [index/cluster/protect] -> 固定块 infer -> [rms_mix] -> wav。"""
@@ -427,33 +461,38 @@ class MlxInferenceEngine:
         protect = float(kwargs.get("protect", 0.5))
         if protect < 0.5 and rms_np is not None:
             units_np = protect_units(units_np, units_src, rms_np, protect)
-        # 释放特征器
-        mx.clear_cache()
+        # 释放特征器(仅在显式请求时清空缓存)
         if hasattr(self, "_mlx_feats") and os.environ.get("USVC_MLX_DROP_FEATS"):
             del self._mlx_feats
             self._mlx_feats = None
+            mx.clear_cache()
         if trans != 0:
             f0_np = f0_np * (2.0 ** (trans / 12.0))
         from ..nn.mlx.backends.rvc import f0_to_coarse
-        pitch_np = np.array(f0_to_coarse(mx.array(f0_np))).astype(np.int32)
         T = units_np.shape[0]
         tile = self._max_chunk_frames()
         wav_hop = self.hop * self._rvc_upsample_total()  # 每帧对应样本数
         noice_scale = float(kwargs.get("noice_scale", 0.66666))
-        wav_parts = []
-        for start in range(0, T, tile):
-            end = min(start + tile, T)
-            block_len = end - start
-            u = np.pad(units_np[start:end], ((0, tile - block_len), (0, 0)))
-            f = np.pad(f0_np[start:end], (0, tile - block_len))
-            p = np.pad(pitch_np[start:end], (0, tile - block_len))
-            u = mx.array(u)[None]; f = mx.array(f)[None]
-            p = mx.array(p)[None]; ln = mx.array([tile])
-            o = self.model.infer(u, f, p, ln, spk_id=spk, noice_scale=noice_scale)
-            o_np = np.array(o).reshape(-1).astype(np.float32)
-            wav_parts.append(o_np[:block_len * wav_hop])
-            mx.eval(o)  # 释放中间结果(控峰值)
-        wav_out = np.concatenate(wav_parts)
+        u_all = mx.array(units_np)[None]
+        if self._mx_dtype is not None:
+            u_all = u_all.astype(self._mx_dtype)
+        f_all = mx.array(f0_np)[None]
+        p_all = f0_to_coarse(f_all).astype(mx.int32)
+        if T <= tile:
+            # 短/中音频直接按实际长度单次推理, 避免无意义 pad 到 8s 浪费 37%-80% 算力!
+            o = self.model.infer(u_all, f_all, p_all, mx.array([T]), spk_id=spk, noice_scale=noice_scale)
+            wav_out = np.array(o.astype(mx.float32)).reshape(-1)[: T * wav_hop]
+        else:
+            wav_parts = []
+            for start in range(0, T, tile):
+                end = min(start + tile, T)
+                block_len = end - start
+                u = u_all[:, start:end, :]
+                f = f_all[:, start:end]
+                p = p_all[:, start:end]
+                o = self.model.infer(u, f, p, mx.array([block_len]), spk_id=spk, noice_scale=noice_scale)
+                wav_parts.append(np.array(o.astype(mx.float32)).reshape(-1)[: block_len * wav_hop])
+            wav_out = np.concatenate(wav_parts)
         # ---- 浅扩散增强(可选)----
         if kwargs.get("shallow_diffusion") and kwargs.get("enhancer_ckpt"):
             if not hasattr(self, "enhancer_model"):
