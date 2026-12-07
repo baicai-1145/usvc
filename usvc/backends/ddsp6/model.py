@@ -308,11 +308,17 @@ class CombSubSuperFast(nn.Module):
                                       num_layers, dim_model, use_norm, use_attention, use_pitch_aug, conv_block)
 
     def fast_source_gen(self, f0_frames):
-        n = torch.arange(self.block_size, device=f0_frames.device)
-        s0 = f0_frames / self.sampling_rate
+        sr = self.sampling_rate
+        blk = self.block_size
+        if torch.is_tensor(sr):
+            sr = sr.to(f0_frames.device) if sr.device != f0_frames.device else sr
+        if torch.is_tensor(blk):
+            blk = blk.to(f0_frames.device) if blk.device != f0_frames.device else blk
+        n = torch.arange(blk, device=f0_frames.device)
+        s0 = f0_frames / sr
         ds0 = F.pad(s0[:, 1:, :] - s0[:, :-1, :], (0, 0, 0, 1))
-        rad = s0 * (n + 1) + 0.5 * ds0 * n * (n + 1) / self.block_size
-        s0 = s0 + ds0 * n / self.block_size
+        rad = s0 * (n + 1) + 0.5 * ds0 * n * (n + 1) / blk
+        s0 = s0 + ds0 * n / blk
         rad2 = torch.fmod(rad[..., -1:].float() + 0.5, 1.0) - 0.5
         rad_acc = rad2.cumsum(dim=1).fmod(1.0).to(f0_frames)
         rad += F.pad(rad_acc[:, :-1, :], (0, 0, 1, 0))
@@ -326,10 +332,24 @@ class CombSubSuperFast(nn.Module):
         ctrls, hidden = self.unit2ctrl(units_frames, combtooth.unfold(1, self.block_size, self.block_size),
                                        noise.unfold(1, self.block_size, self.block_size), volume_frames,
                                        spk_id=spk_id, spk_mix_dict=spk_mix_dict, aug_shift=aug_shift)
-        src_filter = torch.exp(ctrls['harmonic_magnitude'] + 1.j * math.pi * ctrls['harmonic_phase'])
-        src_filter = torch.cat((src_filter, src_filter[:, -1:, :]), 1)
-        noise_filter = torch.exp(ctrls['noise_magnitude'] + 1.j * math.pi * ctrls['noise_phase']) / 128
-        noise_filter = torch.cat((noise_filter, noise_filter[:, -1:, :]), 1)
+        # Phase-4-R9: build the filters as REAL magnitude/phase pairs instead of
+        # complex tensors. `torch.exp(real + 1.j*imag)` routes through complex
+        # kernels whose cuComplex temporaries invalidate CUDA-graph capture
+        # (measured cudaErrorStreamCaptureInvalidated at this exact line). The
+        # magnitude/phase form is mathematically identical — the complex multiply
+        # below is expanded by hand — and is capture-safe.
+        src_mag = torch.exp(ctrls['harmonic_magnitude'])
+        src_ph = math.pi * ctrls['harmonic_phase']
+        src_cos, src_sin = torch.cos(src_ph), torch.sin(src_ph)
+        src_cos = torch.cat((src_cos, src_cos[:, -1:, :]), 1)
+        src_sin = torch.cat((src_sin, src_sin[:, -1:, :]), 1)
+        src_mag = torch.cat((src_mag, src_mag[:, -1:, :]), 1)
+        noise_mag = torch.exp(ctrls['noise_magnitude']) / 128
+        noise_ph = math.pi * ctrls['noise_phase']
+        noise_cos, noise_sin = torch.cos(noise_ph), torch.sin(noise_ph)
+        noise_cos = torch.cat((noise_cos, noise_cos[:, -1:, :]), 1)
+        noise_sin = torch.cat((noise_sin, noise_sin[:, -1:, :]), 1)
+        noise_mag = torch.cat((noise_mag, noise_mag[:, -1:, :]), 1)
         mode = 'reflect' if combtooth.shape[-1] > self.win_length // 2 else 'constant'
         # capture-safe real-valued STFT/iSTFT (usvc/nn/real_stft.py): torch.stft/istft
         # break CUDA graph capture (cuFFT plan ops are capture-invalidating). The
@@ -340,15 +360,30 @@ class CombSubSuperFast(nn.Module):
         if _os.environ.get("USVC_CUFFT_STFT", "") == "1":
             stft = lambda s: torch.stft(s, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
                                         window=self.window, center=True, return_complex=True, pad_mode=mode)
-            sig = stft(combtooth) * src_filter.permute(0, 2, 1) + stft(noise) * noise_filter.permute(0, 2, 1)
+            sc = stft(combtooth); nc = stft(noise)
+            sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+            scos, ssin = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+            ncos, nsin = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+            sig = torch.complex(sc.real * sm * scos - sc.imag * sm * ssin,
+                                sc.real * sm * ssin + sc.imag * sm * scos) \
+                + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
+                                nc.real * nm * nsin + nc.imag * nm * ncos)
             return torch.istft(sig, n_fft=self.win_length, win_length=self.win_length, hop_length=self.block_size,
                                window=self.window, center=True), hidden
         from ...nn.real_stft import istft_real as _istft_real, stft_real as _stft_real
         n_fft_ = self.win_length
         hop_ = self.block_size
         win_ = self.window
-        sig = (_stft_real(combtooth, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode) * src_filter.permute(0, 2, 1)
-               + _stft_real(noise, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode) * noise_filter.permute(0, 2, 1))
+        # real-valued filter application (capture-safe; see note above)
+        sc_r = _stft_real(combtooth, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode)
+        nc_r = _stft_real(noise, n_fft_, hop_, self.win_length, win_, center=True, pad_mode=mode)
+        sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+        scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+        ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+        sig = torch.complex(sc_r.real * sm_ * scos_ - sc_r.imag * sm_ * ssin_,
+                            sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
+            + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
+                            nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
         return _istft_real(sig, n_fft_, hop_, self.win_length, win_, center=True), hidden
 
 
@@ -522,13 +557,33 @@ class Unit2Wav(nn.Module):
         ddsp_wav, hidden = self.ddsp_model(units, f0, volume, spk_id=spk_id, spk_mix_dict=spk_mix_dict,
                                            aug_shift=aug_shift, infer=infer)
         extractor = vocoder if vocoder is not None else self.mel_extractor
-        start = int(silence_front * self.sampling_rate / self.block_size) * self.block_size
+        # Phase-4-R9: hoist this host-side integer computation out of the captured
+        # region. It only depends on config scalars, so caching it per silence_front
+        # removes a host evaluation that invalidates graph capture when the value
+        # derives from a device tensor.
+        _sf_key = (float(silence_front),)
+        _sf_cache = getattr(self, "_sf_start_cache", None)
+        if _sf_cache is None:
+            _sf_cache = self._sf_start_cache = {}
+        start = _sf_cache.get(_sf_key)
+        if start is None:
+            srate = self.sampling_rate.item() if torch.is_tensor(self.sampling_rate) else self.sampling_rate
+            blk = self.block_size.item() if torch.is_tensor(self.block_size) else self.block_size
+            start = int(silence_front * srate / blk) * blk
+            _sf_cache[_sf_key] = start
         ddsp_mel = None if extractor is None else extractor.extract(ddsp_wav[:, start:]).to(ddsp_wav.dtype)
         if not infer:
             ddsp_loss = F.mse_loss(ddsp_mel, gt_spec)
             if t_start < 1.0:
                 from ...train.objective import lens_to_mask
-                _mask = None if frame_len is None else lens_to_mask(frame_len, length=gt_spec.shape[1]).to(gt_spec.device)  # frame_len may be CPU
+                # Phase-4-R9: hoist the device move of frame_len BEFORE building the
+                # mask — an unpinned CPU->CUDA copy inside a captured graph is illegal
+                # (same class of failure fixed for diffusion in R6).
+                if frame_len is None:
+                    _mask = None
+                else:
+                    _fl = frame_len if frame_len.device == gt_spec.device else frame_len.to(gt_spec.device, non_blocking=True)
+                    _mask = lens_to_mask(_fl, length=gt_spec.shape[1])
                 reflow_loss = self.reflow_model(ddsp_mel, gt_spec=gt_spec, t_start=t_start, infer=False, mask=_mask)
             else:
                 reflow_loss = torch.tensor(0)
