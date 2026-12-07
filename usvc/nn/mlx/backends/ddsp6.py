@@ -579,6 +579,8 @@ class DDSP6Model(nn.Module):
         wav, _ = self.ddsp_model(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift,
                                  infer=True)
         ext = self._ensure_mel_extractor()
+        if hasattr(ext, "extract_batched"):
+            return ext.extract_batched(wav)  # [B,T,M] vectorized batched STFT
         return mx.stack([ext.extract(wav[i]) for i in range(wav.shape[0])])  # [B,T,M]
 
     def forward(self, units, f0, volume, spk_id, gt_spec, aug_shift=None,
