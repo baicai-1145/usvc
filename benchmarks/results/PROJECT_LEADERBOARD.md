@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R6 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R7 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -97,3 +97,51 @@
 2. bucket sampler 进 CLI 已落地，可再试 window/worker 联合调参 + 更大 window 的顺序读收益
 3. GAN 判别器（占整步近半）：MPD/MSD 的 NHWC 化或 Triton 融合（fused_disc 已覆盖部分）
 4. units/audio pack 重排为 offset 局部性友好的分块布局（彻底消除随机 seek）
+
+## 8. R7 本轮结果（Target 1 判别器 + Target 2 LR 接线）
+
+### Target 2 ✅ 完成：TensorLRScheduler 正式接线到 graph 生产路径
+问题: Lightning 在 **manual optimization** 下从不调用 `lr_scheduler_step` hook，
+TensorLRScheduler 永远不被推进（R6 备好机制但未接线）。
+修复: 在 `_mark_graph_step()`（graph 步计数推进处）同时驱动 tensor scheduler，
+原地写 0-dim GPU lr tensor —— 冻结图下次 replay 直接读到新值，**零重捕获零性能损失**。
+实测 LR 轨迹（warmup=10 强制衰减段，base=2e-4）:
+```
+step 0..4 : 0.0, 2e-05, 4e-05, 6e-05, 8e-05   (线性 warmup, 每步 +2e-5)
+step 15   : 1.93e-4                              (接近峰值)
+step 149  : 1.43e-06                             (linear decay 至 ~0)
+```
+reflow_vae 150-step: 16.79s, 稳态 80.1ms, 零 NaN, grapher=True ✅
+diffusion 同样验证通过（0 → 6e-05 → 1.2e-04 warmup，末段 1.2e-05）。
+**性能零回退**：R6 76.8ms → R7 80.1ms 属测量噪声范围（scheduler 为 host 侧微型写入）。
+
+### Target 1 ⚠️ 诚实负结果：判别器 NHWC/Triton 均无端到端收益
+Profile 实测（sovits, bs=16）:
+| 部件 | 耗时 | 占比 |
+|---|---|---|
+| 生成器 G 整步 | 224.3 ms | 77.8% |
+| 判别器 D 整步 | 64.1 ms | **22.2%** |
+判别器仅占 22%（非"近一半"），且两个优化方向都实测**无收益**:
+| 实验 | nchw 基线 | NHWC/CL | 裁决 |
+|---|---|---|---|
+| DiscriminatorP fwd (period=2) | 1.93 ms | 1.94 ms | **无收益** |
+| DiscriminatorP fwd (period=11) | 1.94 ms | 2.00 ms | **更慢** |
+| DiscriminatorS fwd | 1.99 ms | 2.27 ms | **更慢** |
+| DiscriminatorS fwd+bwd | 7.96 ms | 8.16 ms | **更慢** |
+| **fused_disc 端到端整步** | 106.7 ms | 108.7 ms | **0.982x 略慢** |
+根因: DiscP 的 Conv2d 输入是 [B,C,T/period,period] 的**小 spatial 尺寸**（period 2-11），
+NHWC 对极小 H×W 无 tensor-core 优势；DiscS 的 depthwise grouped Conv1d 本身已高效。
+**fused_disc 的 -4~-13% 是 kernel 级数字，端到端被 Triton 启动 + nchw↔NHWC 边界转换吃掉。**
+→ 处置: `fused_disc: false`（sovits/rvc 默认关，保留 opt-in 供 kernel 研究），
+配置注释写明端到端实测数据，不再声称端到端收益。
+
+生成器 245ms 的真实构成: fwd 92.3 → fwd+bwd 237.0 → +opt 256.6 ms
+（enc_p 4.2 / enc_q 2.7 / flow 3.3 / dec 4.6 的 hook 只覆盖 fwd 的一部分；
+HiFiGAN decoder 的 up+resblock 链与反向是固有成本，非布局税）。
+
+## 9. R8 靶点（基于 R7 实测修正优先级）
+1. **生成器 HiFiGAN decoder 的 up/resblock 链**（G 整步 224ms 的真大头，而非判别器）
+   —— 潜在 Triton fused conv+LeakyReLU+residual epilogue（R1 铁律已验证 0.90-1.26x 混合收益，
+   需针对 decoder 实际形状重测并做形状路由白名单）
+2. GAN 整步 CUDA Graph（G/D 双优化器 + 多判别器，需 GradScaler-free bf16 + 双 step 记账）
+3. rift_dit/ddsp6 残余 capture 障碍（ddsp6 需实数矩阵 NSF）

@@ -64,7 +64,11 @@ backend_opts:
   cuda_graph_step: true              # [可调] 全步 CUDA graph 捕获重放 (1.3-2.5x step 时间下降,
                                      #   G fwd1次+D fwd/bwd/step+G fwd/bwd/step 单图冻结内核序列,
                                      #   捕获失败自动回退 eager; 配 lr scheduler 时自动禁用)
-  fused_disc: true                   # [可调] Triton 融合判别器链 (task-21 内核 fp16/bf16 泛化; 实测 kernel -4~-13%, 无 triton 自动回退 eager)
+  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+                                     #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
+                                     #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
+                                     #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;
+                                     #   保留 opt-in 供 kernel 级研究。
   channels_last_disc: false          # [可调] NHWC bf16 conv: 省 cudnn 内部转置(~8% GPU时间)但
                                      #   NHWC backward workspace 使激活显存 ~2-3x, 12G 卡净负收益;
                                      #   24G+ 卡可开

@@ -79,6 +79,25 @@ class BaseSVCModule(LightningModule):
             prog.increment_completed()
         except Exception:
             pass
+        # Manual optimization never triggers Lightning's lr_scheduler_step hook, so
+        # the tensor-backed scheduler must be advanced here (Phase-4-R7). The
+        # scheduler writes the 0-dim GPU lr tensor in place; the frozen graph picks
+        # it up on the next replay — no re-capture.
+        try:
+            from .optimizer import TensorLRScheduler
+            scheds = self.lr_schedulers()
+            if not isinstance(scheds, (list, tuple)):
+                scheds = [scheds]
+            for s in scheds:
+                if isinstance(s, TensorLRScheduler):
+                    s.step()
+                    for group, lr in zip(s.optimizer.param_groups, s.get_last_lr()):
+                        if isinstance(group.get("lr"), torch.Tensor):
+                            group["lr"].fill_(lr)
+                        else:
+                            group["lr"] = lr
+        except Exception:
+            pass
 
     def _eager_manual_step(self, batch):
         opt = self._graph_opt
@@ -123,6 +142,26 @@ class BaseSVCModule(LightningModule):
         from .optimizer import build_optimizer
         return build_optimizer(self.model.parameters(), self.cfg.optimizer, self.cfg.schedule, self.cfg.max_steps,
                                capturable=self._use_cuda_graph)
+
+    def lr_scheduler_step(self, scheduler, metric):
+        """Phase-4-R7: TensorLRScheduler hook for whole-step CUDA-graph training.
+
+        Lightning validates schedulers against PyTorch's LRScheduler API and
+        raises MisconfigurationException for our tensor-backed variant, so the
+        update is routed through this official override hook instead. The
+        scheduler writes the 0-dim GPU lr tensor in place; the frozen graph reads
+        the current value on the next replay — no graph re-capture, no perf cost.
+        """
+        from .optimizer import TensorLRScheduler
+        if isinstance(scheduler, TensorLRScheduler):
+            scheduler.step()
+            for group, lr in zip(scheduler.optimizer.param_groups, scheduler.get_last_lr()):
+                if isinstance(group.get("lr"), torch.Tensor):
+                    group["lr"].fill_(lr)
+                else:
+                    group["lr"] = lr
+            return
+        scheduler.step(metric)
 
     def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm):
         # torch-native clip: lightning's AMP plugin unscales gradients internally, fused AdamW does it itself

@@ -52,7 +52,11 @@ backend_opts:
   use_spectral_norm: false         # [可调] 判别器 spectral norm (原项目默认 false)
   cuda_graph_step: true            # task-7 默认开启: 全步 CUDA graph 捕获 (数学等价 kernel 重放,
                                    #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
-  fused_disc: true                   # [可调] Triton 融合判别器链 (task-21 内核 fp16/bf16 泛化; 实测 kernel -4~-13%, 无 triton 自动回退 eager)
+  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+                                     #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
+                                     #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
+                                     #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;
+                                     #   保留 opt-in 供 kernel 级研究。
   channels_last_gen: true            # [可调] Phase-4-R5: RVC NSF decoder NHWC 直通训练
                                      #   消除 cudnn 内部 nchw<->nhwc 往返; 无 channels_last 激活膨胀
 
