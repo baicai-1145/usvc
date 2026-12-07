@@ -459,18 +459,19 @@ class DiffusionModel(nn.Module):
             max_beta=max_beta, spec_min=spec_min, spec_max=spec_max)
 
     def _embed_condition(self, units, f0, volume, spk_id, aug_shift=None):
-        units = units.astype(mx.float32)
+        dt = self.unit_embed.weight.dtype
+        units = units.astype(dt)
         if f0.ndim == 2:
             f0 = f0[:, :, None]
         if volume.ndim == 2:
             volume = volume[:, :, None]
-        x = (self.unit_embed(units) + self.f0_embed(mx.log(1 + f0.astype(mx.float32) / 700))
-             + self.volume_embed(volume.astype(mx.float32)))
+        x = (self.unit_embed(units) + self.f0_embed(mx.log(1 + f0.astype(mx.float32) / 700).astype(dt))
+             + self.volume_embed(volume.astype(dt)))
         if self.spk_embed is not None and spk_id is not None:
             spk = spk_id if spk_id.ndim > 1 else spk_id[:, None]  # usvc: 0-based id
             x = x + self.spk_embed(spk.astype(mx.int32))
         if self.aug_shift_embed is not None and aug_shift is not None:
-            x = x + self.aug_shift_embed(aug_shift.astype(mx.float32) / 5)
+            x = x + self.aug_shift_embed((aug_shift.astype(mx.float32) / 5).astype(dt))
         return x
 
     def _denoise_wrapper(self, xt, t, cond):

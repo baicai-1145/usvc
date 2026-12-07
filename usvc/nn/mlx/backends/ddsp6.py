@@ -597,8 +597,7 @@ class DDSP6Model(nn.Module):
         else:
             reflow_loss = 0.0
         total = lambda_ddsp * ddsp_loss + reflow_loss
-        return total, {"ddsp_loss": float(ddsp_loss.item()),
-                       "reflow_loss": float(reflow_loss.item())}
+        return total, {"ddsp_loss": ddsp_loss, "reflow_loss": reflow_loss}
 
     def sample(self, units, f0, volume, spk_id=None, aug_shift=None,
                infer_step: int = 10, method: str = "euler",

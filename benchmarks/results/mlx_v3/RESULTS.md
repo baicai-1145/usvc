@@ -87,4 +87,26 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 | ReflowVAE | 54.0 ms (92.0x rt) | 54.80 ms | 54.73 ms | **25.23 ms (198.19x rt)** | **2.14x** | 0.056% | False |
 | RIFT-DiT | 163.0 ms (30.7x rt) | 162.46 ms | 162.21 ms | **109.27 ms (45.76x rt)** | **1.49x** | 0.083% | False |
 
+---
+
+## Stage 4: All 7-Backend MLX Training + 2T HDD Streaming Pipeline
+
+- Expanded `benchmarks/bench_mlx_train.py` to cover all 7 backends (`reflow_vae`, `reflow_shallow`, `rift_dit`, `diffusion`, `ddsp6`, `sovits`, `rvc`) on the real 2T HDD packed dataset (`/Volumes/2T/usvc_work/data/mlx_ds/mlx_n1500_fp16`).
+- Added zero-extra-STFT `return_audio=True` mode to `MlxPackDataLoader` (`usvc/train/mlx/pack_loader.py`) so `SoVITS` and `RVC` stream `spec` + `wav` directly from the 2T HDD pack alongside `units`/`f0`/`mel`.
+- Fixed `DiffusionModel._embed_condition` fp32 dtype leak in bf16 training and removed `.item()` sync in `DDSP6Model.forward` so `DDSP6` compiles cleanly under `mx.compile`.
+- `SoVITS` and `RVC` training automatically benefit from differentiable `PolyphaseConvTranspose1d` in both forward and backward passes.
+
+### 7-Backend Training Throughput (`bf16 + mx.compile + async_eval` vs `fp32 eager`, real 2T HDD pack)
+
+| Backend | fp32 eager (ms/step, x_rt) | bf16 + compile + async_eval (ms/step, x_rt) | Speedup | Loss (`start → end`) | NaN |
+| :--- | :--- | :--- | ---: | :--- | :---: |
+| `reflow_vae` | 306.18 ms / 77.66x rt (B=16, T=128) | **409.03 ms / 116.26x rt** (B=32, T=128) | **1.50x** | `1.4308 → 0.8272` | False |
+| `reflow_shallow` | 229.15 ms / 103.76x rt (B=16, T=128) | **383.47 ms / 124.01x rt** (B=32, T=128) | **1.20x** | `1.2361 → 0.3363` | False |
+| `rift_dit` | 345.58 ms / 68.80x rt (B=16, T=128) | **228.83 ms / 103.91x rt** (B=16, T=128) | **1.51x** | `37.5000 → 5.6875` | False |
+| `diffusion` | 403.26 ms / 58.96x rt (B=16, T=128) | **464.25 ms / 102.43x rt** (B=32, T=128) | **1.74x** | `1.0069 → 0.7307` | False |
+| `ddsp6` | 641.89 ms / 37.04x rt (B=16, T=128) | **476.09 ms / 49.94x rt** (B=16, T=128) | **1.35x** | `14.1105 → 3.7658` | False |
+| `sovits` | 1852.25 ms / 3.21x rt (B=8, T=64) | **1126.53 ms / 5.28x rt** (B=8, T=64) | **1.64x** | `259.3825 → 15.7407` | False |
+| `rvc` | 1152.39 ms / 4.44x rt (B=8, T=64) | **603.25 ms / 8.49x rt** (B=8, T=64) | **1.91x** | `225.9997 → 14.3342` | False |
+
+
 
