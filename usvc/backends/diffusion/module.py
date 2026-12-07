@@ -24,6 +24,10 @@ class DiffusionModule(BaseSVCModule):
             cn_layers=opts.get("cn_layers", 20), cn_chans=opts.get("cn_chans", 384),
             mlp_factor=opts.get("mlp_factor", 4),
             gradient_checkpointing=opts.get("gradient_checkpointing", False),
+            # Phase-4-R10: whole-sampling-loop CUDA graph (default on; the sampler is a
+            # fixed-length loop of identical forwards, so one capture removes `steps`
+            # python dispatches per utterance). Falls back to eager automatically.
+            infer_cuda_graph=opts.get("infer_cuda_graph", True),
         )
         # compile denoise_fn（ConvNext/WaveNet 纯 conv 可安全编译；实测 96→69ms/step，默认关）
         if opts.get("compile_denoise", False):
