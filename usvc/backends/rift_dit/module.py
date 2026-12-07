@@ -56,7 +56,10 @@ class RIFTModule(BaseSVCModule):
             dev = spk_id.device if spk_id.is_cuda else next(iter(self.parameters())).device
             drop_speaker = torch.zeros(B, dtype=torch.bool, device=dev)
             drop_speaker[:num_drop] = True
-            drop_speaker = drop_speaker[torch.randperm(B)]
+            # Phase-4-R11: torch.randperm(B) defaults to a CPU tensor, and using it as
+            # an index performs an unpinned host->device copy — illegal during CUDA
+            # graph capture (this was rift_dit's last capture blocker).
+            drop_speaker = drop_speaker[torch.randperm(B, device=dev)]
         # Phase-4-R6: index tensors may be CPU-resident from collation; hoist them
         # to the compute device BEFORE anything consumes them so the graph never
         # performs an unpinned host->device copy (capture-illegal).
