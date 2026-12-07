@@ -130,6 +130,22 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 - `units_cosine_mean = 0.9997` (PASS)
 - `f0_uv_mismatch_mean = 0.17%` (<= 1.0% PASS)
 
+---
+
+## Round 2 Stage 1: SoVITS / RVC Training Backward & GAN Discriminator Optimization
+
+- **`fast_conv1d_with_vjp`** (`usvc/nn/mlx/_fast_conv.py`): custom `@mx.custom_function` VJP for stride-1 dilated `Conv1d` (`dX` via fast forward `mx.conv1d` with flipped transposed kernel + `dW` via zero-copy batched GEMM for `C>=32` / flattened GEMM for `C<32`). Op-level backward speedup: **1.74x–3.16x** across `C=16..256` (fp32 `err_x ~ 1e-6`). Enabled in `ResBlock1`/`ResBlock2` training paths.
+- **Stop-gradient on `SineGen`** (`sovits.py`, `rvc.py`): wrapped harmonic sine generation in `mx.stop_gradient` to prevent wasted backward traversal through `cumsum`/`sin`.
+- **Fixed `DiscriminatorP` broken gradient & `mx.compile` crash** (`usvc/nn/mlx/_gan.py`): replaced CPU `numpy.pad` with pure-MLX differentiable reflect pad, fused `(y, y_hat)` into a single `2*B` batch pass in `MultiPeriodDiscriminator`, and switched to `nn.leaky_relu` (no fp32 leak). Both `SoVITS_MPD` and `RVC_MPDv2` now run cleanly under `bf16 + mx.compile` with verified non-zero gradients and zero NaN.
+
+### Training Throughput Update (2T HDD `MlxPackDataLoader`, B=8, T=64)
+
+| Backend | fp32 eager (R1 → R2) | bf16 + compile (R1 → R2) | Speedup vs R1 fp32 | Loss (`start → end`) | NaN |
+| :--- | :--- | :--- | ---: | :--- | :---: |
+| `rvc` | 4.44x → 6.31x rt | 8.49x → **10.32x rt** (496.2 ms) | **2.32x** | `226.00 → 14.32` | False |
+| `sovits` | 3.21x → 3.55x rt | 5.28x → **5.55x rt** (1070.1 ms) | **1.73x** | `259.38 → 15.78` | False |
+
+
 
 
 

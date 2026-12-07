@@ -40,13 +40,14 @@ class DiscriminatorP(nn.Module):
         B, T, C = x.shape
         if T % self.period != 0:
             n_pad = self.period - (T % self.period)
-            import numpy as _np
-            x = mx.array(_np.pad(_np.array(x), [(0, 0), (0, n_pad), (0, 0)], mode="reflect"))
+            # Pure-MLX differentiable reflect pad (avoids CPU numpy sync & broken grad)
+            idx = mx.arange(T - 2, T - 2 - n_pad, -1, dtype=mx.int32)
+            idx = mx.clip(idx, 0, T - 1)
+            x = mx.concatenate([x, x[:, idx, :]], axis=1)
             T = T + n_pad
         x = x.reshape(B, T // self.period, self.period, C)  # [B,H,W,C]
         for l in self.convs:
-            x = l(x)
-            x = mx.maximum(0.1 * x, x)
+            x = nn.leaky_relu(l(x), 0.1)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -71,8 +72,7 @@ class DiscriminatorS(nn.Module):
     def __call__(self, x):
         fmap = []
         for l in self.convs:
-            x = l(x)
-            x = mx.maximum(0.1 * x, x)
+            x = nn.leaky_relu(l(x), 0.1)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -89,12 +89,13 @@ class MultiPeriodDiscriminator(nn.Module):
         ]
 
     def __call__(self, y, y_hat):
+        B = y.shape[0]
+        y_both = mx.concatenate([y, y_hat], axis=0)
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
         for d in self.discriminators:
-            y_d_r, fmap_r = d(y)
-            y_d_g, fmap_g = d(y_hat)
-            y_d_rs.append(y_d_r)
-            y_d_gs.append(y_d_g)
-            fmap_rs.append(fmap_r)
-            fmap_gs.append(fmap_g)
+            y_d, fmap = d(y_both)
+            y_d_rs.append(y_d[:B])
+            y_d_gs.append(y_d[B:])
+            fmap_rs.append([f[:B] for f in fmap])
+            fmap_gs.append([f[B:] for f in fmap])
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs

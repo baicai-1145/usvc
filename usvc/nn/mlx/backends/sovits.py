@@ -477,7 +477,7 @@ class Generator(nn.Module):
 
     def __call__(self, x, f0=None, g=None):
         w_dtype = self.conv_pre.weight.dtype
-        har_source = self.m_source.l_tanh(self.m_source.l_linear(self.fast_sinegen(f0)))
+        har_source = self.m_source.l_tanh(self.m_source.l_linear(mx.stop_gradient(self.fast_sinegen(f0))))
         if har_source.dtype != w_dtype:
             har_source = har_source.astype(w_dtype)
         if x.dtype != w_dtype:
