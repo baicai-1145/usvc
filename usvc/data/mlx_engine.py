@@ -68,7 +68,7 @@ _CV_CKPT = "pretrained/contentvec/pytorch_model.bin"
 _FCPE_CKPT = "pretrained/fcpe/fcpe.pt"
 _RMVPE_CKPT = "pretrained/rmvpe/model.pt"
 _AUDIO_EXTS = ("flac", "wav", "mp3", "ogg")
-_CHUNK = 256  # clips per streaming chunk (sorted by length, bounds RAM, overlaps decode+GPU)
+_CHUNK = 512  # clips per streaming chunk (sorted by length, bounds RAM, overlaps decode+GPU)
 
 # Training-side param dicts are *imported*, never re-typed: the container tag is
 # fc.path_tag, so it must hash identically to what the trainers resolve.
@@ -254,11 +254,11 @@ class MlxPreprocessEngine:
                  f0_method: str = "fcpe",
                  f0_policies: tuple[str, ...] = ("raw",),
                  units_layer: int = 12,
-                 units_batch: int = 16, units_pad_ratio: float = 0.15,
-                 f0_batch: int = 32, f0_pad_ratio: float = 0.15,
+                 units_batch: int = 16, units_pad_ratio: float = 0.25,
+                 f0_batch: int = 32, f0_pad_ratio: float = 0.25,
                  f0_threshold: float = 0.006,
                  compile: bool = True,
-                 decode_workers: int | None = None, encode_workers: int = 4,
+                 decode_workers: int | None = None, encode_workers: int = 6,
                  cache_limit_mb: int = 256, wired_limit_mb: int = 2048):
         import mlx.core as mx
         from ..hub import ensure_pretrained

@@ -15,6 +15,7 @@ __all__ = [
     "PolyphaseConvTranspose1d",
     "FastDepthwiseConv1d",
     "fused_add_dwconv1d",
+    "fused_instancenorm_gelu_fp16",
     "fast_conv1d_with_vjp",
     "fused_resblock_pair_fp16",
     "fused_lrelu_conv1d_fp16",
@@ -678,6 +679,101 @@ def fused_add_dwconv1d(
         threadgroup=(64, tg_y, 1),
         output_shapes=[x.shape],
         output_dtypes=[x.dtype],
+    )[0]
+
+
+# ---------------------------------------------------------------------------
+# Fused InstanceNorm (GroupNorm(C, C)) + GELU Metal Kernel (ContentVec CNN[0])
+# ---------------------------------------------------------------------------
+
+_SRC_INSTANCENORM_GELU = """
+uint cx = thread_position_in_threadgroup.x; // 0..31 (contiguous channels)
+uint ty = thread_position_in_threadgroup.y; // 0..15 (T-stride workers)
+uint c_base = threadgroup_position_in_grid.x * 32;
+uint b = threadgroup_position_in_grid.y;
+uint c = c_base + cx;
+if (c >= C) return;
+
+uint T_len = x_shape[1];
+int vl_raw = (int)valid_lens[b];
+uint T_valid = (vl_raw > 0) ? min((uint)vl_raw, T_len) : 1u;
+device const half* x_b = x + (size_t)b * T_len * C + c;
+device half* out_b = out + (size_t)b * T_len * C + c;
+
+float sum = 0.0f;
+float sum2 = 0.0f;
+for (uint t = ty; t < T_valid; t += 16) {
+    float v = (float)x_b[(size_t)t * C];
+    sum += v;
+    sum2 += v * v;
+}
+
+threadgroup float sh_s[16][32];
+threadgroup float sh_s2[16][32];
+sh_s[ty][cx] = sum;
+sh_s2[ty][cx] = sum2;
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+if (ty == 0) {
+    float ts = 0.0f, ts2 = 0.0f;
+    for (uint i = 0; i < 16; ++i) { ts += sh_s[i][cx]; ts2 += sh_s2[i][cx]; }
+    float mean = ts / (float)T_valid;
+    float var = max(ts2 / (float)T_valid - mean * mean, 0.0f);
+    sh_s[0][cx] = mean;
+    sh_s2[0][cx] = rsqrt(var + 1e-5f);
+}
+threadgroup_barrier(mem_flags::mem_threadgroup);
+
+float mean = sh_s[0][cx];
+float inv_std = sh_s2[0][cx];
+float w = (float)weight[c] * inv_std;
+float bi = (float)bias[c] - mean * w;
+
+for (uint t = ty; t < T_len; t += 16) {
+    half res = half(0.0h);
+    if (t < T_valid) {
+        float v = (float)x_b[(size_t)t * C] * w + bi;
+        float v_clamped = clamp(v, -10.0f, 10.0f);
+        float arg = clamp(0.7978845608f * (v_clamped + 0.044715f * v_clamped * v_clamped * v_clamped), -10.0f, 10.0f);
+        float g = (v > 10.0f) ? v : ((v < -10.0f) ? 0.0f : 0.5f * v * (1.0f + tanh(arg)));
+        res = (half)g;
+    }
+    out_b[(size_t)t * C] = res;
+}
+"""
+
+_K_IN_GELU = None
+
+
+def fused_instancenorm_gelu_fp16(
+    x: mx.array,
+    weight: mx.array,
+    bias: mx.array,
+    valid_lens: mx.array | None = None,
+) -> mx.array:
+    """Fused masked GroupNorm(C, C) + GELU for NLC fp16 tensors (ContentVec CNN[0])."""
+    global _K_IN_GELU
+    if _K_IN_GELU is None:
+        _K_IN_GELU = mx.fast.metal_kernel(
+            name="usvc_fused_instancenorm_gelu_fp16",
+            input_names=["x", "weight", "bias", "valid_lens"],
+            output_names=["out"],
+            source=_SRC_INSTANCENORM_GELU,
+            compile_options={"math_mode": "fast"},
+        )
+    B, T, C = x.shape
+    if valid_lens is None:
+        vl = mx.full((B,), T, dtype=mx.int32)
+    else:
+        vl = valid_lens.astype(mx.int32)
+    gx = ((C + 31) // 32) * 32
+    return _K_IN_GELU(
+        inputs=[x, weight, bias, vl],
+        template=[("C", C)],
+        grid=(gx, B * 16, 1),
+        threadgroup=(32, 16, 1),
+        output_shapes=[x.shape],
+        output_dtypes=[mx.float16],
     )[0]
 
 

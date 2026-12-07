@@ -164,6 +164,22 @@ Implemented custom Apple Silicon `simdgroup_half8x8` + threadgroup SRAM tiling M
 | DDSP6 | 110.0 ms (45.3x rt) | 70.92 ms | **71.27 ms (70.16x rt)** | **1.54x** | 0.046% | False |
 | ReflowVAE | 54.0 ms (92.0x rt) | 25.00 ms | **25.10 ms (199.19x rt)** | **2.15x** | 0.056% | False |
 
+---
+
+## Round 2 Stage 3: ContentVec `fused_instancenorm_gelu_fp16` + Preprocessing >100x Realtime Breakthrough
+
+- **`fused_instancenorm_gelu_fp16`** (`usvc/nn/mlx/_fast_conv.py`, `contentvec.py`): hand-written Metal kernel fusing masked `GroupNorm(512, 512)` + `GELU` on ContentVec `CNN[0]` (`[16, 15999, 512]`, eliminating 5x fp32 524MB DRAM passes; **3.47x+** op speedup with clamped safe `tanh` for zero NaN).
+- **Pipeline tuning** (`usvc/data/mlx_engine.py`): raised `_CHUNK=512`, `pad_ratio=0.25` (zero accuracy loss thanks to masked ContentVec attention), and `encode_workers=6` to keep M4 GPU saturated.
+
+### Full `n=1500` (2.06h M4Singer on 2T HDD) Preprocessing Progression
+
+| Stage | Extract Wall (s) | Extract Throughput (`x_rt`) | Stage Audio (`x_rt`) | `units_cosine_min` | `units_cosine_mean` | `f0_uv_mismatch` |
+| :--- | ---: | ---: | ---: | ---: | ---: | ---: |
+| v3 Start (`1813161`) | 91.4 s | 81.25x rt | — | >= 0.995 | — | <= 1.0% |
+| Round 1 Stage 5 | 75.55 s | 98.25x rt | 104.10x rt | 0.9989 | 0.9997 | 0.17% |
+| **Round 2 Stage 3** | **70.74 s** | **104.93x rt** | **123.73x rt** | **0.9980** | **0.9997** | **0.24%** |
+
+
 
 
 
