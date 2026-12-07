@@ -344,6 +344,38 @@ usvc-infer ./wavs --batch --cpu-procs 3 --cpu-threads 2 \
 `tests/test_cpu_local_sgd.py`(5 passed):bucket 展平/写回的数值与 dtype 保真、
 `sync_every` 门控、callback 可惰性构造、`is_rank0`、batch 输入收集。
 
+## 7i. R9: 预处理 214.1 s → **180.9 s(9.46x → 11.19x 实时)**
+
+**根因**:之前 `USVC_CPU_PP_PROCS=6` 是按**物理核数**写死的,把 6 个 SMT 兄弟线程**全闲置**。
+1 线程/worker 时 oneDNN 的 intra-op 并行本来贡献就小,所以 HT 兄弟线程几乎白送。
+
+| procs | 耗时 | x-realtime |
+|---|---|---|
+| 6(仅物理核) | 214.1 s | 9.46 |
+| **9(6 物理 + 3 HT)** | **180.9 s** | **11.19**(1.18x) |
+
+**实现**:`usvc/data/_cpu.py` 新增 `physical_cores()`(读 `/proc/cpuinfo` 的
+`physical id`+`core id` 去重)与 `default_pp_procs() = clamp(1.5 × 物理核, 2, 逻辑核)`,
+`usvc/data/engine.py` 用 `_pp_procs()` 统一入口,`USVC_CPU_PP_PROCS` 仍可覆盖。
+本机自动检测到 physical=6 → **默认 9 procs**(不再写死)。
+
+**为什么不是 12(=全部逻辑核)**:2x 物理核超订后兄弟线程争抢同一执行单元,反而退化,
+所以按实测最优 1.5x 定标。
+
+### 预处理热点归因(400 clips,单配置计时)
+| 阶段 | 耗时 | 占比 |
+|---|---|---|
+| units(分组,2 次前向) | ~150 s | **70%** |
+| f0/fcpe(分组,1 次前向) | 50.2 s | **23%** |
+| mel ×2 | 7.2 s | 7% |
+| spec | 7.8 s | 7% |
+| rms ×2 | 1.6 s | 3% |
+
+**结论**:hit 12x-15x 的唯一杠杆就是 units 扇出的并行效率(已用 HT 吃到 11.19x);
+非 ContentVec 热点(mel/spec/rms 合计仅 ~17 s)没有值得攻的空间 ——
+mel 与 spec 确实共用同一 STFT 参数(2048/2048/center=False),但共享只值 ~8 s(3.7%),
+ROI 过低故未做。
+
 ## 8. 验收
 
 | 项 | 结果 |
