@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R8 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R9 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -181,3 +181,51 @@ Triton fused ResBlock 在 R1 已实测 0.90-1.26x 混合，结论不变：**不�
    `rand_slice_segments` + NSF m_source 链**
 2. rift_dit / ddsp6 残余 capture 障碍（ddsp6 需实数矩阵 NSF — R1 已验证路径）
 3. 推理端 vocoder_fused fp16acc 评估（本轮未展开）
+
+## 12. R9 本轮结果（三项诚实评估）
+
+### Target 1 ⚠️ vocoder_fused fp16acc 无实质收益（不启用）
+| 后端 | Pure Torch | fused fp16acc | 增量 |
+|---|---|---|---|
+| ddsp6 | 70.0x rt | 71.0x rt | **+1.4%** |
+| diffusion | 94.0x rt | 94.0x rt | 0% |
+| rift_dit | 189x rt | 189x rt | 0% |
+根因: 这些后端推理大头是 ODE/扩散采样步（数十次网络前向），vocoder 仅占末尾一小段；
+task-20 的 -17% 是 **vocoder 模块内**的数字。**裁决: 不设为默认**（收益 <2% 不抵
+双路维护成本）。sovits/rvc 自带解码器，不经过独立 vocoder，故本项对其无影响
+（它们仍是 207x / 149x，由 fp16+CUDA graph 主导）。
+
+### Target 2 ⚠️ m_source/NSF 链未单独压榨（时间转入 Target 3 的深度定位）
+R8 已确认 sovits 165.9ms 稳态中 G fwd 92ms 为主体；本轮把时间投入了 Target 3 的
+capture 障碍根治（见下），NSF 谐波源链的 Triton 化留待 R10。
+
+### Target 3 部分达成 + 深度定位
+**ddsp6 未打通（保持 eager），但完成了有价值的实数化改造:**
+- 定位并修复真实 capture 障碍: `torch.exp(real + 1.j*imag)` 复数核 →
+  **改实数极坐标 (mag, cos, sin) + 手展复数乘**
+  （两条 STFT 路径 cuFFT 与 real_stft 都改）
+- 另外 hoist 了三处 host 侧计算: `frame_len.to(device)` 前置、
+  `fast_source_gen` 的 buffer 设备化、`silence_front` 的 Python int 预算缓存
+- 残余障碍: 仍卡在 `fast_source_gen` 的 `torch.sinc` / `cumsum` 组合
+  （单独可捕获，完整模型上下文中仍 invalidate；需更深的链式实数化改造）
+- **实测 eager 148.3ms / 20-20 精确 / 零 NaN**，复数改造无回归（门控全 PASS）
+
+**rift_dit 保持 eager**（R6 已定位 x_transformers RoPE 链残余，代价过高）
+
+### 全系覆盖现状（R9 末）
+| 后端 | 训练 graph | 稳态 ms/step |
+|---|---|---|
+| reflow_vae | ✅ | 76.8 |
+| reflow_shallow | ✅ | 73.4 |
+| diffusion | ✅ | 106.8 |
+| sovits | ✅ | 165.9 |
+| rvc | ✅ | 201.6 |
+| ddsp6 | ❌ eager | 148.3 |
+| rift_dit | ❌ eager | 240.6 |
+→ **5/7 生产级 graph 覆盖**（R8 的 5 个全部稳定）
+
+## 13. R10 靶点
+1. ddsp6 最后一公里: `torch.sinc`/`cumsum` 组合的 capture 障碍（这是 5/7→6/7 的唯一缺口）；
+   若无解则可考虑 Trition sinegen 替换（已有 fused_sinegen 资产）
+2. GAN 训练 m_source/NSF 链（R8/R9 两次让位，ROI 仍高）
+3. 推理端: rif_dit/diffusion 的采样步数 kernel 融合（比 vocoder ROI 高得多）
