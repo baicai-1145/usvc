@@ -300,6 +300,50 @@ Leader 指出"独立副本不同步参数不算真实训练",完全正确。落�
 
 **这是纯 CPU 多进程训练的产品化解法**:真同步 + 无 DDP 机械开销 + GAN 后端可用。
 
+## 7h. R8: CLI 产品化(Local-SGD + 推理池)
+
+### 训练:`usvc-train --cpu-procs N`
+
+```bash
+usvc-train -c configs/sovits.yaml --device cpu --cpu-procs 6            # 6 rank × 1 线程
+usvc-train -c configs/sovits.yaml --device cpu --cpu-procs 3 --sync-every 2
+```
+
+- `usvc/train/_local_sgd.py`:生产版 Local-SGD(`setup_gloo` / `LocalSyncCallback` / `spawn_ranks`)
+- `usvc/train/cli.py`: `run_training(..., cpu_procs, sync_every)` → 自动挂 DistributedSampler
+  (每 rank 1/N 分片)+ 关掉 Lightning DDP,`devices=1`,`accelerator="cpu"`
+- `usvc/cli/train.py`: `--cpu-procs` / `--sync-every`,用 `spawn_ranks` 拉起 N 个 spawn 进程
+
+CLI 端到端实测(reflow_vae,6 步):
+```
+=== single ===
+`Trainer.fit` stopped: `max_steps=6` reached.
+=== cpu-procs 3 ===
+[cpu-procs] 3 ranks, Local-SGD every 1 step(s); effective batch = 3x cfg.batch_size
+`Trainer.fit` stopped: `max_steps=6` reached.
+```
+
+### 推理:`usvc-infer ... --batch --cpu-procs N`
+
+```bash
+usvc-infer ./wavs --batch --cpu-procs 3 --cpu-threads 2 \
+    -c configs/sovits.yaml --ckpt G_xx.ckpt --device cpu -o ./out
+```
+
+- `--batch` 接受目录 / 逗号列表 / glob;`--cpu-procs N` 走常驻池(`_cpu_pool.map_files`),
+  每 worker 一个预热 engine,冷启动只付一次;`--cpu-threads` 控制每 worker 线程数
+- 端到端实测(sovits,3 个 3 秒文件):
+```
+[usvc-infer] batch: 3 files over 3 procs x 2 threads
+[usvc-infer] -> .tmp/cli_test/out2/a0.wav
+[usvc-infer] -> .tmp/cli_test/out2/a1.wav
+[usvc-infer] -> .tmp/cli_test/out2/a2.wav
+```
+
+### 单测
+`tests/test_cpu_local_sgd.py`(5 passed):bucket 展平/写回的数值与 dtype 保真、
+`sync_every` 门控、callback 可惰性构造、`is_rank0`、batch 输入收集。
+
 ## 8. 验收
 
 | 项 | 结果 |

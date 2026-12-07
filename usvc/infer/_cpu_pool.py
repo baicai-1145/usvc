@@ -42,11 +42,11 @@ def _init_engine_worker(cfg_path: str, ckpt: str | None, device: str, threads: i
 
 
 def _job_convert(job):
+    """Worker: use convert_file (not convert) so the full CLI kwarg set (resample_sr,
+    loudness restore, retrieval index, ...) passes through unchanged."""
     eng = _W["engine"]
     path, out_path, kwargs = job
-    wav = eng.convert(str(path), **kwargs)
-    import soundfile as sf
-    sf.write(str(out_path), wav, eng.sr)
+    eng.convert_file(str(path), str(out_path), **kwargs)
     return str(out_path)
 
 
