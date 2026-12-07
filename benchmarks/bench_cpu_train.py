@@ -31,7 +31,15 @@ def cfg_for(backend: str):
 
 def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: int,
               precision: str, num_workers: int, warmup: int = 3,
-              backend_opts_extra: dict = None) -> dict:
+              backend_opts_extra: dict = None, ddp_devices: int = 1) -> dict:
+    """Train one backend on CPU and report throughput.
+
+    ddp_devices > 1 switches Lightning to REAL gloo data-parallel: ``devices=N`` with
+    ``strategy="ddp"`` spawns N worker processes, each with its own rank shard of the
+    dataloader and a true allreduce of gradients — i.e. one effective batch of
+    ``batch_size * N``, not N independent replicas. That is what makes the loss curve
+    comparable to a single process with the same effective batch size.
+    """
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
     from torch.utils.data import DataLoader
@@ -92,8 +100,19 @@ def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: in
                 pass
 
     timer = StepTimer()
+    _ddp = int(ddp_devices or 1)
     trainer = pl.Trainer(
-        max_epochs=None, max_steps=steps, accelerator="cpu", devices="auto",
+        max_epochs=None, max_steps=steps, accelerator="cpu",
+        devices=_ddp if _ddp > 1 else "auto",
+        # GAN backends (sovits/rvc) never touch the discriminator in the generator's
+        # backward and vice versa -> DDP must tolerate unused params, else Lightning
+        # raises _rebuild_buckets INTERNAL ASSERT (reproduced on sovits).
+        strategy=("ddp_find_unused_parameters_true" if _ddp > 1 else "auto"),
+        # distributed sampler MUST be on for DDP: it shards the dataset so each rank
+        # processes a distinct 1/N slice (true data parallelism). Leaving it off makes
+        # every rank iterate the full dataset — duplicated work plus sync = 2x slower
+        # (measured 1910 ms/step before the fix).
+        use_distributed_sampler=True,
         precision=cfg.precision,
         callbacks=[timer], logger=False, enable_checkpointing=False,
         enable_progress_bar=False, num_sanity_val_steps=0, limit_val_batches=0,

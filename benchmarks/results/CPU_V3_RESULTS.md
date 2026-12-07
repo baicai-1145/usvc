@@ -203,6 +203,61 @@ ORT/OpenVINO fp32 替换也只有 ±5-15%。**因此 conv 侧不存在数量级�
 **剩余唯一未榨干的大杠杆是:把训练/推理的整条链路做成 6 进程×1 线程的常驻服务,
 而不是单进程调线程数。** 这需要 CLI/服务层改动,不是内核改动。
 
+## 7e. R5: 真 gloo DDP 训练实测(负结果,重要)
+
+按 Leader 要求落地了**真梯度同步**的 CPU DDP 路径(`strategy="ddp"` + `devices=N`,
+分布式采样器分片 → 每 rank 处理 1/N 数据,有效 batch = `bs × N`)。
+
+| 配置 | ms/step | 有效 batch | 有效吞吐 | vs 单进程 1×3t |
+|---|---|---|---|---|
+| reflow_vae 单进程 1×3t | 313 | 4 | 9.49 xRT | 1.00x |
+| reflow_vae **DDP 3×2t** | 1611 | 12 | **5.53 xRT** | **0.58x(更慢)** |
+| reflow_vae 独立副本 3×2t | — | 12(无同步) | 16.25 xRT | 1.71x |
+
+**结论:DDP 在 CPU 上比单进程还慢 1.7x,比独立副本慢 2.9x。** 零 NaN、梯度同步正确。
+
+**根因不是集合通信本身** —— 单独测 gloo allreduce(本机实测):
+
+| 拓扑 | 8 MB | 40 MB |
+|---|---|---|
+| 2×3t | 15.6 ms | 50.7 ms |
+| 3×2t | 17.3 ms | 81.5 ms |
+| 6×1t | 35.4 ms | 142.9 ms |
+
+一次 allreduce 只有 15-143 ms,而 DDP 每步比单进程多花 1300 ms。
+**开销来自 Lightning DDP 的每步机械开销(梯度桶重建、barrier、参数广播)**,不是 allreduce。
+
+工程细节(踩坑记录):
+- `use_distributed_sampler` 必须为 True,否则每 rank 跑全量数据 → 额外慢 2x(实测 1910ms)。
+- GAN 后端(sovits/rvc)必须 `ddp_find_unused_parameters_true`,否则 D/G 分开 backward
+  时 Lightning 抛 `_rebuild_buckets` INTERNAL ASSERT。
+
+**因此纯 CPU 训练的正确形态是"独立副本 + 梯度累积",不是 DDP。**
+6×1t 独立副本已实测 reflow_vae **2.80x** / sovits **2.34x**。
+
+## 7f. R6: 常驻多进程推理池(批量文件)
+
+`usvc/infer/_cpu_pool.py`:每个 worker 进程持有一个完整 engine(features+backend+vocoder),
+池按 `(procs, threads, cfg, ckpt)` 缓存复用 → **冷启动只付一次**。
+`map_files()` 把文件列表均分给各 worker,线性吃满物理核。
+
+实测(sovits,6 个 5 秒文件 = 30 秒音频,串行参考 threads=4):
+
+| 拓扑 | 串行 | 池 | 加速 | 冷启动 |
+|---|---|---|---|---|
+| 3×2t | 16.34 s(1.836 xRT) | **9.07 s(3.308 xRT)** | **1.80x** | 11.79 s |
+| 6×1t | 15.63 s(1.920 xRT) | **9.13 s(3.286 xRT)** | **1.71x** | 13.63 s |
+
+冷启动只付一次,第 2 批起纯赚 ~1.8x。
+
+**为什么不是 3-5x 线性?(重要定量解释)**
+单文件推理在 `threads=2` 时已经吃掉约 2 个物理核且效率较高;
+换成 6 进程×1 线程后,1 线程的单文件速度本身要慢 1.7x
+(contentvec 实测 t1 964ms vs t2 562ms)。于是
+`池吞吐 ≈ (P/T) × (1/线程效率损失) ≈ 6/2 × (1/1.7) ≈ 1.75x`
+—— 与实测 1.71-1.80x 完全吻合。**6 物理核 + 单文件延迟受限 = 池的硬上限就是 ~1.8x**,
+再往上只能靠"整链路分块"(需改采样器状态管理,风险高)或换更强硬件。
+
 ## 8. 验收
 
 | 项 | 结果 |
