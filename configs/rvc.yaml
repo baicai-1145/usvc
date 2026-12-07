@@ -50,7 +50,9 @@ backend_opts:
   num_speaker: 1                   # [可调] 说话人数 (= spk_embed_dim, 原项目 1 人多用 200)
   segment_size: 20                 # [可调] 训练片段(帧), 原项目 segment_size//hop; 必须 < max_frames
   use_spectral_norm: false         # [可调] 判别器 spectral norm (原项目默认 false)
-  cuda_graph_step: true            # task-7 默认开启: 全步 CUDA graph 捕获 (数学等价 kernel 重放,
+  cuda_graph_step: true              # [可调] Phase-4-R8: GAN 全步 CUDA graph (bf16 免 GradScaler +
+                                     #   双优化器 step 记账归一化 + tensor-lr scheduler)
+                                     #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                    #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
   fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
                                      #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
