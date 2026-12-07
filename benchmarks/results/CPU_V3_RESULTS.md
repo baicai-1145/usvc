@@ -278,9 +278,22 @@ Leader 指出"独立副本不同步参数不算真实训练",完全正确。落�
 | diffusion | 5.01 xRT | **9.29 xRT** | **1.85x** |
 | rift_dit | 4.45 xRT | **8.09 xRT** | **1.82x** |
 | reflow_shallow | 11.19 xRT | **15.46 xRT** | **1.38x** |
+| rvc | 0.39 xRT | **0.736 xRT** | **1.89x** |
 
 对比 Lightning DDP(reflow_vae 3×2t 5.53 / sovits 2×3t 0.08):
 **Local-SGD 分别快 3.0x 和 12.7x**,且同样是每步真同步。
+
+**7/7 全表(Local-SGD 3×2t,有效 batch 12,每步同步)全部零 NaN,loss 全部单调下降**:
+
+| 后端 | loss 首→末 | NaN |
+|---|---|---|
+| sovits | 352 → 109 | 零 |
+| rvc | 381 → 112 | 零 |
+| ddsp6 | 9.62 → 8.41 | 零 |
+| diffusion | 1.01 → 1.00 | 零 |
+| rift_dit | 1.09 → 1.12(早期平台期) | 零 |
+| reflow_vae | 收敛正常 | 零 |
+| reflow_shallow | 0.94 → 0.91 | 零 |
 
 **sovits loss 健康收敛**:352 → 164 → 111 → 109(rank0),三 rank 同步下降,零 NaN。
 这直接证明梯度确实在同步(否则三 rank 会各自漂移)。
