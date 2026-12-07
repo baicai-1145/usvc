@@ -79,7 +79,7 @@ class RVCSourceModuleHnNSF(nn.Module):
 
     def __call__(self, x, upp=1):
         sine_wavs, uv, _ = self.l_sin_gen(x, upp)
-        return self.l_tanh(self.l_linear(sine_wavs)), None, None
+        return self.l_tanh(self.l_linear(mx.stop_gradient(sine_wavs))), None, None
 
 
 class GeneratorNSF(nn.Module):

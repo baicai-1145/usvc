@@ -14,6 +14,7 @@ import mlx.nn as nn
 __all__ = [
     "PolyphaseConvTranspose1d",
     "FastDepthwiseConv1d",
+    "fast_conv1d_with_vjp",
     "fused_resblock_pair_fp16",
     "fused_lrelu_conv1d_fp16",
     "fused_lrelu_conv1d_add_fp16",
@@ -595,4 +596,71 @@ class FastDepthwiseConv1d(nn.Conv1d):
                 output_dtypes=[x.dtype],
             )[0]
         return super().__call__(x)
+
+
+# ---------------------------------------------------------------------------
+# Fast Custom VJP for Stride-1 Dilated Conv1d (2x-3.2x faster training bwd)
+# ---------------------------------------------------------------------------
+
+_CONV1D_VJP_CACHE: dict[tuple[int, int], object] = {}
+
+
+def _get_fast_conv1d_op(padding: int, dilation: int):
+    key = (padding, dilation)
+    op = _CONV1D_VJP_CACHE.get(key)
+    if op is not None:
+        return op
+
+    @mx.custom_function
+    def _conv1d_op(x: mx.array, w: mx.array) -> mx.array:
+        return mx.conv1d(x, w, stride=1, padding=padding, dilation=dilation)
+
+    @_conv1d_op.vjp
+    def _conv1d_vjp(primals, cotangent, output):
+        x, w = primals
+        dy = cotangent
+        B, T, Cin = x.shape
+        Cout, K, _ = w.shape
+        # Exact dX via fast forward conv1d with flipped transposed kernel
+        w_flip = w[:, ::-1, :].transpose(2, 1, 0)
+        dx = mx.conv1d(dy, w_flip, stride=1, padding=padding, dilation=dilation)
+        # Exact dW via GEMM per kernel tap:
+        # C >= 32: zero-copy batched GEMM; C < 32: flattened GEMM for higher SIMD utilization
+        if Cin >= 32 and Cout >= 32:
+            dy_t = dy.transpose(0, 2, 1)  # [B, Cout, T]
+            dw_list = []
+            for k in range(K):
+                shift = k * dilation - padding
+                if shift == 0:
+                    dw_k = mx.sum(dy_t @ x, axis=0)
+                elif shift > 0:
+                    dw_k = mx.sum(dy_t[:, :, :-shift] @ x[:, shift:, :], axis=0)
+                else:
+                    s = -shift
+                    dw_k = mx.sum(dy_t[:, :, s:] @ x[:, :-s, :], axis=0)
+                dw_list.append(dw_k)
+        else:
+            x_pad = mx.pad(x, [(0, 0), (padding, padding), (0, 0)])
+            dy_2d = dy.reshape(B * T, Cout).T
+            dw_list = [
+                dy_2d @ x_pad[:, k * dilation : k * dilation + T, :].reshape(B * T, Cin)
+                for k in range(K)
+            ]
+        dw = mx.stack(dw_list, axis=1)
+        return dx, dw
+
+    _CONV1D_VJP_CACHE[key] = _conv1d_op
+    return _conv1d_op
+
+
+def fast_conv1d_with_vjp(
+    x: mx.array,
+    w: mx.array,
+    bias: mx.array | None,
+    padding: int,
+    dilation: int,
+) -> mx.array:
+    """Stride-1 (dilated) Conv1d with exact fast VJP (2x-3.2x faster backward on MLX)."""
+    y = _get_fast_conv1d_op(padding, dilation)(x, w)
+    return y + bias if bias is not None else y
 

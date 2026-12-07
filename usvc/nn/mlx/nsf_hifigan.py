@@ -17,6 +17,7 @@ import mlx.nn as nn
 
 from ._fast_conv import (
     PolyphaseConvTranspose1d,
+    fast_conv1d_with_vjp,
     fused_lrelu_conv1d_add_fp16,
     fused_lrelu_conv1d_fp16,
     fused_resblock_pair_fp16,
@@ -170,6 +171,16 @@ class ResBlock1(nn.Module):
                     h = fused_lrelu_conv1d_fp16(x, c1.weight, c1.bias, d)
                     x = fused_lrelu_conv1d_add_fp16(h, c2.weight, c2.bias, x, 1)
                 return x
+        if self.training:
+            pad2 = get_padding(self.kernel_size, 1)
+            for c1, c2, d in zip(self.convs1, self.convs2, self.dilation):
+                pad1 = get_padding(self.kernel_size, d)
+                xt = nn.leaky_relu(x, LRELU_SLOPE)
+                xt = fast_conv1d_with_vjp(xt, c1.weight, c1.bias if "bias" in c1 else None, pad1, d)
+                xt = nn.leaky_relu(xt, LRELU_SLOPE)
+                xt = fast_conv1d_with_vjp(xt, c2.weight, c2.bias if "bias" in c2 else None, pad2, 1)
+                x = xt + x
+            return x
         for c1, c2 in zip(self.convs1, self.convs2):
             xt = nn.leaky_relu(x, LRELU_SLOPE)
             xt = c2(nn.leaky_relu(c1(xt), LRELU_SLOPE))
@@ -200,6 +211,13 @@ class ResBlock2(nn.Module):
         ):
             for c, d in zip(self.convs, self.dilation):
                 x = fused_lrelu_conv1d_add_fp16(x, c.weight, c.bias, x, d)
+            return x
+        if self.training:
+            for c, d in zip(self.convs, self.dilation):
+                pad = get_padding(self.kernel_size, d)
+                xt = nn.leaky_relu(x, LRELU_SLOPE)
+                xt = fast_conv1d_with_vjp(xt, c.weight, c.bias if "bias" in c else None, pad, d)
+                x = xt + x
             return x
         for c in self.convs:
             xt = nn.leaky_relu(x, LRELU_SLOPE)
