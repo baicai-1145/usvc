@@ -171,6 +171,7 @@ class InferFeatures:
             w_in = wav_gpu.unsqueeze(0)
             f0_native = fcpe(w_in, sr=self.sr, decoder_mode=f0ext.fcpe_decoder,
                              threshold=f0ext.fcpe_threshold).float().squeeze()
+            f0_native = torch.nan_to_num(f0_native, nan=0.0, posinf=0.0, neginf=0.0)  # fp16 fcpe NaN == fp32 unvoiced
             # native 100Hz grid -> hop grid, torch 线性插值 (np.interp 语义)
             Tn = min(int(round(wav_gpu.shape[0] / self.sr * 100.0)), f0_native.shape[0])
             f0n = f0_native[:Tn]

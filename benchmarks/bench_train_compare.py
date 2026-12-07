@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).parent.parent))
 
 
 def run_train(ds: str, steps: int, batch_size: int, max_frames: int, out_path: str, backend_opts=None,
-              config: str = "sovits.yaml"):
+              config: str = "sovits.yaml", precision: str = "bf16-mixed"):
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
 
@@ -42,7 +42,7 @@ def run_train(ds: str, steps: int, batch_size: int, max_frames: int, out_path: s
     cfg.dataset_dir = ds
     cfg.batch_size = batch_size
     cfg.max_frames = max_frames
-    cfg.precision = "bf16-mixed"
+    cfg.precision = precision
     cfg.num_workers = 4
     cfg.max_steps = steps
     cfg.max_epochs = None
@@ -156,8 +156,9 @@ def main():
     pr.add_argument("--max-frames", type=int, default=64)
     pr.add_argument("--backend-opts", default=None)
     pr.add_argument("--config", default="sovits.yaml")
+    pr.add_argument("--precision", default="bf16-mixed")
     import json as _json
-    pr.set_defaults(func=lambda a: run_train(a.ds, a.steps, a.batch_size, a.max_frames, a.out, backend_opts=_json.loads(a.backend_opts) if a.backend_opts else None, config=a.config))
+    pr.set_defaults(func=lambda a: run_train(a.ds, a.steps, a.batch_size, a.max_frames, a.out, backend_opts=_json.loads(a.backend_opts) if a.backend_opts else None, config=a.config, precision=a.precision))
     pc = sub.add_parser("compare")
     pc.add_argument("--packed", required=True)
     pc.add_argument("--reference", required=True)

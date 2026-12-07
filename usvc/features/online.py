@@ -62,9 +62,13 @@ def _nvstft_pad_both(wav: torch.Tensor, win: int, hop: int) -> torch.Tensor:
 
 
 def _stft_mag(wav_padded: torch.Tensor, n_fft: int, win: int, hop: int) -> torch.Tensor:
-    spec = torch.stft(wav_padded, n_fft=n_fft, hop_length=hop, win_length=win,
-                      window=_hann(win, wav_padded.device), center=False,
-                      pad_mode="reflect", return_complex=True)
+    # STFT is precision-sensitive (and autocast would otherwise demote it to the
+    # experimental ComplexHalf path under fp16 AMP): force fp32 compute exactly
+    # like the offline extractor, regardless of the surrounding autocast state.
+    with torch.autocast("cuda", enabled=False):
+        spec = torch.stft(wav_padded.float(), n_fft=n_fft, hop_length=hop, win_length=win,
+                          window=_hann(win, wav_padded.device), center=False,
+                          pad_mode="reflect", return_complex=True)
     return torch.sqrt(spec.real ** 2 + spec.imag ** 2 + 1e-6)  # [B, F, T]
 
 

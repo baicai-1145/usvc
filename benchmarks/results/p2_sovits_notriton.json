@@ -1,0 +1,57 @@
+{
+ "dataset": ".tmp/phase1/p8k10",
+ "steps": 60,
+ "wall_s": 31.373440569994273,
+ "losses": {
+  "gen": [
+   null,
+   null,
+   null
+  ],
+  "disc": [
+   null,
+   null,
+   null
+  ],
+  "step": [
+   0,
+   10,
+   20
+  ],
+  "metrics": [
+   {
+    "step": 0,
+    "train/loss_g": 0.0,
+    "train/loss_d": 0.0,
+    "train/g/gan": 0.0,
+    "train/g/fm": 0.0,
+    "train/g/mel": 0.0,
+    "train/g/kl": 0.0,
+    "train/g/lf0": 0.0,
+    "train/d/gan": 0.0
+   },
+   {
+    "step": 10,
+    "train/loss_g": 95.5044937133789,
+    "train/loss_d": 2.385141134262085,
+    "train/g/gan": 2.3665170669555664,
+    "train/g/fm": 2.6746327877044678,
+    "train/g/mel": 1.4335108995437622,
+    "train/g/kl": 25.848430633544922,
+    "train/g/lf0": 0.10692338645458221,
+    "train/d/gan": 2.385141134262085
+   },
+   {
+    "step": 20,
+    "train/loss_g": 72.7374038696289,
+    "train/loss_d": 3.1988344192504883,
+    "train/g/gan": 1.515153169631958,
+    "train/g/fm": 0.8421436548233032,
+    "train/g/mel": 1.3387292623519897,
+    "train/g/kl": 10.03030776977539,
+    "train/g/lf0": 0.10698561370372772,
+    "train/d/gan": 3.1988344192504883
+   }
+  ]
+ }
+}
