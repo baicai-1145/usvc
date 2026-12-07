@@ -46,6 +46,7 @@ class DiffusionModule(BaseSVCModule):
             for _mod in self.model.decoder.denoise_fn.modules():
                 if isinstance(_mod, _WN):
                     _mod._use_cl = True
+                    _mod._use_cl_train = True   # Phase-4-R6: grad-enabled 时走现算-CL 权重
 
     def _fill_online(self, batch):
         # Phase-1 online layout: mel/rms recomputed on-GPU from the wav batch

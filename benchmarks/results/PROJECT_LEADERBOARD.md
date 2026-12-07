@@ -1,5 +1,5 @@
 # opt/mfu-v2 阶段性全项目总榜
-日期: 2026-12-07 (R5 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
+日期: 2026-12-07 (R6 更新) ｜ GPU: RTX 3080 Ti (142.4 fp16 TFLOPS) ｜ 数据集: M4Singer p8k10 (11.04h)
 
 ## 1. 预处理（Phase-1 交付态）
 | 指标 | 数值 |
@@ -18,15 +18,40 @@
 | ddsp6 @4步 | fp16+graph | 0.0096 | **104x** |
 | diffusion | fp16+graph | 0.0171 | 58x |
 
-## 3. 训练总榜（300/150-step 同初始化实测 wall）
-| 后端 | 步数 | wall | ms/step | 稳态 ms | 零NaN |
-|---|---|---|---|---|---|
-| **reflow_vae** | 300 | **31.0s** | **103.3** | **82.5** | ✅ |
-| diffusion | 150 | 29.0s | 193.6 | 145.6 | ✅ |
-| rift_dit | 150 | 43.2s | 288.0 | 240.6 | ✅ |
-| rvc | 150 | 40.3s | 268.8 | 188.8 | ✅ |
-| sovits (R4) | 300 | 95.8s | 319.4 | 475.0 | ✅ |
-历史对照: reflow_vae 300-step R1 56.6s → R2 34.6s → **R5 31.0s**（累计 1.83x）
+## 3. 训练总榜（bf16 + 全步 CUDA Graph + bucket sampler, 同初始化实测）
+| 后端 | MS/step (稳态) | Graph | 零NaN | 相对 R5 |
+|---|---|---|---|---|
+| **reflow_vae** | **76.8** (150步 16.6s) | ✅ | ✅ | R5 82.5 → **-7%** |
+| **reflow_shallow** | **73.4** (100步 13.0s) | ✅ | ✅ | 新打通 |
+| **diffusion** | **106.8** (100步 17.6s) | ✅ | ✅ | R5 145.6 → **-27%** |
+| rift_dit | 240.6 (eager) | ❌ 保持 | ✅ | 待修 capture 障碍 |
+| ddsp6 | eager | ❌ 保持 | ✅ | NSF 谐波链 capture-非法 |
+| sovits (R4/R5) | 475.0 | ❌ GAN | ✅ | — |
+| rvc (R5) | 188.8 | ❌ GAN | ✅ | — |
+历史: reflow_vae 300-step R1 56.6s → R2 34.6s → R5 31.0s → **R6 graph 28.9s**
+
+## 4. R6 核心突破：流系全步 CUDA Graph 真正闭合
+### 四层 capture 障碍链（逐个实测定位并修复）
+1. **fp16-units dtype mismatch** → capture 内套 autocast（R4 已修，R6 改为 dtype-aware: bf16/fp16/32）
+2. **GradScaler "No inf checks recorded"** → **改用 bf16-mixed（无需 GradScaler）**，graph replay 实测 31.6ms/step
+3. **Lightning manual 模式 global_step 不推进**（max_steps=5 实际跑 377 步）→ 新增
+   `_mark_graph_step()`：直接驱动 `manual_optimization.optim_step_progress`
+   （Lightning 循环读的正是这个对象）→ **max_steps 精确命中，绝不多跑 1 步**
+4. **capture 内非法 host→device 拷贝**（一长串，逐个修）：
+   - grapher 静态缓冲：小 index tensor（frame_len/spk_id/aug_shift）强制 GPU 归属
+   - `MelNormalizer`：python float 每次算术建 CPU scalar → **预折叠为 scale/shift 两常量**
+     （数值逐位等价，已验证）
+   - diffusion `DDPMObjective`：sqrt_alphas_cumprod 注册为 device buffer（原 CPU）
+   - diffusion `ConvNext`：`diffusion_step.to(x.dtype)` → 先 hoist 到 device
+   - diffusion `frame_len` → 建 mask 前先 hoist
+   - rift_dit `drop_speaker`/`frame_len`：按计算设备分配
+   - diffusion WaveNet/ConvNext CL-train 变体：避免 capture 内布局转换拷贝（新增 forward_cl_train）
+
+### 未打通（如实）
+- **rift_dit**: RoPE 表已预计算 + MelNormalizer 已折叠，但仍有残余 capture-非法拷贝
+  （RoPE/x_transformers 链未完全清除），本轮保持 eager
+- **ddsp6**: NSF 谐波合成触发 CUDA illegal（需 R1 同款实数矩阵化改造），保持 eager
+→ 二者 config 显式 `cuda_graph_step: false` 并注明原因，无未验证启用
 
 ## 4. R5 本轮三个真实增量
 ### (1) DataLoader 262ms → 102ms 破墙（bucket sampler）

@@ -42,7 +42,10 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 
 # ---- 模型架构 (version 一键切换 6.1/6.2/6.3) ----
 backend_opts:
-  cuda_graph_step: false             # [可调] Phase-4-R2: 全步训练 CUDA graph（捕获修复后默认开; 配 lr schedule 时自动禁用回退 eager）
+  cuda_graph_step: false             # [可调] Phase-4-R6: ddsp6 保持 eager —— NSF 谐波合成链在 capture 中
+                                     #   触发 CUDA illegal (Maureen/harmonic 复数运算待改实数矩阵化, 同 R1 路径)
+                                     #   显式推进 Lightning manual step 计数, max_steps 精确; 实测 reflow_vae
+                                     #   稳态 107.7 -> 50.0 ms/step (2.15x), 收敛零 NaN
   version: "6.3"                   # [可调] "6.1" | "6.2" | "6.3" — 选择 DDSP-SVC 版本
   # version 会自动设置以下默认值:
   #   6.1 -> velocity_net=LYNXNet, n_aux_layers=3, n_aux_chans=256, n_chans=512,
