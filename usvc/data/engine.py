@@ -118,6 +118,12 @@ class PreprocessEngine:
                 continue
             for fc in tqdm(fcs, desc=f"feature:{kind}"):
                 self._run_one(fc, cache16k, device=device, batch_size=batch_size, dtype=dtype)
+        # Phase CPU-v3 R10: mel and spec share the frame grid, so ONE complex STFT per clip
+        # can serve every config of both kinds (3 transforms -> 1). Runs after the main
+        # dispatch so each kind's own (already-optimized) path stays untouched when the
+        # group is unavailable.
+        if not device.startswith("cuda") and _stft_groupable(todo):
+            self._stft_group([todo[k] for k in todo], device=device, dtype=dtype)
         save_meta(self.meta)
         cache16k.clear()
         return None
@@ -391,6 +397,77 @@ class PreprocessEngine:
                     done += 1; pbar.update(1)
         return done
 
+    def _stft_group(self, fcs, *, device, dtype="fp32"):
+        """One complex STFT per clip serving every mel + spec config (Phase CPU-v3 R10).
+
+        All mel/spec configs here share the frame grid (n_fft=win_length=2048, center=False),
+        differing only in the filterbank (fmin/fmax) or in magnitude derivation
+        (mel: |z| -> basis @ -> log; spec: sqrt(re^2+im^2+1e-6)). Sharing the COMPLEX
+        transform therefore leaves each consumer's own formula bitwise intact: a pure
+        dedupe of 3 transforms to 1 per clip, not an approximation.
+
+        Returns True when handled; False when the grids differ (caller keeps per-config).
+        """
+        if len(fcs) < 2:
+            return False
+        grids = {(int(f.params.get("n_fft", 2048)),
+                  int(f.params.get("win_length", f.params.get("n_fft", 2048))),
+                  bool(f.params.get("center", False))) for f in fcs}
+        if len(grids) != 1:
+            return False
+        mel_fcs = [f for f in fcs if f.kind == "mel"]
+        spec_fcs = [f for f in fcs if f.kind == "spec"]
+        if not mel_fcs and not spec_fcs:
+            return False
+        targets, pending_union = {}, {}
+        for fc in fcs:
+            root = self.dataset_dir / fc.path_tag
+            root.mkdir(parents=True, exist_ok=True)
+            pend, cnt = [], 0
+            for a in self.meta.audios:
+                if (root / a.speaker / (Path(a.file_name).stem + ".pt")).is_file():
+                    cnt += 1
+                else:
+                    pend.append((a.speaker, a.file_name, a.audio_samples))
+            targets[fc.hash()] = {"fc": fc, "root": root, "pending": pend, "count": cnt}
+            for p in pend:
+                pending_union[(p[0], p[1])] = p
+        if not pending_union:
+            return True
+        sr, hop = self.meta.sr, self.meta.hop
+        try:
+            from ..features.mel import MelExtractor
+            from ..features.spec import SpecExtractor
+            mel_ex = {fc.hash(): MelExtractor(fc, sr, hop).to(device) for fc in mel_fcs}
+            spec_ex = {fc.hash(): SpecExtractor(fc, sr, hop).to(device) for fc in spec_fcs}
+            with torch.inference_mode(), cpu_inference_lock():
+                with tqdm(total=len(pending_union), desc="stft-group", leave=False) as pbar:
+                    for (spk, fn) in pending_union:
+                        wav = _proc_load((spk, fn, 0), "mel", self.audio_dir, sr)
+                        cstft = None
+                        for h, ex in mel_ex.items():
+                            if cstft is None:
+                                cstft = ex.stft_complex(wav)
+                            if (targets[h]["root"] / spk / (Path(fn).stem + ".pt")).is_file():
+                                continue
+                            _dump(targets[h]["root"], spk, fn, ex.mel_from_complex(cstft))
+                            targets[h]["count"] += 1
+                        for h, ex in spec_ex.items():
+                            if cstft is None:
+                                cstft = ex.stft_complex(wav)
+                            if (targets[h]["root"] / spk / (Path(fn).stem + ".pt")).is_file():
+                                continue
+                            _dump(targets[h]["root"], spk, fn, ex.mag_from_complex(cstft))
+                            targets[h]["count"] += 1
+                        pbar.update(1)
+        except Exception as e:
+            print(f"[preprocess] stft-group failed ({type(e).__name__}: {str(e)[:140]}); "
+                  f"per-config fallback")
+            return False
+        for h, t in targets.items():
+            self.meta.register(t["fc"], t["count"])
+        return True
+
     def _units_group(self, fcs, cache16k, *, device, dtype="fp32"):
         """Joint plain+tta2x units extraction (one model pass, two configs). Returns True
         when it handled the group, False to let the caller fall back per-config."""
@@ -646,6 +723,17 @@ def _cpu_units_group_worker(job):
             if tta is not None:
                 out.setdefault("tta", {})[key] = tta[j].numpy()
     return out
+
+
+def _stft_groupable(todo) -> bool:
+    """mel + spec present AND all of them on one STFT grid -> worth sharing one transform."""
+    ms = [f for f in todo.values() if f.kind in ("mel", "spec")]
+    if len(ms) < 2:
+        return False
+    grids = {(int(f.params.get("n_fft", 2048)),
+              int(f.params.get("win_length", f.params.get("n_fft", 2048))),
+              bool(f.params.get("center", False))) for f in ms}
+    return len(grids) == 1
 
 
 def _pp_procs(n_items: int) -> int:

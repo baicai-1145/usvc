@@ -74,11 +74,38 @@ class MelExtractor:
             if spec.size(0) < size: spec = F.pad(spec, (0, 0, 0, size - spec.size(0)))
             spec = spec[:size, :] * (self.win_length / win_new)  # amplitude comp
         else:
-            if not self.center:
-                wav = nvstft_pad(wav, self.win_length, self.hop)
-            spec = torch.abs(torch.stft(wav, n_fft=self.n_fft, hop_length=self.hop, win_length=self.win_length,
-                                        window=self._hanns[0.0], center=self.center, pad_mode="reflect", return_complex=True))
+            cstft = self.stft_complex(wav)
+            spec = torch.abs(cstft)
         return torch.log(torch.clamp(self._mel_basis @ spec, min=1e-5)).T
+
+    def stft_complex(self, wav, keyshift=0.0):
+        """Complex STFT on this extractor's frame grid (the expensive shared primitive).
+
+        Mel and Spec configs in this project use identical STFT parameters
+        (n_fft=2048, win_length=2048, center=False), so one transform can serve both —
+        see PreprocessEngine._stft_group. Sharing the COMPLEX spectrum keeps each
+        consumer's own magnitude formula bitwise unchanged (mel: |z|, spec:
+        sqrt(re^2+im^2+1e-6)), which is why this is a pure dedupe, not an approximation.
+        """
+        if isinstance(wav, np.ndarray):
+            wav = torch.from_numpy(wav).float()
+        wav = wav.to(self._device)
+        self._ensure_basis(self._device)
+        if keyshift != 0.0:
+            factor = 2 ** (keyshift / 12)
+            nf, wn, hp = int(np.round(self.n_fft * factor)), int(np.round(self.win_length * factor)), self.hop
+            return torch.stft(nvstft_pad(wav, wn, hp), n_fft=nf, hop_length=hp, win_length=wn,
+                              window=self._get_hann(keyshift, wn), center=False,
+                              pad_mode="reflect", return_complex=True)
+        if not self.center:
+            wav = nvstft_pad(wav, self.win_length, self.hop)
+        return torch.stft(wav, n_fft=self.n_fft, hop_length=self.hop, win_length=self.win_length,
+                          window=self._hanns[0.0], center=self.center, pad_mode="reflect",
+                          return_complex=True)
+
+    def mel_from_complex(self, cstft):
+        """|cstft| -> log-mel [T, n_mels] (identical math to extract(keyshift=0))."""
+        return torch.log(torch.clamp(self._mel_basis @ torch.abs(cstft), min=1e-5)).T
 
     @torch.inference_mode()
     def extract_batch(self, wavs, keyshifts=None):
