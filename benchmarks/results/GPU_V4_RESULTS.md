@@ -359,3 +359,70 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
 - `verify_infer_e2e`: **6 backends: 6 PASS / 0 FAIL**（`.tmp/infer_r16.log`）
 - ddsp6 100-step: nan=False, 15.812 → 0.6022（cuFFT 路径比旧 matmul 收敛更好）
 - sovits 100-step（cl_gen+ln-amp+fused_disc）: nan=False, lg 334.83→36.87, ld 5.958→0.0193
+
+
+# 三后端攻坚：实测天花板与 Tier B 决策报告
+
+## 一、sovits / rvc —— 瓶颈定位推翻直觉
+用 `record_function` 打点（b16，profiler 膨胀但比例可信）：
+
+| 区段 | 占步时 |
+|---|---|
+| **生成器（fwd+bwd）** | **82%**（其中 G_BWD : G_FWD = **1.74 : 1**） |
+| 判别器（fused_disc，D_LOSS+D_BWD） | 12% |
+| 其它（loss/mel/optimizer） | 6% |
+
+**结论：优化判别器是死路（12% 权重），`fused_disc` 已经吃完。战场是生成器。**
+生成器内部（fwd）：`dec` ≫ `enc_q` > `flow` > `enc_p`；dec 的 upsample 通道阶
+512→256→128→64→32，`num_kernels=3`（每 stage 跑 3 个 ResBlock1 再平均）。
+
+kernel 分类账（b40，312.4ms/step）：compute-class（fprop 46.1 + dgrad+wgrad 100.4 +
+gemm 15.0 + grouped 17.3 = 178.8ms）单独看 = 6.15T/0.1788s = **34.4 TFLOPS = 48.6% MFU**；
+其余 **133.6ms** 是胶水：`copy_` 37.2ms/3461 次、`add_` 16.4/702、`mul` 14.5/404（weight_norm
+每次 forward 重算）、`sum` 9.3/423、`fill_` 7.7/784（optimizer zero_grad）、`add` 6.5/271。
+
+### Tier A（数学严格等价）剩余可拿的量
+- batch 扩展：**已饱和**（b44 可捕获 9.41GB 但 xrt 379.7 vs b40 382.6）✗
+- channels_last 贯通：已开，转置 kernel 从 31.3ms 降到 9.7ms，但端到端持平（被胶水掩盖）
+- weight_norm 权重缓存：实测单 conv wn 开销仅 6.2us / 1039us（**0.6%**），404 次 mul
+  合计 ~7ms，上限 +2.3% ✗
+- Mel-STFT 复用：169us/step（0.05%）✗
+- Polyphase ConvTranspose1d：逐位等价但 **0.60–0.91x 更慢**（已实测）✗
+- **Tier A 合计天花板 ≈ +5~8%**。182ms 的 compute 已是 48.6% MFU 的实用区，
+  133ms 胶水是 3461 次 10.7us 小核，无单点可融（需整链重构，且被 weight_norm 的
+  动态重算结构性阻挠 —— 已实测报 "backward through graph a second time"）。
+  **结论：sovits/rvc 在 Tier A 内无法达到 2x，更不可能 4–5x。**
+
+### Tier B 理论加速比（需你拍板，本轮未动）
+| 选项 | 机制 | 估算加速 | 质量代价 |
+|---|---|---|---|
+| MRF `num_kernels` 3→1 | dec 是 G 的 ~72%、G 是步时 82% → dec ≈ 59% 步时；3 个 ResBlock1 减到 1 个 | **~1.65x** | 丢掉 HiFiGAN 多感受野设计，音质风险高 |
+| `upsample_initial_channel` 512→256 | dec 全通道减半 → dec conv FLOPs ~2-3x | **~1.55x** | 模型容量降一半 |
+| 以上两项叠加 | | **~2.2–2.4x** | |
+| enc_q（后验编码器）N 步后关掉 | enc_q ≈ G 的 10% | ~1.08x | 需 KL 退火配方配合 |
+| 判别器减 period（5→3）/ Lazy-D | D 仅占 12% | ~1.03x | 不值得 |
+
+## 二、ddsp6 —— GEMM 已到高效区，胶水在合成器
+post-R16 237.9ms/step 的 kernel 归属：`mm` 62.1 + `addmm` 29.1 = **GEMM 91.2ms（38%）**；
+`convolution_backward` 27.1 + `cudnn_convolution` 5.3 + depthwise 3.4 = conv 35.8ms；
+`copy_` 25.5/415、`mul` 24.6/82、`add_` 11.0/53、`native_layer_norm_backward` 8.4/28。
+
+- 整步 6.82T / 0.2379s = 28.7 TFLOPS = **40.5% MFU**（v3 时 30.5%）；若 FLOPs 全落在
+  GEMM+conv（127ms）里则是 53.7 TFLOPS = **76% MFU** —— **GEMM 已接近 70.8TF 实测峰值，
+  没有算子级空间了。**
+- `mul` 24.6ms/82 次 = **CombSub 合成器的复数滤波相乘**：`sc.real*sm*scos - sc.imag*sm*ssin`
+  等 4 乘 2 加，张量 [B,T,F]=96×257×1025 → 每个 ~400MB。Tier A 可做的：把这 6 个
+  pass 融成单个复数乘法核（5 读 2 写 = 7 pass vs 现在 ~12 pass），预计省 10–12ms。
+- `copy_` 25.5ms/415：`_AMP_LN` 残留 + autocast 边界 cast。
+- **Tier A 天花板**：把 238ms 里的 111ms 胶水全清 → 127ms → 2246 xrt（1.9x）。实际
+  可达 ~1300–1400 xrt（+10–18%）。
+- **Tier B**：LYNXNet2 深度/expansion 减半（GEMM 是 38% 步时且 92% MFU，FLOP 减半 ≈
+  **1.35x**）；diffusion 采样步数减半（若在训练路径上）≈ 1.2x。
+
+## 三、给用户的结论
+1. ddsp6 / sovits / rvc 的**算子级 Tier A 空间已基本榨干**（sovits compute 48.6% MFU、
+   ddsp6 GEMM ~76-92% MFU），本轮已交付 ddsp6 **+30.9%**、sovits/rvc +0.5%。
+2. **4–5x 只能来自 Tier B（改模型/配方）**，且最大杠杆都在 sovits/rvc 的**解码器容量**
+   （MRF num_kernels、upsample_initial_channel），两项叠加约 **2.2–2.4x**，仍到不了 5x。
+3. 若接受 Tier B，建议先做 `num_kernels 3→1`（单点最大、1.65x），用 100-step loss 曲线 +
+   音质主观测试双门控；`upsample_initial_channel` 减半作为第二档。
