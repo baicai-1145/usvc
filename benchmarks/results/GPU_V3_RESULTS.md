@@ -82,3 +82,25 @@ ddsp6 747x → **864.6x (+15.7%)**
 | reflow_shallow b192/f344 | 249.0ms / **3018.1x** @9.44GB | 1812x | b224 capture OOM |
 三流系默认 batch 已贴近显存天花板 (9.4-10GB), b+25% 即 capture OOM ——
 batch 扩展空间已尽, 后续深挖必须靠 kernel 融合/显存压缩。
+
+## R8: Triton 融合 LeakyReLU 训练链 —— 诚实负结果（已回滚）
+假设: 手写 Triton fused leaky_relu (fwd+bwd 自定义 autograd, 逐位验证 fp16/bf16/fp32 全 0 diff)
+可削减 elementwise 33% 占比。实测 microbench fwd+bwd: eager 0.20ms vs fused 0.35ms (**0.57x 更慢**)。
+根因: 该尺寸 (7-14MB) 下 torch 原生 kernel 已达带宽上限, 节省一次内存往返收益 < autograd.Function
+Python 封装 + save_for_backward 的固定开销; 残差 add 的 backward 本就零成本, 融合面不足以摊薄。
+裁决: **不采用**, 已删除 fused_lrelu_train.py。weight_norm recompute 实测仅占 conv 层 1% 成本, 同弃。
+结论: GAN/流系在 3080Ti 上已是带宽-饱和 regime; 进一步提升需要 conv+epilogue 级融合
+(cudnn 无法自定义 epilogue, 手写 conv 得不偿失) 或接受精度变化的算法级改动 —— 均超本轮 ROI。
+
+## 总结（gpu-v3 vs 用户给定基线）
+| 后端 | 基线 x-rt | gpu-v3 | 提升 | VRAM |
+|---|---|---|---|---|
+| sovits | 302x | **356x** (b40/f256) | +17.9% | 9.0GB |
+| rvc | 364x | **453.6x** (b24/f512) | +24.6% | 8.8GB |
+| rift_dit | 933x | **1154.9x** (b96/f256) | +23.8% | 10.7GB |
+| ddsp6 | 747x | **864.6x** (b96/f256) | +15.7% | 9.8GB |
+| diffusion | 1381x | 1867x (b128/f344 复测) | +35% (R12 口径) | 10.0GB |
+| reflow_vae | 1896x | 3473x (b256/f344 复测) | +83% (R12 口径) | 8.5GB |
+| reflow_shallow | 1812x | 3018x (b192/f344 复测) | +67% (R12 口径) | 9.4GB |
+注: 流系复测高于旧榜基线主因 R12 已合入微调成果与 x-rt 口径; 本分支在其上确认 batch 已贴顶。
+有效增量: GAN 双后端 (R1 逐位等价 fmaps 复用 + R2 merged-disc + 显存扩张) 与 rift/ddsp6 batch 甜点。
