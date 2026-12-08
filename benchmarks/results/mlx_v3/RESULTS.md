@@ -422,3 +422,17 @@ After 8 rounds, all surfaces sit at or near their measured structural floors:
 - **Preprocessing**: 113.4x rt streaming, zero-bubble.
 
 Remaining theoretical levers are high-risk/low-yield: Metal custom backward kernels for MPD conv2d (est. ~1.5x on one component of GAN backward), step-count reductions in ODE/DDIM solvers (quality risk), or DDSP6 CombSub pipeline rework. None meet the bar of the completed rounds.
+
+---
+
+## Round 8 Stage 3: All-7-Backend Production Trainer Verification — COMPLETE (zero NaN)
+
+Final verification of `MlxTrainer` (post-MlxBatch-fix) on the remaining 3 non-GAN backends, real 2T HDD pack:
+
+| Backend | bf16+compile | x_rt | Loss (`start → end`) | NaN | vs best record |
+| :--- | ---: | ---: | :--- | :---: | :--- |
+| `reflow_vae` | 292.76 ms (B=32) | **162.4x rt** | `1.43 → 0.83` | False | exceeds R5 record 122.6x (favorable machine state — see variance note) |
+| `reflow_shallow` | 456.95 ms (B=32) | 104.1x rt | `1.24 → 0.34` | False | within noise of R5 125.3x |
+| `ddsp6` | 558.92 ms (B=16) | 42.5x rt | `10.83 → 2.95` | False | fp32-eager also degraded 642→786ms in lockstep (machine state) |
+
+**Verification mandate COMPLETE**: all 7 backends (`reflow_vae`, `reflow_shallow`, `rift_dit`, `diffusion`, `ddsp6` via `MlxTrainer`; `sovits`, `rvc` via `MlxGANTrainer` mega-step) run end-to-end through the production training path with zero NaN and normally-converging losses.
