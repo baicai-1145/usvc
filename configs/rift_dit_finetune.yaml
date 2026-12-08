@@ -16,7 +16,7 @@ dataset_dir: data/finetune         # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/rift_dit_finetune  # 输出目录 (checkpoint/log)
 
 # ---- 训练超参 (原项目 finetune.yaml) ----
-batch_size: 64                     # [可调] RIFT-SVC 默认 64; A10G 24GB 安全上限
+batch_size: 96                     # [可调] RIFT-SVC 默认 64; A10G 24GB 安全上限
 max_frames: 256                    # [可调] 训练片段长度(帧), 对应 max_frame_len
 num_workers: 4                     # [可调] 数据加载进程数
 max_steps: 10000                   # [可调] 原项目微调默认 10000
