@@ -197,6 +197,12 @@ sovits 2×8t 上 +7.4%(1.166→1.252),与 Xeon v3 的 +5% 一致 → **部署建
 3. v3 默认形态(1t/worker 自动扩展)在本机**必然 OOM**(8 worker 都活不下来)——这本身就是
    §5 自适应默认存在的直接证据。
 
+## 6b. 测试套件状态
+- `test_cpu_local_sgd`: **5/5 PASS**
+- `test_core_data`: 9/9 PASS;`test_backend_defaults_dedup`: 3 passed 2 skipped
+- `test_ddsp6_velocity`: 3 failed —— **全部 CUDA 依赖**(`Torch not compiled with CUDA
+  enabled`),CPU-only 机器无法运行,非回归。
+
 ## 7. 复现
 
 ```bash
