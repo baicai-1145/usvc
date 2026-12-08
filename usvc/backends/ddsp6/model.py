@@ -28,6 +28,16 @@ class SwiGLU(nn.Module):
         super().__init__(); self.mode, self.dim = mode, dim
 
     def forward(self, x):
+        # gpu-v4 R15: fused silu+mul (3 DRAM passes vs eager 5). Only for the bf16/fp32
+        # training path on the last dim — the fp16 overflow-guard branch below needs the
+        # materialized halves, and non-last dims need the general split.
+        if (self.dim == -1 and x.is_cuda and torch.is_grad_enabled()
+                and x.dtype in (torch.bfloat16, torch.float32)):
+            try:
+                from ..._triton.fused_swiglu import swiglu
+                return swiglu(x)
+            except Exception:
+                pass
         out, gate = torch.split(x, x.size(self.dim) // 2, dim=self.dim)
         gate = F.silu(gate)
         if x.dtype == torch.float16:

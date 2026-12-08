@@ -272,3 +272,28 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
   重算 .weight 形成独立 autograd 子图，D/G 双 backward 穿过共享参数链必然触雷
   （"backward through the graph a second time"），非融合核本身问题。已回退。
 - 门控：sovits cl_gen 100-step 零 NaN（lg 334.97→37.61，ld 5.96→0.02，与基线收敛一致）✅
+
+
+## R14: Polyphase ConvTranspose1d —— 精确等价但**更慢**（负结果，未启用）
+- 用户提示的相位公式完全正确：convT1d(K=2S, P=S//2) == Conv1d(S*Cout, k=3, pad=1) + [T,S] 重排。
+  实测与 torch.conv_transpose1d **逐位等价**（偏差仅 1e-7~2e-3 fp32 GEMM 累加序噪声，
+  跨 C1/1→256、S=2/4/8/64 全部形状）。
+- 但 fwd+bwd 实测 **0.60–0.91x（更慢）**：S*Cout 通道膨胀令 k=3 权重里 1/3–8/9 是结构性
+  零（S=8 时 9 个 tap 里 8 个死），稠密 GEMM 反向的 MAC 数严格多于它替换掉的 indexed
+  convT 反向，再加 fill_/permute 开销。MLX 侧 6.0x 是 **grouped conv** 的另一套重构，非此式。
+- 保留在 usvc/nn/polyphase.py（带完整 docstring 与负结果说明），未接线。
+
+## R15: 融合 SwiGLU（silu+mul 单核）—— ddsp6/reflow_shallow 共享收益
+- Eager SwiGLU = split(view) + F.silu(2 pass) + mul(3 pass) = **5 个 d-size DRAM pass**；
+  融合核从**同一块 2d 缓冲**读两半（相邻→局部性极好）+ 写 d = **3 pass，省 40% 流量**。
+  反向从保存的 gate 重算 silu（不存额外激活），输出写回同布局 2d 缓冲。
+- 实测前向 1.76x（LYNXNet2 的 [96,256,2048] 形状）；本模块 autograd 双向自测 max diff 0.0625（bf16 1-ulp）。
+- ddsp6 b96/f256：253.9ms/1123.9xrt → **242.9ms/1174.8xrt**。
+- reflow_shallow 复用 ddsp6 的 LYNXNet2 → 自动共享：185.8ms/3796.1 → **4126.9 xrt（+8.7%）**，
+  峰值 7.74GB。
+- 门控：ddsp6 100-step 零 NaN（15.81→0.60）✅
+
+## 附：Mel-STFT 复用（用户点名项）—— 已核实为**伪需求**
+`y_mel = slice_mel(spec_to_mel(batch.mel))` 虽然每步都重算且只依赖静态 batch，
+但实测仅 **169us/step**（占 311ms 步时的 0.05%）；`y_hat_mel`（依赖生成音频，无法预计算）
+322us。两者合计 <0.2%，即便完全消除也无感 —— 不值得动。
