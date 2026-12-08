@@ -68,7 +68,7 @@ backend_opts:
                                      #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                      #   G fwd1次+D fwd/bwd/step+G fwd/bwd/step 单图冻结内核序列,
                                      #   捕获失败自动回退 eager; 配 lr scheduler 时自动禁用)
-  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+  fused_disc: true                   # [可调] Triton 融合判别器链。gpu-v4 R7: CUDA graph 下 +5%
                                      #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
                                      #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
                                      #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;
