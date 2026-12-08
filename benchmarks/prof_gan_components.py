@@ -96,7 +96,10 @@ def main():
         val, grads = jvag(pg, pd, b)
         g_model.update(pg)
         d_model.update(pd)
-        return val
+        # force grads into outputs (otherwise mx.compile DCEs the backward)
+        flat = mopt.tree_flatten((grads[0], grads[1]))
+        gsum = sum((g.astype(mx.float32) ** 2).sum() for _, g in flat)
+        return val, gsum
     res["joint_vag_ms"] = round(timeit(mx.compile(joint_step, inputs=state, outputs=state), batch), 2)
 
     # 4. mel-only fwd+bwd on wave_gen (isolate STFT backward cost)
@@ -112,7 +115,7 @@ def main():
         def mel_loss(w):
             return mel_spectrogram(w, n_fft, n_mels, sr, hop, 2048, 0.0, fmax).sum()
         v, g = mx.value_and_grad(mel_loss)(wav)
-        return v
+        return v, (g * g).sum()   # force backward materialization
     res["gen_plus_mel_bw_ms"] = round(timeit(mx.compile(mel_bw, inputs=state, outputs=state), batch), 2)
 
     print(f"[{backend}] " + "  ".join(f"{k}={v}" for k, v in res.items()), flush=True)

@@ -89,15 +89,38 @@ class MultiPeriodDiscriminator(nn.Module):
             DiscriminatorP(i, use_spectral_norm=use_spectral_norm) for i in periods
         ]
 
-    def __call__(self, y, y_hat, *, stop_grad_real: bool = False):
+    def __call__(self, y, y_hat, *, stop_grad_real: bool = False,
+                 split_real: bool = False, real_out: tuple | None = None):
         """Run all sub-discriminators on (y, y_hat).
 
         - stop_grad_real=False (D_step): concatenates [y, y_hat] into a single 2*B pass.
         - stop_grad_real=True (G_step): runs y separately under stop_gradient so backward
           computes dX ONLY for y_hat (1*B instead of 2*B; saves ~105-111ms/step, bit-exact).
+        - real_out=(y_d_rs, fmap_rs): skip the real-data forward entirely and reuse
+          precomputed outputs (bit-exact when produced from numerically identical weights;
+          used by the joint mega-step to eliminate the duplicated real forward).
         """
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
-        if stop_grad_real:
+        if real_out is not None:
+            pre_r, pre_fr = real_out
+            for i, d in enumerate(self.discriminators):
+                y_d_g, fmap_g = d(y_hat)
+                y_d_rs.append(pre_r[i])
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(pre_fr[i])
+                fmap_gs.append(fmap_g)
+        elif split_real:
+            # separate real/fake passes at B each (NOT concatenated) so the
+            # real subgraph is structurally identical to a reuse site and
+            # mx.compile's merge can dedupe it across loss branches.
+            for d in self.discriminators:
+                y_d_r, fmap_r = d(y)
+                y_d_g, fmap_g = d(y_hat)
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
+        elif stop_grad_real:
             y_sg = mx.stop_gradient(y)
             for d in self.discriminators:
                 y_d_r, fmap_r = d(y_sg)
