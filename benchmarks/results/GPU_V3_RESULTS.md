@@ -64,3 +64,11 @@ f768/b32 激活超限, 与碎片无关。
 | b128/f256 | — | — | — | capture OOM → eager, 无效 |
 rift_dit 933x → **1154.9x (+23.8%)**; GPU util 43% 表明 replay 内仍有 kernel 间隙,
 QKV 合并/AdaLN 融合是后续深挖方向。
+
+## R6: ddsp6 batch 扩展（b96/f256 甜点）
+| 配置 | ms/step | x-rt | VRAM |
+|---|---|---|---|
+| b64/f256 基线 | 223.5 | 843.3 | 6.86GB |
+| b96/f256 | 328.7 | **864.6** | 9.79GB ✅ |
+| b128/f256 | — | — | capture OOM |
+ddsp6 747x → **864.6x (+15.7%)**
