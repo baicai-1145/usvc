@@ -131,3 +131,88 @@ def cl_readonly_ok() -> bool:
     推理路径启用。
     """
     return os.environ.get("USVC_CPU_NO_CL", "") == ""
+
+
+def physical_cores() -> int:
+    """Physical core count (SMT siblings collapse to one core).
+
+    /proc/cpuinfo lists (physical id, core id) per logical CPU on Linux; the distinct
+    pair count is the physical core count. Falls back to ``os.cpu_count()`` when the
+    file is unavailable (macOS/Windows), where it then over-counts SMT.
+    """
+    try:
+        cores = set()
+        phys = None
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                if line.startswith("physical id"):
+                    phys = line.split(":", 1)[1].strip()
+                elif line.startswith("core id") and phys is not None:
+                    cores.add((phys, line.split(":", 1)[1].strip()))
+        if cores:
+            return len(cores)
+    except OSError:
+        pass
+    import os
+    return max(1, (os.cpu_count() or 1))
+
+
+def default_pp_procs() -> int:
+    """Worker count for the preprocessing process fan-out.
+
+    Measured on Xeon Gold 6248 (6 physical / 12 logical), 400 clips, otherwise identical:
+        procs=6  (physical only)  214.1 s  ->  9.46x realtime
+        procs=9  (6 physical + 3 HT siblings)  180.9 s  ->  11.19x realtime
+    torch's intra-op parallelism contributes little at 1 thread/worker, so the HT siblings
+    are worth ~1.18x here. 1.5x physical is the measured sweet spot; oversubscribing to
+    all logical CPUs (2x physical) regresses because the siblings then compete for the
+    same execution units. Override with USVC_CPU_PP_PROCS.
+    """
+    import os
+    phys = physical_cores()
+    logical = os.cpu_count() or phys
+    return max(2, min(logical, int(round(phys * 1.5))))
+
+
+# ---- cross-generation BF16 detection (Phase CPU-v3 R13) ----
+# Cascade Lake (this box) has AVX512-VNNI but NOT avx512_bf16/amx_bf16, and bf16 measured
+# 2x SLOWER there (no hardware instruction -> emulation): conv2d nhwc bf16 21.78 ms vs
+# fp32 13.77 ms. Newer Xeon (Cooper Lake+/Sapphire Rapids) and EPYC (Zen4+) DO have native
+# bf16 (and AMX on SPR), where it is a real 2x-4x win. So the precision must be PROBED, not
+# assumed: this box keeps fp32 passthrough, newer hardware unlocks bf16 automatically.
+_ISA_FLAGS = {"cache": None}
+
+
+def cpu_isa_flags() -> set:
+    """Lowercased /proc/cpuinfo `flags`/`Features` set (empty when unavailable)."""
+    if _ISA_FLAGS["cache"] is not None:
+        return _ISA_FLAGS["cache"]
+    flags = set()
+    try:
+        with open("/proc/cpuinfo") as f:
+            for line in f:
+                low = line.lower()
+                if low.startswith("flags") or low.startswith("features"):
+                    flags = {x.lower() for x in line.split(":", 1)[1].split()}
+                    break
+    except OSError:
+        pass
+    _ISA_FLAGS["cache"] = flags
+    return flags
+
+
+def cpu_bf16_supported() -> bool:
+    """True only on hardware with NATIVE bf16 (avx512_bf16 or amx_bf16)."""
+    f = cpu_isa_flags()
+    return bool({"avx512_bf16", "amx_bf16", "amx_bf16_tile"} & f)
+
+
+def cpu_bf16_reason() -> str:
+    """Human-readable probe result, for logs/benchmark reports."""
+    f = cpu_isa_flags()
+    if not f:
+        return "unknown (no /proc/cpuinfo flags)"
+    hits = sorted({"avx512_bf16", "amx_bf16", "amx_bf16_tile"} & f)
+    if hits:
+        return f"native bf16 available ({', '.join(hits)})"
+    return "no native bf16 (avx512_bf16/amx absent) -> fp32 passthrough is optimal"

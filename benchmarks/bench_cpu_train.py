@@ -29,9 +29,71 @@ def cfg_for(backend: str):
     return f if f.exists() else CFG_DIR / "rift_dit_finetune.yaml"
 
 
+def _make_local_sync():
+    """Local-SGD callback factory (Lightning import kept local to this module's helpers).
+
+    Averages parameters across gloo ranks every ``every`` steps using ONE bucketed
+    all_reduce over the module's trainable parameters. Measured collective cost on this
+    machine is 15-143 ms for 8-40 MB payloads, so ``every=1`` (mini-batch SGD, DDP
+    semantics) stays cheap, while ``every>1`` gives Local-SGD.
+
+    Why not Lightning ``strategy="ddp"``: it costs 1.7x (reflow_vae) to 6.9x (sovits)
+    throughput on CPU, because it rebuilds gradient buckets / barriers / broadcasts every
+    step, and GAN backends force ``find_unused_parameters=True`` which rebuilds buckets
+    EVERY step (measured sovits 37 s/step). A single flat bucket avoids all of that.
+    """
+    from lightning.pytorch.callbacks import Callback
+
+    class _LocalSync(Callback):
+        def __init__(self, every: int = 1):
+            super().__init__()
+            self.every = max(1, int(every))
+            self._buf = None
+            self.synced = 0
+
+        def on_train_batch_end(self, trainer, pl_module, *a, **k):
+            import torch
+            import torch.distributed as dist
+            if not dist.is_initialized():
+                return
+            if (trainer.global_step + 1) % self.every != 0:
+                return
+            ps = [p for p in pl_module.parameters() if p.requires_grad]
+            if not ps:
+                return
+            n = sum(p.numel() for p in ps)
+            if self._buf is None or self._buf.numel() != n:
+                self._buf = torch.zeros(n, dtype=torch.float32)
+            with torch.no_grad():
+                off = 0
+                for p in ps:
+                    m = p.numel()
+                    self._buf[off:off + m].copy_(p.detach().reshape(-1).float())
+                    off += m
+                dist.all_reduce(self._buf, op=dist.ReduceOp.SUM)
+                self._buf /= dist.get_world_size()
+                off = 0
+                for p in ps:
+                    m = p.numel()
+                    p.copy_(self._buf[off:off + m].view_as(p).to(p.dtype))
+                    off += m
+            self.synced += 1
+
+    return _LocalSync
+
+
 def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: int,
               precision: str, num_workers: int, warmup: int = 3,
-              backend_opts_extra: dict = None) -> dict:
+              backend_opts_extra: dict = None, ddp_devices: int = 1,
+              local_sgd_every: int = 0, served_batch_size: int = 0) -> dict:
+    """Train one backend on CPU and report throughput.
+
+    ddp_devices > 1 switches Lightning to REAL gloo data-parallel: ``devices=N`` with
+    ``strategy="ddp"`` spawns N worker processes, each with its own rank shard of the
+    dataloader and a true allreduce of gradients — i.e. one effective batch of
+    ``batch_size * N``, not N independent replicas. That is what makes the loss curve
+    comparable to a single process with the same effective batch size.
+    """
     import lightning.pytorch as pl
     from lightning.pytorch.callbacks import Callback
     from torch.utils.data import DataLoader
@@ -70,7 +132,17 @@ def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: in
         dtr.encoder_kind = wk
         dtr._units_dir = dtr.dataset_dir / "units" / wk / cfg.feature_hashes.get("units", "")
 
-    dl = DataLoader(dtr, batch_size=cfg.batch_size, shuffle=True, num_workers=cfg.num_workers,
+    if local_sgd_every:
+        # each rank consumes a DISTINCT shard (true data parallelism), then our callback
+        # averages parameters every `local_sgd_every` steps.
+        import torch.distributed as dist
+        from torch.utils.data import DistributedSampler
+        sampler = DistributedSampler(dtr, num_replicas=dist.get_world_size(),
+                                     rank=dist.get_rank(), shuffle=True, drop_last=True)
+    else:
+        sampler = None
+    dl = DataLoader(dtr, batch_size=cfg.batch_size, shuffle=sampler is None,
+                    sampler=sampler, num_workers=cfg.num_workers,
                     persistent_workers=cfg.num_workers > 0, collate_fn=svc_collate,
                     drop_last=True, pin_memory=False)
     module = b.build_module(cfg)
@@ -92,10 +164,24 @@ def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: in
                 pass
 
     timer = StepTimer()
+    cbs = [timer]
+    if local_sgd_every:
+        cbs.append(_make_local_sync()(local_sgd_every))
+    _ddp = 1 if local_sgd_every else int(ddp_devices or 1)
     trainer = pl.Trainer(
-        max_epochs=None, max_steps=steps, accelerator="cpu", devices="auto",
+        max_epochs=None, max_steps=steps, accelerator="cpu",
+        devices=_ddp if _ddp > 1 else "auto",
+        # GAN backends (sovits/rvc) never touch the discriminator in the generator's
+        # backward and vice versa -> DDP must tolerate unused params, else Lightning
+        # raises _rebuild_buckets INTERNAL ASSERT (reproduced on sovits).
+        strategy=("ddp_find_unused_parameters_true" if _ddp > 1 else "auto"),
+        # distributed sampler MUST be on for DDP: it shards the dataset so each rank
+        # processes a distinct 1/N slice (true data parallelism). Leaving it off makes
+        # every rank iterate the full dataset — duplicated work plus sync = 2x slower
+        # (measured 1910 ms/step before the fix).
+        use_distributed_sampler=True,
         precision=cfg.precision,
-        callbacks=[timer], logger=False, enable_checkpointing=False,
+        callbacks=cbs, logger=False, enable_checkpointing=False,
         enable_progress_bar=False, num_sanity_val_steps=0, limit_val_batches=0,
         check_val_every_n_epoch=None, enable_model_summary=False, log_every_n_steps=10**9,
     )
@@ -111,10 +197,12 @@ def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: in
     return {
         "backend": backend, "precision": precision, "batch_size": batch_size,
         "max_frames": max_frames, "num_workers": num_workers,
+        "local_sgd_every": local_sgd_every, "served_batch_size": served_batch_size or batch_size,
         "global_step": int(trainer.global_step),
         "ms_per_step_median": round(statistics.median(times) * 1000, 1),
         "ms_per_step_mean": round(mean * 1000, 1),
-        "x_realtime": round(batch_size * max_frames * hop / meta.sr / mean, 4),
+        "x_realtime": round((served_batch_size or batch_size) * max_frames * hop
+                            / meta.sr / mean, 4),
         "losses_nan_free": nan_free,
         "losses": [round(l, 3) for l in timer.losses[:8]],
         "wall_s": round(wall, 1),
