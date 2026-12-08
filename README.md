@@ -151,20 +151,22 @@ All benchmarks below are measured on real M4Singer audio with strict quality gat
 | `rvc` | **454× rt** | 8.80 GB | **149× rt** | 0.0067 |
 | `sovits` | **356× rt** | 9.00 GB | **207× rt** | 0.0048 |
 
-### 2. Pure CPU (Xeon Gold 6248, 6c/12t AVX-512, `CUDA_VISIBLE_DEVICES=""`)
+### 2. Pure CPU (Xeon Gold 6248 6c/12t AVX-512 & Dual EPYC 7532 64c / 8-NUMA AVX2, `CUDA_VISIBLE_DEVICES=""`)
 
-- **Preprocessing (400 clips, `fcpe`)**: `690.3s → 158.9s` (**12.74× realtime**, **4.34× speedup**) via `contentvec`+`tta2x` structural dedup, OpenVINO FP32 ContentVec & FCPE, shared mel/spec STFT, and SMT-aware multiprocessing.
-- **Training (7/7 zero-NaN, CLI `--cpu-procs 3` Local-SGD)** & **Inference (6/6 PASS, persistent pool `--batch --cpu-procs 3` up to 3.31× rt on SoVITS)**, plus automatic `avx512_bf16`/`amx_bf16` detection on newer CPUs:
+- **Preprocessing (400 clips, `fcpe`)**:
+  - **Xeon Gold 6248 (6c/12t)**: `690.3s → 158.9s` (**12.74× realtime**, **4.34× speedup**) via `contentvec`+`tta2x` structural dedup, OpenVINO FP32 ContentVec & FCPE, shared mel/spec STFT, and SMT-aware multiprocessing.
+  - **Dual EPYC 7532 (64c / 8-NUMA, 15 GiB RAM)**: **`20.55× realtime`** (**3.0×** vs legacy 4×1t; NUMA + RAM-aware adaptive scheduling prevents OOM on low-RAM many-core hosts, plus `libgomp` `forkserver` deadlock fix).
+- **Training (7/7 zero-NaN, CLI `--cpu-procs` Local-SGD)** & **Inference (6/6 PASS, persistent pool `--batch --cpu-procs`)**, plus automatic `avx512_bf16`/`amx_bf16` detection on newer CPUs:
 
-| Backend | CPU Train (3×2t Local-SGD) | Train speedup | CPU Infer | Infer speedup |
-|---------|----------------------------|---------------|-----------|---------------|
-| `reflow_vae` | **16.63× rt** (`+jemalloc` 17.44×) | 1.75–1.84× | **2.08× rt** (RTF 0.480) | 5.9× |
-| `reflow_shallow` | **15.46× rt** | 1.38× | — | — |
-| `rift_dit` | **8.09× rt** | 1.82× | **0.87× rt** (RTF 1.154) | 15.7× |
-| `ddsp6` | **5.76× rt** | 1.45× | **1.51× rt** (RTF 0.662) | 8.5× |
-| `diffusion` | **5.01× rt** | 2.10× | **1.78× rt** (RTF 0.561) | 8.4× |
-| `sovits` | **1.01× rt** (realtime!) | 2.73× | **2.10× rt** (RTF 0.477) | 5.7× |
-| `rvc` | **0.74× rt** | 1.89× | **1.21× rt** (RTF 0.828) | 3.7× |
+| Backend | Xeon Train (3×2t) | EPYC 7532 Train (4×8t / 2×8t) | Xeon Infer | Infer speedup |
+|---------|-------------------|-------------------------------|------------|---------------|
+| `reflow_shallow` | **15.46× rt** | **25.51× rt** (4×8t) | — | — |
+| `reflow_vae` | **16.63× rt** (`+jemalloc` 17.44×) | **22.96× rt** (4×8t) | **2.08× rt** (RTF 0.480) | 5.9× |
+| `diffusion` | **5.01× rt** | **13.55× rt** (4×8t) | **1.78× rt** (RTF 0.561) | 8.4× |
+| `rift_dit` | **8.09× rt** | **9.52× rt** (4×8t) | **0.87× rt** (RTF 1.154) | 15.7× |
+| `ddsp6` | **5.76× rt** | **2.06× vs 1-proc** (4×8t) | **1.51× rt** (RTF 0.662) | 8.5× |
+| `sovits` | **1.01× rt** | **1.17× rt** (2×8t, `+jemalloc` +7.4%) | **2.10× rt** (pool 3.31×) | 5.7× |
+| `rvc` | **0.74× rt** | **0.94× rt** (2×8t) | **1.21× rt** (RTF 0.828) | 3.7× |
 
 ### 3. Apple Silicon M4 (MLX + Hand-Written Metal Kernels + 2T External HDD)
 
