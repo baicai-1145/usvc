@@ -138,18 +138,22 @@ All benchmarks below are measured on real M4Singer audio with strict quality gat
 
 ### 1. NVIDIA RTX 3080 Ti (Zero `torch.compile`, Zero Quantization)
 
-- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe`)**: `364.3s → 49.9s` (**798× realtime**, **7.3× speedup**); feature disk `2.17 → 0.102 GB/h` (**21.3× smaller**), total packed dataset `0.248 GB/h` (**12× smaller**).
-- **Training (7/7 full-step CUDA Graph + `bf16` + `CL-train` + optional Triton fused kernels + `mmap` pack, zero NaN)** & **Inference (6/6 default `fp16` + CUDA Graph)**:
+- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe`)**: `364.3s → 49.9s` (**798× realtime** — **20×–86× faster** than upstream projects' `9.3×–39.8× rt`); feature disk `2.17 → 0.102 GB/h`, total packed dataset `0.248 GB/h` (**5.1×–8.5× smaller** than upstream `1.27–2.11 GB/h`).
+- **Training (7/7 full-step CUDA Graph + `bf16` + `CL-train` + optional Triton fused kernels + `mmap` pack, zero NaN)** & **Inference (6/6 default `fp16` + CUDA Graph)** — compared against unmodified upstream repos (default out-of-the-box configs on the same RTX 3080 Ti & M4Singer audio):
 
-| Backend | Train speed | Train VRAM | Infer speed | Infer RTF |
-|---------|-------------|------------|-------------|-----------|
-| `reflow_vae` | **4,693× rt** | 9.25 GB | **~200× rt** | 0.0050 |
-| `reflow_shallow` | **4,127× rt** | 7.72 GB | — (enhancer) | — |
-| `diffusion` | **2,056× rt** | 10.0 GB | **146× rt** | 0.0068 |
-| `rift_dit` | **1,839× rt** | 6.99 GB | **196× rt** | 0.0051 |
-| `ddsp6` | **1,261× rt** | 7.52 GB | **104× rt** (4-step) | 0.0096 |
-| `rvc` | **458× rt** | 8.61 GB | **149× rt** | 0.0067 |
-| `sovits` | **383× rt** | 8.65 GB | **207× rt** | 0.0048 |
+| Backend | Train speed | Train vs Upstream | Train VRAM | Infer speed (RTF) | Infer vs Upstream |
+|---------|-------------|-------------------|------------|-------------------|-------------------|
+| `reflow_vae` | **4,693× rt** | **7.3×** (vs 639×) | 9.25 GB | **~200× rt** (0.0050) | **17.4×** (vs 11.5×) |
+| `reflow_shallow` | **4,127× rt** | — | 7.72 GB | — (enhancer) | — |
+| `diffusion` | **2,056× rt** | **3.0×** (vs 683×) | 10.0 GB | **146× rt** (0.0068) | **42.9×** (vs 3.4×) |
+| `rift_dit` | **1,839× rt** | **6.1×** (vs 300×) | 6.99 GB | **196× rt** (0.0051) | **115×**¹ (vs 1.7×) |
+| `ddsp6` | **1,261× rt** | **1.9×** (vs 662×) | 7.52 GB | **104× rt** (0.0096) | **3.2×** (vs 32.5×) |
+| `rvc` | **458× rt** | **57.3×**² (vs 8.0×) | 8.61 GB | **149× rt** (0.0067) | **64.8×**³ (vs 2.3×) |
+| `sovits` | **383× rt** | **116.1×**² (vs 3.3×) | 8.65 GB | **207× rt** (0.0048) | **7.9×** (vs 26.1×) |
+
+> ¹ Upstream RIFT-SVC defaults to 32 ODE steps with dual CFG; speedup includes both kernel/CUDA-Graph gains and default step/CFG differences.  
+> ² Upstream `so-vits-svc 4.1` defaults to `batch_size=6` in `fp32` (10.2 GB VRAM) and `RVC` to `batch_size=8`; `usvc` unlocks VRAM-saturated batches via `bf16` + activation compression + CUDA Graphs.  
+> ³ End-to-end RVC inference speedup is 64.8× (`2.9s` vs `45ms`); synthesis-only speedup is ~11× (`740ms`).
 
 ### 2. Pure CPU (Xeon Gold 6248 6c/12t AVX-512 & Dual EPYC 7532 64c / 8-NUMA AVX2, `CUDA_VISIBLE_DEVICES=""`)
 
