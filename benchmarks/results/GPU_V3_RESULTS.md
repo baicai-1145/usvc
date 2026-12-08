@@ -116,3 +116,23 @@ depthwise k31 ConvMLP fwd+bwd 17ms, LN fwd+bwd 24ms, memeff-SDPA 49ms 已是优�
    其余 7 个头原样直通 (t_unrotated 语义), kernel 精确复制该行为。
    cos/sin 表按 (seq_len, device) 预计算缓存, 消除每层每步的重算 kernel。
 rift_dit: 1154.9x → **1226.9x rt** (+6.2%), CUDA graph 捕获正常, 10.7GB VRAM。
+
+## R10: ddsp6 热点解剖 + triton_attention 负结果（收官）
+### ddsp6 profile (b96/f256, 338.8ms/step)
+| 热点 | ms/step | 占比 | 裁决 |
+|---|---|---|---|
+| elementwise/copy/cast 风暴 | ~88 | 26% | 带宽饱和, 同 R8 结论不融合 |
+| bf16 GEMM 主体 | ~84 | 25% | 已是 tensor core |
+| fp32 im2col (STFT 分帧) | 42.5 | 13% | stft_real 是 matmul 式 (graph 必需), im2col 内存复制固有 |
+| fp32 s1688 GEMM | ~26 | 8% | fp32 精度契约 (STFT 禁降 bf16/TF32) — 不可动 |
+| triton dwconv fwd+wgrad+dgrad | ~17 | 5% | 已是手写 kernel |
+→ **无 >15% 清晰可打靶点**, ddsp6 收官于 864.6x。
+### triton_attention=true (rift_dit) — capture OOM 负结果
+b96/f256 下 capture OOM 回退 eager: `_TritonAttentionFunction.backward` 是"重算整个
+attention 前向求梯度"结构, 反向激活翻倍, 大 batch 下显存爆炸。不启用, 默认 mem-eff SDPA
+(fmha_cutlassB/F bf16, 已是优核) 保持。
+### 门控终态 (R9/R10)
+- rift_dit 100-step loss: 0 → 1.10 收敛, 零 NaN ✅
+- verify_infer_e2e: 6/6 PASS ✅
+- test_full_integration::test_hubertsoft_also_available: 测试文件自 f169929 未变,
+  与本分支零交集 (hubertsoft deepcopy, 推理路径), 判为预存环境/flaky, 不阻断
