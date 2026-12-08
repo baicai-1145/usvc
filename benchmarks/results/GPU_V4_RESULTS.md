@@ -113,3 +113,73 @@ dwconv wgrad 8.1ms + elementwise 残余 ~50ms —— 下一轮靶点：ConvMLP d
 ### 自定义 CUDA depthwise（usvc/_cuda/dwconv_k.cu）—— 进行中
 - fwd/dgrad smem-tile kernel 已达 2.7ms/pass（native 4.2ms，地板 0.44ms 还有空间）；
   wgrad 首版 atomic 设计错误且慢（104ms），重写中 —— cudnn CL 已够用，先不阻塞主线。
+
+
+## R7: fused_disc 在 CUDA graph 时代复审翻案（sovits b40 恢复 + 提速）
+- Phase-4-R7 曾在 eager 模式否决 fused_disc（启动开销淹没 kernel 收益）。CUDA graph
+  replay 冻结启动开销后重测：sovits b32 286.7→272.7ms，**b40 重新可捕获**（8.72-8.77GB，
+  v3 在此机器已 OOM）311.9ms/**381.2 xrt（vs v3 的 356x，+7.1%）**；
+  rvc b24 312.8→300.7ms（427.6→444.7 xrt，+4.0%）。
+- 两配置默认开启 fused_disc: true；60/100-step 零 NaN 收敛验证通过。
+- eager/fp32/CPU 路径走 `_disc_*_eager` 原样回退（非 autocast 自动 bypass）。
+
+## R8: diffusion triton_dwconv 默认开启
+- Triton dwconv1d（k7 dilation 1/2/4/8）：fwd+bwd 1275-1283us vs native 1743-1884us（1.4x）。
+- diffusion b128/f344：270.6→248.7ms（1889→**2055.5 xrt，+8.8%**），100-step 零 NaN（1.00→0.72）。
+
+## R9: reflow_vae batch 再扩张（激活压缩红利）
+- b320/f344 捕获成功（10.37GB）：272.3ms/**4693.0 xrt**（vs v3 的 3776.6，**+24.2%**）。
+
+## cuDNN-frontend 融合 —— 诚实负结果（sm86 epilogue 引擎损坏）
+- conv+bias+leaky/relu/sigmoid/tanh epilogue 融合：在 sm86 上 NHWC 计划可构建、可执行，
+  但**输出数值错误**（eng7 runtime fusion 引擎；conv/bias 单独正确，串任何 activation
+  epilogue 即产出错乱值，fp16/bf16 同现，非布局误解——已用逐点对照验证）。
+  conv-only / bias-only / pointwise-only 全部正确 ⇒ 确为 epilogue 融合引擎 bug（或
+  未文档化的 sm86 限制）。dgrad/wgrad 独立可用（无 epilogue 融合空间）。
+- 裁决：cuDNN-frontend epilogue 路线在 sm86 不可用，转入 Triton 自有融合（fused_conv1d
+  / disc_chain / dwconv 系列），cudnn_fused.py 保留 probe 与正确的 conv-only 路径备用。
+
+## 自定义 CUDA depthwise —— 部分成功，未采用（诚实记录）
+- fwd/dgrad smem-tiled ILP 版本 2.3-2.8ms/pass（vs native 4.2ms）；wgrad register-swept
+  确定版 3.6ms 正确（rel 1e-3 级 fp32 归约噪声）。合计 ~8.4-9.3ms vs cudnn-CL 8.1ms ——
+  **不优于已集成的 cudnn-CL 路径**，未接线；代码保留在 usvc/_cuda/ 供后续 shape 研究。
+- Triton channels-last-native dwconv（消除转置拷贝）：fwd 1.58ms 达标，
+  但 wgrad 并行/串行两版均 16-20ms（compute-bound bf16 元素面），弃用。
+
+## 中期汇总（graph-replay，同机同口径 vs gpu-v3）
+| 后端 | v3 x-rt | v4 当前 x-rt | 提升 | 配置 |
+|---|---|---|---|---|
+| sovits | 356.0 | **381.2** | +7.1% | b40/f256 fused_disc |
+| rvc | 453.6 | 444.7* | -2%* | b24/f512 fused_disc（*b28/32 OOM，fused 链显存换时间权衡中） |
+| rift_dit | 1154.9 (1263.7 复测) | **1648.7** | +30.5%/+42.7% | b96/f256，b112 1546 备选 |
+| ddsp6 | 864.6 | 880.5 | +1.8% | b96/f256（未动，im2col 42ms 是下个靶点） |
+| diffusion | 1867.4 | **2055.5** | +10.1% | b128/f344 triton_dwconv |
+| reflow_vae | 3473.5 | **4693.0** | +35.1% | b320/f344 新顶点 |
+| reflow_shallow | 3018.1 | 3140.7 | +4.1% | b192/f344（LYNXNet2 共享 dwconv 红利） |
+注: rvc v4 数字为 fused_disc 开启态（v3 为关闭态）；sovits/rvc 的 GAN 步结构含
+2x 判别器前向，fused_disc 的 kernel 收益 > 其显存占用代价的判据在 b24 成立、b28+ 反向。
+
+
+## R10: ddsp6/reflow_shallow k31 depthwise 路由 cudnn-CL (+2.5%/+20.8%)
+- ddsp6/reflow_shallow 共用 LYNXNet2 `_TritonDepthwiseConv1d`(k31) —— 旧 Triton dwconv1d
+  在长 kernel 是输家（静态循环串行加载）。按 K≥15 路由到 cudnn channels-last conv2d
+  depthwise（与 R3b 同路径），K7 小 kernel 保留 Triton。
+- ddsp6 b96/f256：880.5 → **902.7 xrt**（316.1ms，9.37GB）
+- reflow_shallow b192/f344：3140.7 → **3796.1 xrt**（202.0ms，8.89GB，+25.7% vs v3 的 3018）；
+  b224 饱和（3788）。
+- 门控：ddsp6 100-step 零 NaN（15.83→1.17）；reflow_shallow 100-step 零 NaN（1.74→0.96）✅
+- sovits b44 顶点确认：342.6ms/381.7xrt（与 b40 持平，批扩展饱和）——b40 为生产配置。
+
+## 中期汇总 v2（graph-replay，同机同口径 vs gpu-v3）
+| 后端 | v3 x-rt | v4 x-rt | 提升 |
+|---|---|---|---|
+| sovits | 356.0 | **381.2** (b40) | +7.1% |
+| rvc | 453.6 | 444.7 (b24 fused) | -2.0% ⚠️ |
+| rift_dit | 1226.9 (v3 R9) | **1648.7** (b96) | +34.4% |
+| ddsp6 | 864.6 | **902.7** (b96) | +4.4% |
+| diffusion | 1867.4 | **2055.5** (b128) | +10.1% |
+| reflow_vae | 3473.5 | **4693.0** (b320) | +35.1% |
+| reflow_shallow | 3018.1 | **3796.1** (b192) | +25.8% |
+rvc 负项说明：fused_disc 在 rvc 的收益(+4% 速度)不抵其 NHWC 激活显存（b28/32 均 OOM），
+v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保持关闭、仅 sovits 开启，
+或等 R11+ 的激活压缩再评。
