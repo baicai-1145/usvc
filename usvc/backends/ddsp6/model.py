@@ -77,6 +77,16 @@ class _TritonDepthwiseConv1d(nn.Module):
         self._triton = None
 
     def forward(self, x):
+        K = self.weight.shape[-1]
+        # gpu-v4 R10: at k31 the fastest correct path on sm86 is cudnn's channels-last
+        # conv2d depthwise (fwd+bwd 8.1ms vs native 17.8ms at conformer shapes; the
+        # triton dwconv1d kernel loses at long kernels). k7 shapes (diffusion) keep the
+        # triton kernel which wins there.
+        if x.is_cuda and torch.is_autocast_enabled() and K >= 15 and x.dim() == 3:
+            x4 = x.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            w4 = self.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            y4 = F.conv2d(x4, w4, self.bias, padding=(0, K // 2), groups=x.shape[1])
+            return y4.squeeze(2)
         if self._triton is not False:
             if self._triton is None:
                 try:
@@ -86,10 +96,10 @@ class _TritonDepthwiseConv1d(nn.Module):
                     self._triton = False
             if self._triton is not False and x.is_cuda:
                 try:
-                    return self._triton(x, self.weight, self.bias, 1)
+                    return self._triton(x.contiguous(), self.weight, self.bias, 1)
                 except Exception:
                     self._triton = False
-        return F.conv1d(x, self.weight, self.bias, padding=self.weight.shape[-1] // 2, groups=x.shape[1])
+        return F.conv1d(x, self.weight, self.bias, padding=K // 2, groups=x.shape[1])
 
 
 class LYNXNet2Block(nn.Module):
