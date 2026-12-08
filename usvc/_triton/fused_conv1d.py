@@ -275,7 +275,7 @@ def conv1d_dgrad(dy, w, dil, pad, leak_pre=None, slope=LRELU_SLOPE, cfg=None):
     B, C, T = dy.shape
     K = w.shape[2]
     dy = dy.contiguous()
-    w = w.contiguous()
+    w = w.contiguous().to(dy.dtype)
     dx = torch.empty_like(dy)
     if cfg is None:
         cfg = _pick_cfg(C, T, K, dy.dtype)
