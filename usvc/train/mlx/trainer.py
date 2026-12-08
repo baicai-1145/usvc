@@ -31,8 +31,11 @@ class MlxTrainer:
             self.model.set_dtype(self._mx_dtype)
         self._compile_step = bool(compile_step)
         self._state = [self.model.state, self.optimizer.state, mx.random.state]
+        from .dataset import MlxBatch
+        def _wrap(b):
+            return MlxBatch(b) if isinstance(b, dict) and not isinstance(b, MlxBatch) else b
         self._val_and_grad = nn.value_and_grad(
-            self.model, lambda b: self.loss_fn(self.model, b)
+            self.model, lambda b: self.loss_fn(self.model, _wrap(b))
         )
         self._compiled_fn = None
         if self._compile_step:
