@@ -483,6 +483,45 @@ Local-SGD 3×2t / reflow_vae / 每步同步,仅改环境变量:
   而这些模型是"大量小 conv + 高频 barrier",睡眠唤醒开销直接吃掉全部收益;
   绑核又让 3 进程 × 2 线程落进重叠的核集。**因此不要对纯 CPU 训练用这两个变量。**
 
+## 7n. R13: torch.jit freeze/fusion —— 实测**无收益**(负结果)+ BF16 跨代探测
+
+### torch.jit.trace + freeze + optimize_for_inference(纯 FP32,非 INT8,非 torch.compile)
+
+在两种"融合最该有收益"的架构上实测(2 线程,严格串行):
+
+| 架构 | eager | JIT freeze | 加速 | 精度 |
+|---|---|---|---|---|
+| NSF-HiFiGAN 声码器(conv 栈,74% conv) | 591.2 ms | 755.7 ms | **0.78x(更慢)** | maxΔ 2.0e-5 |
+| FCPE conformer(Linear+GELU 密集) | 52.8 ms | 55.9 ms | **0.94x(更慢)** | maxΔ 7.6e-5 |
+
+**结论:不接入。** 原因与之前所有测量一致:
+- oneDNN 的 FP32 conv 已按形状自动选最优 kernel/布局,**JIT 的 CPU fuser 无法再融合出更强的核**;
+- JIT 主要省的是 **Python 调度开销**,而本项目已证明调度不是瓶颈(ResBlock 原地算子
+  实测 1.00x、dispatch 优化无感);
+- `optimize_for_inference` 反而引入 shape 特化/预打包的额外开销,所以净效应是变慢。
+
+因此"JIT freeze 对任意微调权重零成本提速"在本项目 **不成立**,不上默认路径(符合 Leader
+设的 ≥15% 门槛)。
+
+### 跨代 CPU BF16 自动探测(已合入)
+
+`usvc/data/_cpu.py` 新增 `cpu_isa_flags()` / `cpu_bf16_supported()` / `cpu_bf16_reason()`,
+读 `/proc/cpuinfo` 的 flags;`InferenceEngine` 在 CPU 且非 half 时按探测结果决定是否
+启用 `torch.autocast("cpu", bfloat16)`:
+
+| 硬件 | avx512_bf16 / amx_bf16 | 行为 |
+|---|---|---|
+| **Cascade Lake(本机)** | 无(VNNI 有) | **fp32 直通**(实测最优) |
+| Cooper Lake+ / Sapphire Rapids / Zen4+ | 有 | 自动解锁原生 bf16(预期 2x-4x) |
+
+本机探测输出:
+```
+bf16 supported: False
+reason: no native bf16 (avx512_bf16/amx absent) -> fp32 passthrough is optimal
+```
+`USVC_CPU_BF16=1/0` 可强制开关(已验证强制开启后 `_cpu_autocast_dtype=torch.bfloat16`)。
+**本机行为与之前逐位一致 → GPU/CPU 路径均零回归。**
+
 ## 8. 验收
 
 | 项 | 结果 |
