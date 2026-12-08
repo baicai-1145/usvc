@@ -230,3 +230,15 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
 3. LYNXNet2 SwiGLU 链逐层融合（diffusion/ddsp6/reflow_shallow 共享）：gemm 间 elementwise
    60ms+ 中相当部分 —— Triton GEMM+swiglu epilogue 是重活，需专门一轮。
 4. rvc b28+ 显存：G 端 resblock 激活压缩（同 sovits fused resblock 但需 C≤128 路由）。
+
+
+## R11: ReLU² pow(2) fp32 提升根治 —— rift_dit 155.2ms/1839xrt (+11.6%) 与 b144 新顶点 1862xrt
+- 根因：`ReLU2.forward` 用 `.square()`，autocast 下 `pow(2)` 是 fp32-promoted op（torch
+  数值提升规则）——整个 ConvMLP 尾部（activation/dropout/反向梯度链）被抬进 fp32 再
+  在 mlp_out 前 recast bf16，制造 ~24ms/step 的 copy 与双倍 fp32 激活显存。
+- 修复：`r * r`（逐位相同的单舍入乘）替换 `.square()`，bf16 端到端贯通。
+- 效果（b96/f256 graph-replay）：173.1ms/1648.8xrt → **155.2ms/1838.9xrt（+11.6%）**；
+  峰值显存 8.86 → **6.99GB**；b128 1857.1xrt、b144 **1862.0xrt**（10.12GB，新顶点；
+  此前 b128 都 capture OOM）。vs gpu-v3 1226.9：**+51.7%**。
+- 数值契约：100-step 零 NaN（1.6934→0.0837），前 30 步 vs fp32-基线 max rel diff 0.43%、
+  第 30 步 0.05% —— AMP 噪声级对齐。r*r 与 square() 是同一单舍入乘法的两种写法。

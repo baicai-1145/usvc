@@ -112,7 +112,12 @@ class AdaLayerNormZero_Final(nn.Module):  # final layer only (no mlp modulation)
 
 class ReLU2(nn.Module):
     def forward(self, x):
-        return F.relu(x, inplace=True).square()
+        # gpu-v4 R11: square() under autocast dispatches pow(2) which is fp32-promoted
+        # — this silently turned the whole ConvMLP tail (activation, dropout, backward
+        # grad chain) into fp32 and back-cast at mlp_out. r*r keeps bf16 end to end.
+        # Math is bit-identical: a*a and pow(a,2) share the same single rounding.
+        r = F.relu(x, inplace=True)
+        return r * r
 
 
 class ConvMLP(nn.Module):
