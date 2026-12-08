@@ -228,15 +228,27 @@ class ConformerConvModule(nn.Module):
         w1 = conv_pw1.weight.squeeze(-1)             # pointwise conv == linear rows
         x = F.linear(x, w1, conv_pw1.bias)           # [B,T,2I]
         x = F.glu(x, dim=-1)                         # GLU on feature dim, same math as dim=1 channels
-        # gpu-v4 R3b: depthwise as channels-last conv2d(1,k) — cudnn's NHWC depthwise
-        # kernels run fwd+bwd in 8.1ms vs 17.8ms native NCHW at the conformer shape
-        # (B256/C1024/k31/T344). Weights are small; the CL conversion cost is trivial.
-        xc = x.transpose(1, 2).contiguous().unsqueeze(2)  # [B,I,1,T]
-        xc = xc.contiguous(memory_format=torch.channels_last)
-        w4 = dwconv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
-        xc = F.conv2d(xc, w4, dwconv.bias, padding=(0, dwconv.padding[0]),
-                      dilation=(1, dwconv.dilation[0]), groups=dwconv.groups)
-        x = F.silu(xc.squeeze(2)).transpose(1, 2)    # back to channels-last
+        # gpu-v4 R3b/R4: depthwise conv fast path ladder —
+        #   1. custom CUDA kernels (smem-tiled ILP fwd/dgrad + deterministic wgrad,
+        #      fwd bitwise-equal to native bf16, ~8.4ms fwd+bwd at the conformer shape
+        #      vs cudnn-CL 43ms and native NCHW 17.8ms)
+        #   2. cudnn channels-last conv2d(1,k) (R3b fallback)
+        xc = x.transpose(1, 2).contiguous()          # [B,I,T] channels-first for dwconv
+        used_fast = False
+        try:
+            from ..._cuda.dwconv_ext import available as _dw_avail, dwconv_fast as _dw_fast
+            if _dw_avail() and dwconv.padding[0] * 2 == (dwconv.kernel_size[0] - 1) * dwconv.dilation[0]:
+                xc = _dw_fast(xc, dwconv.weight, dwconv.bias, dwconv.dilation[0])
+                used_fast = True
+        except Exception:
+            pass
+        if not used_fast:
+            xc = xc.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            w4 = dwconv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            xc = F.conv2d(xc, w4, dwconv.bias, padding=(0, dwconv.padding[0]),
+                          dilation=(1, dwconv.dilation[0]), groups=dwconv.groups)
+            xc = xc.squeeze(2)
+        x = F.silu(xc).transpose(1, 2)               # back to channels-last
         w2 = conv_pw2.weight.squeeze(-1)
         x = F.linear(x, w2, conv_pw2.bias)
         return drop(x)

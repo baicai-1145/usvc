@@ -49,9 +49,12 @@ __device__ __forceinline__ at::Half st_f<at::Half>(float v) {
     return *reinterpret_cast<at::Half*>(&h);
 }
 
-// ---------------- forward ----------------
-// block: TPB threads each producing one output position (tile size = TPB)
-// smem holds tile [t0 - halo, t0 + TPB + halo)
+// ---------------- forward (ILP-blocked) ----------------
+// Each block owns TILE = TPB*ILP output positions for one (b,c); every thread
+// produces ILP outputs spaced TPB apart. The haloed x tile is staged in smem once;
+// DRAM traffic is read-once write-once. ILP=4 keeps 128 threads busy with 4
+// independent FMA chains (hides smem latency without more threads).
+#define ILP 4
 template <typename scalar_t>
 __global__ void dwconv_fwd_kernel(const scalar_t* __restrict__ x,
                                   const scalar_t* __restrict__ w,
@@ -60,36 +63,40 @@ __global__ void dwconv_fwd_kernel(const scalar_t* __restrict__ x,
                                   int C, int T, int K, int dil) {
     extern __shared__ float smem[];
     const int halo = (K / 2) * dil;
+    const int TILE = TPB * ILP;
     const int b = blockIdx.y;
     const int c = blockIdx.z;
-    const int t0 = blockIdx.x * TPB;
+    const int t0 = blockIdx.x * TILE;
     const long base = ((long)b * C + c) * T;
 
-    // cooperative load of the haloed tile, zero-filled outside [0, T)
     const int tile_lo = t0 - halo;
-    const int tile_len = TPB + 2 * halo;
+    const int tile_len = TILE + 2 * halo;
     for (int i = threadIdx.x; i < tile_len; i += TPB) {
         int tt = tile_lo + i;
         float v = 0.f;
         if (tt >= 0 && tt < T) v = ldg_f(x + base + tt);
         smem[i] = v;
     }
+    // stage the K weights in registers-friendly smem too (tiny)
+    float* ws = smem + tile_len;
+    for (int i = threadIdx.x; i < K; i += TPB) ws[i] = ldg_f(w + c * K + i);
     __syncthreads();
 
-    const int t = t0 + threadIdx.x;
-    if (t >= T) return;
-    float acc = 0.f;
-    const int sc = threadIdx.x;  // position in smem of x[t - halo] is sc (since tile_lo = t0 - halo)
-    for (int k = 0; k < K; ++k) {
-        float wv = ldg_f(w + c * K + k);
-        acc += smem[sc + k * dil] * wv;
+    float bv = (bias != nullptr) ? ldg_f(bias + c) : 0.f;
+#pragma unroll
+    for (int j = 0; j < ILP; ++j) {
+        const int t = t0 + threadIdx.x + j * TPB;
+        if (t >= T) continue;
+        float acc = 0.f;
+        const int sc = threadIdx.x + j * TPB;
+        for (int k = 0; k < K; ++k) {
+            acc += smem[sc + k * dil] * ws[k];
+        }
+        y[base + t] = st_f<scalar_t>(acc + bv);
     }
-    if (bias != nullptr) acc += ldg_f(bias + c);
-    y[base + t] = st_f<scalar_t>(acc);
 }
 
-// ---------------- dgrad ----------------
-// dx[t] = sum_k dy[t - (k-K/2)*dil] * w[k]; same halo structure shifted the other way.
+// same ILP-blocking for dgrad (identical structure, flipped weight order)
 template <typename scalar_t>
 __global__ void dwconv_dgrad_kernel(const scalar_t* __restrict__ dy,
                                     const scalar_t* __restrict__ w,
@@ -97,81 +104,90 @@ __global__ void dwconv_dgrad_kernel(const scalar_t* __restrict__ dy,
                                     int C, int T, int K, int dil) {
     extern __shared__ float smem[];
     const int halo = (K / 2) * dil;
+    const int TILE = TPB * ILP;
     const int b = blockIdx.y;
     const int c = blockIdx.z;
-    const int t0 = blockIdx.x * TPB;
+    const int t0 = blockIdx.x * TILE;
     const long base = ((long)b * C + c) * T;
 
     const int tile_lo = t0 - halo;
-    const int tile_len = TPB + 2 * halo;
+    const int tile_len = TILE + 2 * halo;
     for (int i = threadIdx.x; i < tile_len; i += TPB) {
         int tt = tile_lo + i;
         float v = 0.f;
         if (tt >= 0 && tt < T) v = ldg_f(dy + base + tt);
         smem[i] = v;
     }
+    float* ws = smem + tile_len;
+    for (int i = threadIdx.x; i < K; i += TPB) ws[i] = ldg_f(w + c * K + i);
     __syncthreads();
 
-    const int t = t0 + threadIdx.x;
-    if (t >= T) return;
-    float acc = 0.f;
-    // dx[t] = sum_k dy[t-(k-H)d]*w[k]; in the haloed smem window (pos of time tt is
-    // tt-t0+halo) the dy index for weight k lands at sc + (K-1-k)*dil. Iterating
-    // j = K-1-k ascending preserves ascending-read order; weight index flips.
-    const int sc = threadIdx.x;
-    for (int j = 0; j < K; ++j) {
-        float wv = ldg_f(w + c * K + (K - 1 - j));
-        acc += smem[sc + j * dil] * wv;
+#pragma unroll
+    for (int j = 0; j < ILP; ++j) {
+        const int t = t0 + threadIdx.x + j * TPB;
+        if (t >= T) continue;
+        float acc = 0.f;
+        const int sc = threadIdx.x + j * TPB;
+        // dx[t] = sum_k dy[t-(k-H)d]*w[k]; smem index for weight k is sc + (K-1-k)*dil
+        // iterate j ascending with flipped weight index for coalesced smem reads
+        for (int jj = 0; jj < K; ++jj) {
+            acc += smem[sc + jj * dil] * ws[K - 1 - jj];
+        }
+        dx[base + t] = st_f<scalar_t>(acc);
     }
-    dx[base + t] = st_f<scalar_t>(acc);
 }
 
+
+
 // ---------------- wgrad ----------------
-// one block per (c, t-tile); threads = output positions, accumulate partial dw[K]
-// in registers/smem across the tile then atomicAdd to dw[c, :].
-// Layout note: dw is [C, K] fp32.
+// grid: (c-tiles, k-tiles); block 128 threads. Each block owns TPAR=4 time positions
+// per thread and sweeps the whole (B, T) plane for a single output (c, k-chunk),
+// accumulating dy[t]*x[t+(k-H)d] in registers (no atomics until the very end).
+// dy/x are read coalesced over time within each batch row; the k-loop reuses the
+// x tile through L2/smem-scale reuse across the 4 k-positions per thread group.
+#define TPAR 4
 template <typename scalar_t>
 __global__ void dwconv_wgrad_kernel(const scalar_t* __restrict__ dy,
                                     const scalar_t* __restrict__ x,
                                     float* __restrict__ dw,
                                     int B, int C, int T, int K, int dil) {
-    extern __shared__ float smem[];  // [TILE + 2halo] dy/x are loaded per batch item on the fly
     const int halo = (K / 2) * dil;
     const int c = blockIdx.z;
-    const int t0 = blockIdx.x * TPB;
-    // accumulate per-thread partial sums for its strided positions
-    // simpler scheme: thread k handles output weight position k%K is bad for K<TPB.
-    // instead: each thread owns a time position; per-k accumulation in shared memory.
-    // smem layout: [K] accumulators (fp32) — K <= 64 assumed padded to 64.
-    float* accs = smem;                 // K floats
-    float* xtile = smem + 64;           // tile of x with halo
-    for (int i = threadIdx.x; i < K; i += TPB) accs[i] = 0.f;
-    __syncthreads();
+    const int k0 = blockIdx.x * TPAR;
+    // per-thread partials for up to TPAR k-positions
+    float acc[TPAR];
+#pragma unroll
+    for (int i = 0; i < TPAR; ++i) acc[i] = 0.f;
 
-    const int t = t0 + threadIdx.x;
+    const int tid = threadIdx.x;
     for (int b = 0; b < B; ++b) {
         const long base = ((long)b * C + c) * T;
-        // load haloed x tile for this batch item
-        const int tile_lo = t0 - halo;
-        const int tile_len = TPB + 2 * halo;
-        for (int i = threadIdx.x; i < tile_len; i += TPB) {
-            int tt = tile_lo + i;
-            float v = 0.f;
-            if (tt >= 0 && tt < T) v = ldg_f(x + base + tt);
-            xtile[i] = v;
-        }
-        __syncthreads();
-        if (t < T) {
+        for (int t = tid; t < T; t += TPB) {
             float dyv = ldg_f(dy + base + t);
-            // contribution of dy[t] to dw[k] = dy[t] * x[t + (k-K/2)*dil]
-            for (int k = 0; k < K; ++k) {
-                atomicAdd(&accs[k], dyv * xtile[threadIdx.x + k * dil]);
+#pragma unroll
+            for (int i = 0; i < TPAR; ++i) {
+                int k = k0 + i;
+                if (k < K) {
+                    int xs = t + (k - (K / 2)) * dil;
+                    if (xs >= 0 && xs < T) acc[i] += dyv * ldg_f(x + base + xs);
+                }
             }
         }
-        __syncthreads();
     }
-    for (int i = threadIdx.x; i < K; i += TPB) {
-        if (accs[i] != 0.f) atomicAdd(dw + c * K + i, accs[i]);
+    // reduce across threads in smem, then one atomic per (c,k)
+    __shared__ float red[TPB];
+#pragma unroll
+    for (int i = 0; i < TPAR; ++i) {
+        int k = k0 + i;
+        if (k >= K) break;
+        red[tid] = acc[i];
+        __syncthreads();
+        for (int s = TPB / 2; s > 0; s >>= 1) {
+            if (tid < s) red[tid] += red[tid + s];
+            __syncthreads();
+        }
+        if (tid == 0) atomicAdd(dw + c * K + k, red[0]);
+        __syncthreads();
     }
 }
 
@@ -183,10 +199,10 @@ torch::Tensor dwconv_fwd(torch::Tensor x, torch::Tensor w, c10::optional<torch::
     const int B = x.size(0), C = x.size(1), T = x.size(2), K = w.size(2);
     auto y = torch::empty_like(x);
     const int halo = (K / 2) * (int)dil;
-    const int tile_len = TPB + 2 * halo;
-    dim3 grid((T + TPB - 1) / TPB, B, C);
+    const int tile_len = TPB * ILP + 2 * halo;
+    dim3 grid((T + TPB * ILP - 1) / (TPB * ILP), B, C);
     dim3 block(TPB);
-    size_t smem = tile_len * sizeof(float);
+    size_t smem = (tile_len + 64) * sizeof(float);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, x.scalar_type(), "dwconv_fwd", [&] {
         using scalar_t_ = scalar_t;
         dwconv_fwd_kernel<scalar_t_><<<grid, block, smem, at::cuda::getCurrentCUDAStream()>>>(
@@ -201,10 +217,10 @@ torch::Tensor dwconv_dgrad(torch::Tensor dy, torch::Tensor w, int64_t dil) {
     const int C = dy.size(1), T = dy.size(2), K = w.size(2), B = dy.size(0);
     auto dx = torch::empty_like(dy);
     const int halo = (K / 2) * (int)dil;
-    const int tile_len = TPB + 2 * halo;
-    dim3 grid((T + TPB - 1) / TPB, B, C);
+    const int tile_len = TPB * ILP + 2 * halo;
+    dim3 grid((T + TPB * ILP - 1) / (TPB * ILP), B, C);
     dim3 block(TPB);
-    size_t smem = tile_len * sizeof(float);
+    size_t smem = (tile_len + 64) * sizeof(float);
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, dy.scalar_type(), "dwconv_dgrad", [&] {
         using scalar_t_ = scalar_t;
         dwconv_dgrad_kernel<scalar_t_><<<grid, block, smem, at::cuda::getCurrentCUDAStream()>>>(
@@ -217,10 +233,9 @@ torch::Tensor dwconv_wgrad(torch::Tensor dy, torch::Tensor x, int64_t K, int64_t
     const int B = x.size(0), C = x.size(1), T = x.size(2);
     auto dw = torch::zeros({C, (long)K}, x.options().dtype(torch::kFloat));
     const int halo = (K / 2) * (int)dil;
-    const int tile_len = TPB + 2 * halo;
-    dim3 grid((T + TPB - 1) / TPB, 1, C);
+    dim3 grid(((int)K + TPAR - 1) / TPAR, 1, C);
     dim3 block(TPB);
-    size_t smem = (64 + tile_len) * sizeof(float);
+    size_t smem = 0;
     AT_DISPATCH_FLOATING_TYPES_AND2(at::kBFloat16, at::kHalf, x.scalar_type(), "dwconv_wgrad", [&] {
         using scalar_t_ = scalar_t;
         dwconv_wgrad_kernel<scalar_t_><<<grid, block, smem, at::cuda::getCurrentCUDAStream()>>>(
