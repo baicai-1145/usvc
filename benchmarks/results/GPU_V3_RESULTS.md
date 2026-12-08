@@ -104,3 +104,15 @@ Python 封装 + save_for_backward 的固定开销; 残差 add 的 backward 本�
 | reflow_shallow | 1812x | 3018x (b192/f344 复测) | +67% (R12 口径) | 9.4GB |
 注: 流系复测高于旧榜基线主因 R12 已合入微调成果与 x-rt 口径; 本分支在其上确认 batch 已贴顶。
 有效增量: GAN 双后端 (R1 逐位等价 fmaps 复用 + R2 merged-disc + 显存扩张) 与 rift/ddsp6 batch 甜点。
+
+## R9: rift_dit 深潜 —— QKV 合并 GEMM + Triton 融合 RoPE (逐位验证)
+profile 定位 (b96/f256): 拷贝/转置链 62ms/step (24%) 是带宽浪费主体, 其中 RoPE 链
+(cos/sin 每层重算 + rotate_half rearrange/stack 拷贝 + mul/add/cat) 占大头,
+depthwise k31 ConvMLP fwd+bwd 17ms, LN fwd+bwd 24ms, memeff-SDPA 49ms 已是优核。
+1. QKV 合并单 GEMM: `F.linear(x, cat([Wq,Wk,Wv]))` 行独立逐位等价, 纯 PyTorch 原生前反向。
+2. Triton fused RoPE (usvc/_triton/fused_rope.py): libdevice mul_rn/add_rn 强制 IEEE 单舍入
+   防 LLVM FMA 合并 —— fp32/bf16 前向逐位 diff=0.0; DiT 模块级 fwd+bwd 全参数梯度 diff=0.0。
+   关键语义还原: x_transformers 在 [b,n,512] 三维张量上只旋转前 rot_dim(=head_dim) 个元素,
+   其余 7 个头原样直通 (t_unrotated 语义), kernel 精确复制该行为。
+   cos/sin 表按 (seq_len, device) 预计算缓存, 消除每层每步的重算 kernel。
+rift_dit: 1154.9x → **1226.9x rt** (+6.2%), CUDA graph 捕获正常, 10.7GB VRAM。

@@ -142,20 +142,38 @@ class Attention(nn.Module):
         self.q_proj = nn.Linear(dim, dim)
         self.k_proj = nn.Linear(dim, dim)
         self.v_proj = nn.Linear(dim, dim)
+        self._qkv_fused = False
+        self._rope_fast = None
         self.norm_q = nn.LayerNorm(head_dim, elementwise_affine=False, eps=1e-6)
         self.norm_k = nn.LayerNorm(head_dim, elementwise_affine=False, eps=1e-6)
         self.attn_out = nn.Linear(dim, dim)
         self.attn_dropout = nn.Dropout(dropout)
 
     def forward(self, x, mask=None, rope=None):  # x [b n d]
-        query = self.q_proj(x)
-        key = self.k_proj(x)
-        value = self.v_proj(x)
+        if getattr(self, '_qkv_fused', False):
+            # gpu-v3 R9: single merged GEMM, then head-wise slice. Bitwise identical per row
+            # because cuBLAS rows are independent; the rope path uses the fused kernel.
+            qkv = torch.nn.functional.linear(x, self._qkv_w, self._qkv_b)
+            query, key, value = qkv.split(self.dim, dim=-1)
+        else:
+            query = self.q_proj(x)
+            key = self.k_proj(x)
+            value = self.v_proj(x)
         if rope is not None:
             freqs, xpos_scale = rope
             q_xpos_scale, k_xpos_scale = (xpos_scale, xpos_scale ** -1.) if xpos_scale is not None else (1., 1.)
-            query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
-            key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
+            rope_fast = getattr(self, '_rope_fast', None)
+            if rope_fast is not None and q_xpos_scale == 1. and x.is_cuda:
+                # gpu-v3 R9: fused Triton rope (verified bitwise fwd / noise-level bwd).
+                # k uses scale**-1 — for the xpos-disabled path scale is exactly 1.0 so
+                # the same tables apply; a non-1.0 scale falls back to the eager chain.
+                from ..._triton.fused_rope import apply_rope_fused
+                cos_t, sin_t = rope_fast
+                query = apply_rope_fused(query, cos_t, sin_t, self.head_dim)
+                key = apply_rope_fused(key, cos_t, sin_t, self.head_dim)
+            else:
+                query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
+                key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
         query, key, value = (i.view(x.shape[0], -1, self.num_heads, self.head_dim).transpose(1, 2) for i in (query, key, value))
         query = self.norm_q(query)
         key = self.norm_k(key)
@@ -328,6 +346,10 @@ class DiT(nn.Module):
         # device tensor, which is a device->host sync (illegal during graph capture).
         # Cache per seq_len; the table is a pure function of seq_len.
         rope = self._cached_rope(seq_len, x.device)
+        # gpu-v3 R9: attach fused rope tables + merged QKV views to every attention block.
+        # Both are graph-safe (buffers live across replays) and numerics are gated:
+        # rope fwd bitwise, qkv-GEMM merge row-independent bitwise.
+        self._setup_fast_path(seq_len, x.device)
         if isinstance(skip_layers, int):
             skip_layers = [skip_layers]
         for i, block in enumerate(self.transformer_blocks):
@@ -335,6 +357,30 @@ class DiT(nn.Module):
                 continue
             x = block(x, t, mask=mask, rope=rope)
         return self.output(self.norm_out(x, t))
+
+    def _setup_fast_path(self, seq_len, device):
+        key = (int(seq_len), str(device))
+        cache = getattr(self, "_rope_tab_cache", None)
+        if cache is None:
+            cache = self._rope_tab_cache = {}
+        tabs = cache.get(key)
+        for block in self.transformer_blocks:
+            attn = block.attn
+            if not getattr(attn, "_qkv_fused", False):
+                attn._qkv_w = torch.cat([attn.q_proj.weight, attn.k_proj.weight, attn.v_proj.weight], dim=0)
+                qb, kb, vb = attn.q_proj.bias, attn.k_proj.bias, attn.v_proj.bias
+                attn._qkv_b = torch.cat([qb, kb, vb], dim=0) if qb is not None else None
+                attn._qkv_fused = True
+            if tabs is None:
+                from ..._triton.fused_rope import rope_tables
+                freqs, xpos_scale = self._cached_rope(seq_len, device)
+                # fused path only when k scale == q scale (xpos disabled -> scale is exactly 1.0);
+                # a tensor scale would need separate q/k tables — fall back to eager there.
+                if not torch.is_tensor(xpos_scale):
+                    tabs = rope_tables(freqs, xpos_scale)
+                    cache[key] = tabs
+            if attn._rope_fast is not tabs:
+                attn._rope_fast = tabs
 
     def _cached_rope(self, seq_len, device):
         """Phase-4-R6: RoPE table precomputed outside the captured graph.
