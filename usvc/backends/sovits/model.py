@@ -113,7 +113,12 @@ class LayerNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(channels))
         self.beta = nn.Parameter(torch.zeros(channels))
     def forward(self, x):
-        return F.layer_norm(x.transpose(1, -1), (self.channels,), self.gamma, self.beta, self.eps).transpose(1, -1)
+        # gpu-v4 R16: F.layer_norm always emits fp32 under autocast (it is not in the
+        # autocast cast list). Emitting the autocast dtype stops the flow's residual
+        # stream from being promoted to fp32 (measured 264 bf16->fp32 copies/step).
+        from ...nn.amp_ln import ln_amp
+        return ln_amp(x.transpose(1, -1), (self.channels,), self.gamma, self.beta,
+                      self.eps).transpose(1, -1)
 
 class WN(torch.nn.Module):
     def __init__(self, hidden_channels, kernel_size, dilation_rate, n_layers, gin_channels=0, p_dropout=0):
@@ -386,9 +391,14 @@ class ResBlock1(torch.nn.Module):
         self.convs2 = nn.ModuleList(weight_norm(Conv1d(channels, channels, kernel_size, 1, dilation=1, padding=get_padding(kernel_size, 1)), name="weight") for _ in range(3))
         self.convs2.apply(init_weights)
     def forward(self, x):
+        # gpu-v4 R13 REVERTED: fused resblock_pair is incompatible with weight_norm's
+        # dynamic effective-weight recomputation (each forward re-generates .weight with
+        # its own autograd subgraph; double-backward across D/G steps hits freed graphs
+        # for shared-param convs). Kept eager — see GPU_V4_RESULTS.md negative results.
         for c1, c2 in zip(self.convs1, self.convs2):
             x = c2(F.leaky_relu(c1(F.leaky_relu(x, LRELU_SLOPE)), LRELU_SLOPE)) + x
         return x
+
     def forward_cl(self, x):  # channels_last 版 [B,C,1,T]，等价于 forward
         for c1, c2 in zip(self.convs1, self.convs2):
             xt = F.leaky_relu(x, LRELU_SLOPE)

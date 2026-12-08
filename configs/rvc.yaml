@@ -56,7 +56,7 @@ backend_opts:
                                      #   双优化器 step 记账归一化 + tensor-lr scheduler)
                                      #   实测 sovits 475 -> 166 ms/step (2.86x), rvc 269 -> 203 ms
                                    #   捕获失败自动永久回退 eager; 配置 lr schedule 时自动禁用)
-  fused_disc: false                  # [可调] Triton 融合判别器链。Phase-4-R7 端到端实测:
+  fused_disc: false                  # [可调] gpu-v4 R7: sovits 开启(+7%)，rvc 关闭——NHWC 激活显存吃掉 batch 空间(453.6>444.7)
                                      #   fused=True 108.7ms vs False 106.7ms = 0.982x (略慢)。
                                      #   task-21 的 -4~-13% 是 **kernel 级** 数字, 端到端被
                                      #   Triton 启动/nchw-NHWC 边界转换开销吃掉。默认关;

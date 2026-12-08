@@ -52,6 +52,7 @@ grad_clip: 1.0                     # [可调] 梯度裁剪; None 关闭
 # ---- 模型架构 ----
 backend_opts:
   wavenet_cl: true                   # [可调] Phase-4-R6: WaveNet NHWC 直通（训练态现算-CL 权重）
+  triton_dwconv: true                # [可调] gpu-v4 R8: Triton dwconv fwd+bwd 1.4x native (k7 dil), 100-step 收敛验证
                                      #   消除 capture 内布局转换拷贝, 解锁 diffusion 全步 CUDA graph
   cuda_graph_step: true              # [可调] Phase-4-R6: 全步训练 CUDA graph（bf16 绕开 GradScaler +
                                      #   显式推进 Lightning manual step 计数, max_steps 精确; 实测 reflow_vae

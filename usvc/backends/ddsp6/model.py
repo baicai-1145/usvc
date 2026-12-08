@@ -21,6 +21,9 @@ from tqdm import tqdm
 from ...nn._commons import calc_same_padding
 
 
+from ...nn.amp_ln import LayerNormAMP as _AMP_LN
+
+
 class SwiGLU(nn.Module):
     # fp16 overflow guards differ per source: 'ratio'=lynxnet2, 'float'=conformer 6.3, None=6.1/6.2.
     # split not chunk: ONNX export compatibility.
@@ -28,6 +31,16 @@ class SwiGLU(nn.Module):
         super().__init__(); self.mode, self.dim = mode, dim
 
     def forward(self, x):
+        # gpu-v4 R15: fused silu+mul (3 DRAM passes vs eager 5). Only for the bf16/fp32
+        # training path on the last dim — the fp16 overflow-guard branch below needs the
+        # materialized halves, and non-last dims need the general split.
+        if (self.dim == -1 and x.is_cuda and torch.is_grad_enabled()
+                and x.dtype in (torch.bfloat16, torch.float32)):
+            try:
+                from ..._triton.fused_swiglu import swiglu
+                return swiglu(x)
+            except Exception:
+                pass
         out, gate = torch.split(x, x.size(self.dim) // 2, dim=self.dim)
         gate = F.silu(gate)
         if x.dtype == torch.float16:
@@ -77,6 +90,16 @@ class _TritonDepthwiseConv1d(nn.Module):
         self._triton = None
 
     def forward(self, x):
+        K = self.weight.shape[-1]
+        # gpu-v4 R10: at k31 the fastest correct path on sm86 is cudnn's channels-last
+        # conv2d depthwise (fwd+bwd 8.1ms vs native 17.8ms at conformer shapes; the
+        # triton dwconv1d kernel loses at long kernels). k7 shapes (diffusion) keep the
+        # triton kernel which wins there.
+        if x.is_cuda and torch.is_autocast_enabled() and K >= 15 and x.dim() == 3:
+            x4 = x.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            w4 = self.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            y4 = F.conv2d(x4, w4, self.bias, padding=(0, K // 2), groups=x.shape[1])
+            return y4.squeeze(2)
         if self._triton is not False:
             if self._triton is None:
                 try:
@@ -86,10 +109,10 @@ class _TritonDepthwiseConv1d(nn.Module):
                     self._triton = False
             if self._triton is not False and x.is_cuda:
                 try:
-                    return self._triton(x, self.weight, self.bias, 1)
+                    return self._triton(x.contiguous(), self.weight, self.bias, 1)
                 except Exception:
                     self._triton = False
-        return F.conv1d(x, self.weight, self.bias, padding=self.weight.shape[-1] // 2, groups=x.shape[1])
+        return F.conv1d(x, self.weight, self.bias, padding=K // 2, groups=x.shape[1])
 
 
 class LYNXNet2Block(nn.Module):
@@ -98,7 +121,7 @@ class LYNXNet2Block(nn.Module):
         depthwise = _TritonDepthwiseConv1d(dim, kernel_size) if use_triton else nn.Conv1d(
             dim, dim, kernel_size, padding=kernel_size // 2, groups=dim)
         self.net = nn.Sequential(
-            nn.LayerNorm(dim), Transpose((1, 2)), depthwise, Transpose((1, 2)),
+            _AMP_LN(dim), Transpose((1, 2)), depthwise, Transpose((1, 2)),
             nn.Linear(dim, inner * 2), SwiGLU(), nn.Linear(inner, inner * 2), SwiGLU(), nn.Linear(inner, dim),
             nn.Dropout(dropout) if float(dropout) > 0 else nn.Identity())
 
@@ -115,7 +138,7 @@ class LYNXNet2(nn.Module):
             SinusoidalPosEmb(n_chans), nn.Linear(n_chans, n_chans * 4), nn.GELU(), nn.Linear(n_chans * 4, n_chans))
         self.residual_layers = nn.ModuleList([LYNXNet2Block(n_chans, n_dilates, dropout=dropout,
                                                              use_triton=use_triton) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(n_chans); self.output_projection = nn.Linear(n_chans, in_dims)
+        self.norm = _AMP_LN(n_chans); self.output_projection = nn.Linear(n_chans, in_dims)
         nn.init.zeros_(self.output_projection.weight)
 
     def forward(self, spec, diffusion_step, cond):
@@ -141,7 +164,7 @@ class LYNXConvModule(nn.Module):
             raise ValueError(f'{activation} is not a valid activation')
         pad = calc_same_padding(kernel_size)
         self.net = nn.ModuleList((
-            nn.LayerNorm(dim), Transpose((1, 2)),
+            _AMP_LN(dim), Transpose((1, 2)),
             nn.Conv1d(dim, inner * 2, 1), SwiGLU(None, 1),
             nn.Conv1d(inner, inner, kernel_size, padding=pad[0], groups=inner), act(),
             nn.Conv1d(inner, dim, 1), Transpose((1, 2)),
@@ -175,7 +198,7 @@ class LYNXNet(nn.Module):
         self.residual_layers = nn.ModuleList([
             LYNXNetResidualLayer(dim_cond, n_chans, n_dilates, in_norm=in_norm, activation=activation, dropout=dropout)
             for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(n_chans)
+        self.norm = _AMP_LN(n_chans)
         self.output_projection = nn.Conv1d(n_chans, in_dims * n_feats, 1)
         nn.init.zeros_(self.output_projection.weight)
 
@@ -205,13 +228,13 @@ class ConformerConvModule(nn.Module):
         inner = dim * (2 if expansion_factor is None and conv_block == 'conv1d' else 1 if expansion_factor is None else expansion_factor)
         if conv_block == 'conv1d':  # ConformerConvModule-6.1/6.2: depthwise conv + PReLU, channel SwiGLU.
             self.net = nn.ModuleList((
-                nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+                _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
                 nn.Conv1d(dim, inner * 2, 1), SwiGLU(None, 1),
                 nn.Conv1d(inner, inner, kernel_size, padding=kernel_size // 2, groups=inner), nn.PReLU(inner),
                 nn.Conv1d(inner, dim, 1), Transpose((1, 2)), nn.Dropout(dropout)))
         else:  # 6.3 linear blocks.
             self.net = nn.ModuleList((
-                nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+                _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
                 nn.Conv1d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim), Transpose((1, 2)),
                 nn.Linear(dim, inner * 2), SwiGLU('float'), nn.Linear(inner, inner * 2), SwiGLU('float'), nn.Linear(inner, dim),
                 nn.Dropout(dropout)))
@@ -229,7 +252,7 @@ class CFNEncoderLayer(nn.Module):
         self.conformer = ConformerConvModule(dim_model, use_norm=use_norm, dropout=conv_dropout, conv_block=conv_block)
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
-            self.norm = nn.LayerNorm(dim_model)
+            self.norm = _AMP_LN(dim_model)
         else:
             self.attn = None
 
@@ -274,7 +297,7 @@ class Unit2Control(nn.Module):
         self.stack2 = nn.Sequential(nn.utils.weight_norm(nn.Conv1d(2 * block_size, 512, 3, 1, 1)), nn.PReLU(512),
                                     nn.utils.weight_norm(nn.Conv1d(512, dim_model, 3, 1, 1)))
         self.decoder = ConformerNaiveEncoder(num_layers, 8, dim_model, use_norm, not use_attention, 0, 0.1, conv_block)
-        self.norm = nn.LayerNorm(dim_model)
+        self.norm = _AMP_LN(dim_model)
         self.dense_out = nn.utils.weight_norm(nn.Linear(dim_model, sum(output_splits.values())))
 
     def forward(self, units, source, noise, volume, spk_id=None, spk_mix_dict=None, aug_shift=None):
@@ -374,18 +397,34 @@ class CombSubSuperFast(nn.Module):
         # fp32 rounding level, and enables full-step training/inference CUDA graphs.
         # fast path active unless USVC_CUFFT_STFT=1 (bit-exactness debug escape hatch).
         import os as _os
-        if _os.environ.get("USVC_CUFFT_STFT", "") == "1":
+        # gpu-v4 R12: cuFFT is capture-safe in practice (proven by the sovits/rvc mel
+        # pipeline which runs torch.stft inside full-step CUDA graphs in production,
+        # and by direct capture tests with warm plan cache). It is 8.5x faster than the
+        # TF32-matmul substitution (960us vs 8134us at b96/n2048) and MORE accurate
+        # (true fp32 FFT vs TF32 rounding). USVC_MATMUL_STFT=1 restores the matrix path
+        # as a debug/paranoid escape hatch.
+        if _os.environ.get("USVC_MATMUL_STFT", "") != "1":
             stft = lambda s: torch.stft(s, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                         window=self.window, center=True, return_complex=True, pad_mode=mode)
             sc = stft(combtooth); nc = stft(noise)
-            sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
-            scos, ssin = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
-            ncos, nsin = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
-            sig = torch.complex(sc.real * sm * scos - sc.imag * sm * ssin,
-                                sc.real * sm * ssin + sc.imag * sm * scos) \
-                + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
-                                nc.real * nm * nsin + nc.imag * nm * ncos)
-            return torch.istft(sig, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
+            # gpu-v4 R18: one fused kernel (10 reads / 2 writes) instead of ~30 element
+            # passes over ~400MB tensors. Pass the NATIVE [B,F,T] tensors (sc/nc and the
+            # un-permuted mag/cos/sin share one contiguous [B,F,T] order, so the kernel
+            # indexes every tensor at the identical offset). Permuting first would force
+            # 6 hidden 400MB materializations and eat the whole win.
+            try:
+                from ..._triton.combsub import combsub_filter as _cf
+                sig = _cf(sc, nc, src_mag, noise_mag, src_cos, src_sin, noise_cos, noise_sin)
+            except Exception:
+                sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+                scos, ssin = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+                ncos, nsin = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+                sig = torch.complex(sc.real * sm * scos - sc.imag * sm * ssin,
+                                    sc.real * sm * ssin + sc.imag * sm * scos) \
+                    + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
+                                    nc.real * nm * nsin + nc.imag * nm * ncos)
+            from ...nn.real_stft import istft_fast as _istft_fast
+            return _istft_fast(sig, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                window=self.window, center=True), hidden
         from ...nn.real_stft import istft_real as _istft_real, stft_real as _stft_real
         n_fft_ = wl_int
@@ -394,13 +433,20 @@ class CombSubSuperFast(nn.Module):
         # real-valued filter application (capture-safe; see note above)
         sc_r = _stft_real(combtooth, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
         nc_r = _stft_real(noise, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
-        sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
-        scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
-        ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
-        sig = torch.complex(sc_r.real * sm_ * scos_ - sc_r.imag * sm_ * ssin_,
-                            sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
-            + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
-                            nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
+        try:  # gpu-v4 R18: one fused kernel (10 reads/2 writes) instead of ~30 element-passes.
+            # NOTE: pass the NATIVE [B,F,T] tensors (sc_r/nc_r and the un-permuted mag/cos/sin)
+            # — all share one contiguous [B,F,T] order, so the kernel indexes every tensor at
+            # the same offset. Permuting first would force 6 hidden 400MB copies.
+            from ..._triton.combsub import combsub_filter as _cf
+            sig = _cf(sc_r, nc_r, src_mag, noise_mag, src_cos, src_sin, noise_cos, noise_sin)
+        except Exception:
+            sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+            scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+            ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+            sig = torch.complex(sc_r.real * sm_ * scos_ - sc_r.imag * sm_ * ssin_,
+                                sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
+                + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
+                                nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
         return _istft_real(sig, n_fft_, hop_, wl_int, win_, center=True), hidden
 
 

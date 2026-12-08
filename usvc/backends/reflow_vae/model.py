@@ -14,6 +14,8 @@ import random
 
 import torch
 import torch.nn.functional as F
+
+from ...nn.amp_ln import LayerNormAMP as _AMP_LN
 from torch import nn
 from tqdm import tqdm
 
@@ -169,7 +171,7 @@ class CFNEncoderLayer(nn.Module):
     def __init__(self, dim_model, num_heads=8, use_norm=False, conv_only=False, conv_dropout=0., atten_dropout=0.1):
         super().__init__()
         self.conformer = ConformerConvModule(dim_model, use_norm=use_norm, dropout=conv_dropout)
-        self.norm = nn.LayerNorm(dim_model)
+        self.norm = _AMP_LN(dim_model)
         self.dropout = nn.Dropout(0.1)  # 废弃代码,仅做兼容性保留
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
@@ -192,7 +194,7 @@ class ConformerConvModule(nn.Module):
         inner = dim * expansion_factor
         pad = calc_same_padding(kernel_size)
         self.net = nn.ModuleList((
-            nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+            _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
             nn.Conv1d(dim, inner * 2, 1), nn.GLU(dim=1),
             nn.Conv1d(inner, inner, kernel_size, padding=pad[0], groups=inner), nn.SiLU(),
             nn.Conv1d(inner, dim, 1), Transpose((1, 2)), nn.Dropout(dropout)))
@@ -200,6 +202,14 @@ class ConformerConvModule(nn.Module):
         self._triton_dwconv_failed = False
 
     def forward(self, x):
+        # gpu-v4 R3: channels-last rewrite. The original chain transposes B,T,C -> B,C,T,
+        # runs pointwise k1 convs as cudnn convolutions (145ms/step of conv_bwd: cudnn
+        # backward of a k1 conv does NOT take the GEMM fast path) and depthwise convs
+        # as at::native kernels at ~7% of DRAM bandwidth. Mathematically identical
+        # rewrite: pointwise conv1d == Linear on the last dim (rows independent), GLU
+        # on the feature dim either way. Only the depthwise conv keeps the B,C,T form.
+        if getattr(self, "_use_cl_linear", True) and x.is_cuda and torch.is_grad_enabled():
+            return self._forward_cl(x)
         for layer in self.net:
             if (self._use_triton_dwconv and not self._triton_dwconv_failed
                     and isinstance(layer, nn.Conv1d)
@@ -212,6 +222,38 @@ class ConformerConvModule(nn.Module):
                     self._triton_dwconv_failed = True
             x = layer(x)
         return x
+
+    def _forward_cl(self, x):
+        # net layout: [ln/id, Transpose, conv_pw1, GLU, dwconv, SiLU, conv_pw2, Transpose, Dropout]
+        ln, _t1, conv_pw1, glu, dwconv, silu, conv_pw2, _t2, drop = self.net
+        x = ln(x)                                    # [B,T,C] channels-last throughout
+        w1 = conv_pw1.weight.squeeze(-1)             # pointwise conv == linear rows
+        x = F.linear(x, w1, conv_pw1.bias)           # [B,T,2I]
+        x = F.glu(x, dim=-1)                         # GLU on feature dim, same math as dim=1 channels
+        # gpu-v4 R3b/R4: depthwise conv fast path ladder —
+        #   1. custom CUDA kernels (smem-tiled ILP fwd/dgrad + deterministic wgrad,
+        #      fwd bitwise-equal to native bf16, ~8.4ms fwd+bwd at the conformer shape
+        #      vs cudnn-CL 43ms and native NCHW 17.8ms)
+        #   2. cudnn channels-last conv2d(1,k) (R3b fallback)
+        xc = x.transpose(1, 2).contiguous()          # [B,I,T] channels-first for dwconv
+        used_fast = False
+        try:
+            from ..._cuda.dwconv_ext import available as _dw_avail, dwconv_fast as _dw_fast
+            if _dw_avail() and dwconv.padding[0] * 2 == (dwconv.kernel_size[0] - 1) * dwconv.dilation[0]:
+                xc = _dw_fast(xc, dwconv.weight, dwconv.bias, dwconv.dilation[0])
+                used_fast = True
+        except Exception:
+            pass
+        if not used_fast:
+            xc = xc.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            w4 = dwconv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            xc = F.conv2d(xc, w4, dwconv.bias, padding=(0, dwconv.padding[0]),
+                          dilation=(1, dwconv.dilation[0]), groups=dwconv.groups)
+            xc = xc.squeeze(2)
+        x = F.silu(xc).transpose(1, 2)               # back to channels-last
+        w2 = conv_pw2.weight.squeeze(-1)
+        x = F.linear(x, w2, conv_pw2.bias)
+        return drop(x)
 
 
 class Transpose(nn.Module):
@@ -252,7 +294,7 @@ class NaiveV2DiffLayer(nn.Module):
         self.condition_projection = nn.Conv1d(dim_cond, dim_model, 1) if dim_cond > 0 else nn.Identity()
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
-            self.norm = nn.LayerNorm(dim_model)
+            self.norm = _AMP_LN(dim_model)
         else:
             self.attn = None
 

@@ -275,7 +275,7 @@ def conv1d_dgrad(dy, w, dil, pad, leak_pre=None, slope=LRELU_SLOPE, cfg=None):
     B, C, T = dy.shape
     K = w.shape[2]
     dy = dy.contiguous()
-    w = w.contiguous()
+    w = w.contiguous().to(dy.dtype)
     dx = torch.empty_like(dy)
     if cfg is None:
         cfg = _pick_cfg(C, T, K, dy.dtype)
@@ -357,11 +357,13 @@ class ResBlockPairFused(torch.autograd.Function):
     """
 
     @staticmethod
-    def forward(ctx, x, w1, w2, dil, pad1, pad2, acc_fp16=False):
-        b = conv1d_fused(x, w1, dil, pad1, leaky_in=True, acc_fp16=acc_fp16)
-        y = conv1d_fused(b, w2, 1, pad2, leaky_in=True, residual=x, acc_fp16=acc_fp16)
+    def forward(ctx, x, w1, w2, dil, pad1, pad2, acc_fp16=False, b1=None, b2=None):
+        b = conv1d_fused(x, w1, dil, pad1, leaky_in=True, acc_fp16=acc_fp16, bias=b1)
+        y = conv1d_fused(b, w2, 1, pad2, leaky_in=True, residual=x, acc_fp16=acc_fp16, bias=b2)
         ctx.save_for_backward(x, b, w1, w2)
         ctx.dil, ctx.pad1, ctx.pad2 = dil, pad1, pad2
+        ctx.has_b1 = b1 is not None
+        ctx.has_b2 = b2 is not None
         return y
 
     @staticmethod
@@ -381,17 +383,20 @@ class ResBlockPairFused(torch.autograd.Function):
         # dL/dx = conv1-dgrad(dc) ∘ leaky'(x) + gy（residual 直通支路）
         dx = conv1d_dgrad(dc, w1, dil, pad1, leak_pre=x)
         dx = dx + gy
-        return dx, dw1.to(w1.dtype), dw2.to(w2.dtype), None, None, None, None
+        db1 = dc.sum(dim=(0, 2)).to(w1.dtype) if ctx.has_b1 else None
+        db2 = gy.sum(dim=(0, 2)).to(w2.dtype) if ctx.has_b2 else None
+        return dx, dw1.to(w1.dtype), dw2.to(w2.dtype), None, None, None, None, db1, db2
 
 
-def resblock_pair(x, w1, w2, dil, pad1, pad2, acc_fp16=False):
+def resblock_pair(x, w1, w2, dil, pad1, pad2, acc_fp16=False, b1=None, b2=None):
     """公开入口：fused resblock conv pair。x [B,C,T] bf16/fp16 contiguous。
     w1: 扩张卷积权重 [C,C,K]（ dilation=dil, padding=pad1 ）；w2: dilation=1。
-    输入需 fp16/bf16（fp32 走 eager fallback 保持精确——混合精度训练下不会触发）。"""
+    输入需 fp16/bf16（fp32 走 eager fallback 保持精确——混合精度训练下不会触发）。
+    b1/b2: 可选 bias（epilogue 融合进 conv 输出；backward 用 reduce 求和）。"""
     if not (_HAS_TRITON and x.is_cuda) or x.dtype == torch.float32:
         import torch.nn.functional as F
         a = F.leaky_relu(x, LRELU_SLOPE)
-        b = F.conv1d(a, w1, None, 1, pad1, dil)
+        b = F.conv1d(a, w1, b1, 1, pad1, dil)
         c = F.leaky_relu(b, LRELU_SLOPE)
-        return F.conv1d(c, w2, None, 1, pad2, 1) + x
-    return ResBlockPairFused.apply(x, w1, w2, dil, pad1, pad2, acc_fp16)
+        return F.conv1d(c, w2, b2, 1, pad2, 1) + x
+    return ResBlockPairFused.apply(x, w1, w2, dil, pad1, pad2, acc_fp16, b1, b2)
