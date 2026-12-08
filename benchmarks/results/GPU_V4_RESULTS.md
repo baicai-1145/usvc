@@ -314,3 +314,48 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
   ddsp6 b96 1174.8 → **1181.2 xrt**；reflow_shallow b192 4126.9 → 4118.4（噪声内）。
   这三个后端的 LN 站点少（decoder 以 conv 为主），故不如 rift_dit (+11.6%) 显著；
   真正的价值是**不再有 fp32 残差流在流式模块里传播**（canonical AMP 行为）。
+
+
+# R11–R16 总账（本轮三后端攻坚）
+
+| backend | 起点 (gpu-v3) | 本轮终点 | Δ | 峰值显存 |
+|---|---|---|---|---|
+| ddsp6 | 902.7 | **1181.2** | **+30.9%** | 8.46 GB |
+| reflow_shallow | 3796.1 | **4118.4** | +8.5% | 7.72 GB |
+| sovits | 381.2 | **382.6** | +0.4% | 8.65 GB |
+| rvc | 427.4 | **429.5** | +0.5% | 8.61 GB |
+| rift_dit | 1312.1 | **1838.9** | +40.2% | 6.99 GB |
+| reflow_vae | 3776.6 | **4647.6** | +23.1% | — |
+
+真实 MFU（用实测峰值 70.82 TF bf16 / 823 GB/s 而非 nvidia-smi）：
+- ddsp6: 6.82T / 0.2415s = 28.2 TF = **39.9% MFU**（v3 时 30.5%）
+- sovits: 6.15T / 0.3107s = 19.8 TF = 28.0%；rvc: 5.43T / 0.3114s = 17.4 TF = 24.6%
+- **sovits/rvc 的 kernel 分类账**：compute-class（fprop 35.2 + dgrad 28.9 + wgrad 21.2 +
+  gemm 15.0 + grouped 54.1 = 154.4ms）单独看 = 6.15T/0.154s ≈ **56% MFU** —— 卷积核本身
+  已接近这些窄形状（k=3/41, s=4, 小 C）的 cuDNN 实用天花板；其余 150ms 全是
+  elementwise/copy 胶水（105.6ms）与 transpose（9.7ms）。**2x 提速必须来自消灭胶水，
+  而非加速卷积。**
+
+## 本轮负结果（均已实测登记，未启用）
+1. **Polyphase ConvTranspose1d**：与 torch.convT 逐位等价，但 0.60–0.91x **更慢**
+   （S*Cout 膨胀令 k=3 权重 1/3–8/9 结构零）。`usvc/nn/polyphase.py` 保留未接线。
+2. **Triton resblock_pair 融合到 sovits 生成器**：与 weight_norm 的**每次 forward 动态重算
+   .weight** 不兼容 —— wn 生成独立 autograd 子图，D/G 双 backward 穿共享参数必然报
+   "backward through the graph a second time"。非融合核缺陷。已回退。
+3. **sovits channels_last_disc**：持平（362.2 → 361.3），NHWC 显存代价吃掉收益。
+4. **Mel-STFT 复用**：伪需求 —— y_mel 仅 169us/step（0.05%）。
+5. **sovits/rvc 批扩展**：b44 可捕获(9.41GB) 但 xrt 379.7/429.5 无增益 —— conv 效率墙。
+
+## 剩余最大杠杆（未做，按性价比排序）
+1. **sovits/rvc 的 105.6ms elementwise 胶水**：1595 次 in-place add_、563 次 fill_（optimizer
+   zero_grad）、350 次 mul（weight_norm 前向重算）。没有单点大头可融，需要**整链融合**
+   （LeakyReLU+Add+FeatureMatching），且必须绕开 weight_norm 的动态重算——建议先做
+   `parametrizations.weight_norm` 迁移或推理/训练分离的静态权重缓存。
+2. **sovits MPD 的 54.1ms grouped conv**（FusedGroupedConv 三件套）—— k=(3,41)/s=4 的
+   窄形状，手写 Triton grouped kernel 在 MLX 侧证明有 6x 空间，是唯一剩下的卷积级机会。
+3. ddsp6 CombSub 物理合成器的无梯度部分单核融合（cumsum+sin+滤波）。
+
+## 门控证据
+- `verify_infer_e2e`: **6 backends: 6 PASS / 0 FAIL**（`.tmp/infer_r16.log`）
+- ddsp6 100-step: nan=False, 15.812 → 0.6022（cuFFT 路径比旧 matmul 收敛更好）
+- sovits 100-step（cl_gen+ln-amp+fused_disc）: nan=False, lg 334.83→36.87, ld 5.958→0.0193
