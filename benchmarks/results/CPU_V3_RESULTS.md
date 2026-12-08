@@ -415,6 +415,35 @@ ROI 过低故未做。
 在剩余预算内无法完成**完整**的 f0 ≤1% 门控验证。**留作下一轮首个候选**,
 已记录可直接复用的测量与拆分方式。
 
+## 7k. R11: FCPE Conformer OpenVINO 合入 → **158.9 s / 12.74x 实时** ✅ 破 12x
+
+之前 FCPE 原型只导出 conformer(1.97x, parity 2.7e-4)。本轮正式合入 CPU f0 主路径。
+
+**导出**:`pretrained/onnx_cpu/fcpe_conformer.onnx`(mel [B,T,C] → f0 [B,T,1]),
+`wav2mel` 因内部调用 `.numpy()` 不可 trace,**留在 torch**;只把最贵的 conformer+decoder
+搬进 OpenVINO。
+
+**合入方式(保持 numerics 契约)**:`F0Extractor._fcpe_forward()` 精确镜像
+`InferCFNaiveMelPE.forward` 的单 keyshift 路径;TTA/多 keyshift 或产物缺失时
+**自动回落到原库调用**;`USVC_CPU_NO_OV=1` 为逃生开关;任何异常置 `_ov_cm=False` 回退。
+
+**门控(真实 clip,OV vs torch)**:
+
+| 指标 | 结果 | 门限 |
+|---|---|---|
+| f0 dev | **0.0000%** | ≤1% |
+| cosine | **1.000000** | — |
+| shape | 完全一致 | — |
+
+**预处理(400 clips)**:
+
+| | 耗时 | x-realtime |
+|---|---|---|
+| R10(mel/spec 共享 STFT) | 175.2 s | 11.56 |
+| **R11(+FCPE OV)** | **158.9 s** | **12.74**(1.10x) |
+
+累计对原始基线 690.3 s:**4.34x**;实时性 **2.93x → 12.74x(4.35x)**。
+
 ## 8. 验收
 
 | 项 | 结果 |

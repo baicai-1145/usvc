@@ -97,10 +97,51 @@ def export_vocoder(force=False) -> Path:
     return out
 
 
+def export_fcpe(force=False) -> Path:
+    """FCPE conformer + local_argmax decoder (mel -> f0).
+
+    The full FCPE chain is NOT traceable: its wav2mel front-end calls ``.numpy()``
+    ("unsupported for tensor subclasses"). So only the expensive conformer is exported;
+    mel extraction stays in torch (it is the cheap part). Integration contract: the caller
+    feeds mels [B, T, C] float32 and receives f0 [B, T, 1], exactly the shape
+    InferCFNaiveMelPE.forward produces for key_shifts=[0].
+    """
+    out = OUT_DIR / "fcpe_conformer.onnx"
+    if out.exists() and not force:
+        return out
+    sys.path.insert(0, str(REPO / "benchmarks"))
+    from baseline_backends import required_union
+
+    from usvc.data.feature_config import FeatureConfig
+    from usvc.features.f0 import F0Extractor
+
+    OUT_DIR.mkdir(parents=True, exist_ok=True)
+    fc = next(v for v in required_union().values() if v.kind == "f0")
+    ex = F0Extractor(fc, 44100, 512, device="cpu", dtype="fp32")
+    m = ex.fcpe
+
+    class ModelOnly(torch.nn.Module):
+        def __init__(self, mm, dec, thr):
+            super().__init__()
+            self.m, self.dec, self.thr = mm, dec, thr
+
+        def forward(self, mel):
+            return self.m.model.infer(mel, decoder=self.dec, threshold=self.thr)
+
+    mod = ModelOnly(m, ex.fcpe_decoder, ex.fcpe_threshold).eval()
+    mel = torch.randn(1, 200, int(m.get_mel_config()["num_mels"]))
+    torch.onnx.export(mod, (mel,), str(out), input_names=["mel"], output_names=["f0"],
+                      dynamic_axes={"mel": {0: "batch", 1: "frames"},
+                                    "f0": {0: "batch", 1: "frames"}}, opset_version=18)
+    print(f"exported {out}")
+    return out
+
+
 def main():
     force = "--force" in sys.argv
     export_contentvec(force)
     export_vocoder(force)
+    export_fcpe(force)
 
 
 if __name__ == "__main__":
