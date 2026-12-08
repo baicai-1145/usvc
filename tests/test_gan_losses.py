@@ -195,7 +195,8 @@ def test_gan_g_loss_sovits_no_lf0_output():
 def test_gan_d_loss_matches_old():
     batch, out, _m, _s, _i = _fake_batch()
     disc = _StubDisc(2)
-    got, sub = gan_d_loss(disc, out, batch, 480)
+    got, sub, real_fmaps = gan_d_loss(disc, out, batch, 480)
+    assert real_fmaps is not None
     ref, ref_sub = _ref_gan_d(disc, out, batch, 480)
     assert torch.equal(got, ref)
     assert sub == ref_sub

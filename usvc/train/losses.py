@@ -54,14 +54,24 @@ def slice_mel(mel_full, ids_slice, seg_frames):
 
 
 def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=False, mel_clip_val=None, mel_eps=None,
-               defer_items=False):
+               defer_items=False, real_fmaps=None):
     # VITS generator loss: lsgan + feature-match + mel-L1 + kl (+ optional lf0).
     # mel_clip_val/eps default to so-vits values; RVC passes 2e-6/2e-7 explicitly.
     # defer_items=True: sub dict keeps tensors instead of .item() floats — required inside
     # CUDA graph capture (host syncs are illegal); callers read .item() after replay.
     wave_gen = out["wave_gen"]; segment = wave_gen.shape[-1]
-    wave_real_sliced = slice_wave_real(batch.wav, out["ids_slice"], segment, hop)
-    real_logits, fake_logits, real_fmaps, fake_fmaps = discriminator(wave_real_sliced.detach(), wave_gen)
+    if real_fmaps is None:
+        # legacy standalone path: full D(y, y_hat) forward inside the G step
+        wave_real_sliced = slice_wave_real(batch.wav, out["ids_slice"], segment, hop)
+        real_logits, fake_logits, real_fmaps, fake_fmaps = discriminator(wave_real_sliced.detach(), wave_gen)
+    else:
+        # gpu-v3: reuse the D step's real fmaps — bitwise exact because fm-loss reads them
+        # detached (no autograd), and saves one entire D(y) forward per step. The G step
+        # still needs its own D(y_hat) forward WITH grad into wave_gen.
+        fake_logits, fake_fmaps = [], []
+        for d in discriminator.discriminators:
+            lg, fm = d(wave_gen)
+            fake_logits.append(lg); fake_fmaps.append(fm)
     loss_gen = lsgan_gen_loss(fake_logits)
     loss_fm = feature_match_loss(real_fmaps, fake_fmaps, weight=2.0)
     loss_kl = kl_loss(out["z_p"], out["logs_q"], out["m_p"], out["logs_p"], out["z_mask"])
@@ -86,9 +96,35 @@ def gan_g_loss(discriminator, out, batch, mel_args, c_mel, c_kl, hop, use_lf0=Fa
     return loss_gen + loss_fm + c_mel * loss_mel + c_kl * loss_kl + loss_lf0, sub
 
 
-def gan_d_loss(discriminator, out, batch, hop, defer_items=False):
+def _mpd_merged(discriminator, y, y_hat):
+    # gpu-v3 R2: run the (real, fake) pair as ONE batch of 2B through each discriminator.
+    # Conv math is batch-independent, so logits/fmaps match the two separate passes;
+    # kernel count per D fwd+bwd halves and the occupancy tail of every small conv is
+    # amortized over 2x the work. Same numerics class as batched_disc (cuDNN may pick
+    # different kernels at 2B; loss trajectory is gated, not bitwise).
+    B = y.shape[0]
+    cat = torch.cat([y, y_hat], dim=0)
+    rs, gs, fr = [], [], []
+    for d in discriminator.discriminators:
+        o, fmap = d(cat)
+        rs.append(o[:B]); gs.append(o[B:])
+        fr.append([f[:B] for f in fmap])
+    return rs, gs, fr
+
+
+def gan_d_loss(discriminator, out, batch, hop, defer_items=False, merged=False):
     wave_gen = out["wave_gen"].detach(); segment = wave_gen.shape[-1]
     wave_real_sliced = slice_wave_real(batch.wav, out["ids_slice"], segment, hop)
-    real_logits, fake_logits, _, _ = discriminator(wave_real_sliced, wave_gen)
+    if merged:
+        real_logits, fake_logits, real_fmaps = _mpd_merged(discriminator, wave_real_sliced, wave_gen)
+    else:
+        real_logits, fake_logits, real_fmaps, _ = discriminator(wave_real_sliced, wave_gen)
     loss_d = lsgan_disc_loss(real_logits, fake_logits)
-    return loss_d, {"d/gan": loss_d.detach() if defer_items else loss_d.item()}
+    return loss_d, {"d/gan": loss_d.detach() if defer_items else loss_d.item()}, real_fmaps
+
+
+def attach_real_fmaps(out, real_fmaps):
+    # gpu-v3: stash the D step's real fmaps on the shared per-batch `out` dict so the G
+    # step can reuse them instead of re-running an entire D(y) forward. The dict is
+    # freshly built by forward_generator every step, so nothing leaks across batches.
+    out["_real_fmaps"] = real_fmaps

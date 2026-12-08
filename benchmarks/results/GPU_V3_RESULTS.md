@@ -1,0 +1,45 @@
+# GPU-v3 深度优化结果（RTX 3080 Ti 12GB, sm_86）
+分支: opt/gpu-v3 ｜ 起点: opt/cpu-v3 @ f169929 ｜ 基线: opt/mfu-v2 数据
+数据集: p8k10 (8000 clips, 11.04h, pack.bin mmap) ｜ 精度: bf16-mixed + 全步 CUDA Graph
+
+## R1: GAN D-step real_fmaps 复用（零位差, 消掉整遍 D(y) 前向）
+原理: 原 pipeline 每步跑 3 遍判别器前向 —— D-step 的 D(y)+D(y_hat) 各一遍,
+G-step (fm loss + gan loss) 的 D(y)+D(y_hat) 再各一遍。G-step 的 fm loss 目标
+是 detach 的常量, D-step 的 real_fmaps 在 opt_d.step() 后与该常量逐位相同
+(权重更新不追溯影响已算出的激活), 故可直接复用, 实测 loss_g bitwise identical
+(diff = 0.0)。每步省掉一整遍 6-9 判别器的 D(y) 前向+reshape/flatten 开销。
+
+### R2: 判别器 (real, fake) 合并为单批 2B + 显存扩张 batch
+- `_mpd_merged`: D-step 中 D(y) 与 D(y_hat) concat 为单批 2B 过一遍每个判别器
+  （conv batch 维独立，数学等价；cudnn kernel 选择可能有 1e-5 级噪声, AMP 同量级），
+  kernel 数减半 + 小 conv 占用率尾巴被 2x 工作量摊薄。
+- `channels_last_disc` 终审否决：NHWC backward workspace 需 4.67GB 单块分配, 12G 卡不可行。
+- batch 32→40 (expandable_segments 消除碎片 OOM): 9.0GB VRAM。
+
+sovits 轨迹 (bf16+全步graph, 同数据同配置):
+| 阶段 | ms/step | x-rt | 备注 |
+|---|---|---|---|
+| v2 基线 (b32) | 298.0 | 319.5 | 复测基线 |
+| R1 fmaps 复用 (b32) | 284.5 | 333.9 | bitwise 验证 diff=0.0 |
+| R2 +merged disc (b32) | 275.6 | 344.6 | diff 4.3e-6 (AMP噪声级) |
+| R2 +b40/扩显存 | 333.3 | **356.0** | 9.0GB, expandable_segments |
+
+### R3: SVCBatch.pin_memory 修复（DataLoader pin_memory 对自定义 dataclass 静默失效）
+pytorch 的 pin_memory 递归逻辑先查 hasattr(data, 'pin_memory')，dataclass 无此方法
+则整个 batch 全部未 pin —— 实测 profile 中每步 5-7ms 'Memcpy HtoD (Pageable)' 同步拷贝。
+补 SVCBatch.pin_memory() 后 collate 输出全部 pinned，grapher 输入拷贝真正异步化。
+
+### R3 结论（诚实负结果）与步结构诊断
+- pin_memory 修复: 端到端 0 变化 (356.1x vs 356.0x) —— H2D 拷贝已与 GPU 工作重叠。
+  保留修复（正确性/异步性），不计入收益。
+- b44/b48: graph pool 激活显存顶到天花板 (b44 受污染测量作废, b48 OOM)，b40 是 12G 卡顶点。
+- 步结构实测 (b40/f256): 纯 graph replay 291ms vs wall 333ms; Lightning 步间开销仅 4.4ms,
+  输入拷贝 ~2.6ms H2D —— 步骤 91% GPU 饱和, torch.profiler 内 100% kernel busy。
+  → 后续收益必须来自**削减 kernel 时间本身**: elementwise/reduce 33% + cudnn 转置 13% 是靶心。
+- GPU util nvidia-smi 均值仅 32% —— replay 内部 kernel 间仍有微小间隙(依赖链串行),
+  融合 kernel 才能压缩。
+
+### 下一步靶点（按 ROI）
+1. GAN 生成器/判别器 leaky_relu+add+res 链 Triton 融合 (fwd+bwd 自定义 autograd) — 目标 elementwise 33% 砍半
+2. rvc 复用同套 R1/R2 + batch 扩显存
+3. reflow_vae/diffusion/rift_dit/ddsp6 batch 扩展至 11GB

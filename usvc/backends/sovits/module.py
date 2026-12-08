@@ -6,7 +6,7 @@ import torch
 from ...train.config import TrainConfig
 from ...train.dataset import SVCBatch
 from ...train.gan_module import BaseGANModule
-from ...train.losses import gan_d_loss, gan_g_loss
+from ...train.losses import attach_real_fmaps, gan_d_loss, gan_g_loss
 from .model import MultiPeriodDiscriminator, SoVITSModel
 
 __all__ = ["SoVITSModule"]
@@ -104,13 +104,17 @@ class SoVITSModule(BaseGANModule):
         # （AdamW step 原地改 weight_norm 参数，第二次 D fwd 若在其后则 autograd version check 报错）
         if out is None: out = self.forward_generator(batch)
         return gan_g_loss(self.discriminator, out, batch, self._mel_args, self.c_mel, self.c_kl,
-                          self._hop, use_lf0=True, defer_items=getattr(self, "_defer_items", False))
+                          self._hop, use_lf0=True, defer_items=getattr(self, "_defer_items", False),
+                          real_fmaps=out.pop("_real_fmaps", None) if out is not None else None)
 
     def discriminator_loss(self, batch: SVCBatch, out=None):
         if out is None:
             with torch.no_grad(): out = self.forward_generator(batch)
-        return gan_d_loss(self.discriminator, out, batch, self._hop,
-                          defer_items=getattr(self, "_defer_items", False))
+        loss_d, sub, real_fmaps = gan_d_loss(self.discriminator, out, batch, self._hop,
+                                             defer_items=getattr(self, "_defer_items", False),
+                                             merged=bool(self.cfg.backend_opts.get("merged_disc", True)))
+        attach_real_fmaps(out, real_fmaps)
+        return loss_d, sub
 
     def sample(self, batch: SVCBatch):
         with torch.no_grad():
