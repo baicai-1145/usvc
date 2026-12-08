@@ -43,3 +43,15 @@ pytorch 的 pin_memory 递归逻辑先查 hasattr(data, 'pin_memory')，dataclas
 1. GAN 生成器/判别器 leaky_relu+add+res 链 Triton 融合 (fwd+bwd 自定义 autograd) — 目标 elementwise 33% 砍半
 2. rvc 复用同套 R1/R2 + batch 扩显存
 3. reflow_vae/diffusion/rift_dit/ddsp6 batch 扩展至 11GB
+
+## R4: rvc 同套 R1/R2 + batch/frames 扫描（b24/f512 甜点）
+| 配置 | ms/step | x-rt | VRAM | 备注 |
+|---|---|---|---|---|
+| b16/f512 基线 (v2 复测) | ~254 | ~374 | 6.96GB | 旧 sweep 数字 |
+| b16/f512 +R1/R2 | 223.3 | **426.0** | 6.60GB | 本分支开箱提速 +14% |
+| b24/f512 +R1/R2 | 314.3 | **453.6** | 8.78GB | ✅ 新甜点 |
+| b16/f768 | — | 363.5 | — | capture OOM → eager, 无效 |
+| b32/f384 | — | 323.4 | — | capture OOM → eager, 无效 |
+rvc 364x → **453.6x (+24.6%)**, 零 NaN, 逐位/轨迹门控同 sovits。
+注: capture OOM 的根因是 graph pool 激活显存 (单步激活 ~batch 线性);
+f768/b32 激活超限, 与碎片无关。
