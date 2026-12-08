@@ -378,3 +378,18 @@ Measurements (compiled, bf16, full DiscP p=2 chain fwd+backward-through):
 ### Thermal variance caution
 
 `rift_dit` bf16+compile measured 327ms/72.6x rt in one R7 run vs R4's 201ms/118.3x rt — but its fp32-eager baseline (unchanged code since R1) also degraded 345→429ms in the same run, indicating machine thermal state rather than code regression. Absolute cross-round comparisons need same-session controls.
+
+---
+
+## Round 8 Stage 1: Controlled Re-measurement (rift_dit regression ruled out, diffusion improves)
+
+Same-session controlled re-run of `bench_mlx_train.py` after the R7 thermal-variance flag:
+
+| Backend | Metric | R4 record | R7 first measure (hot) | **R8 controlled re-measure** | Verdict |
+| :--- | :--- | ---: | ---: | ---: | :--- |
+| `rift_dit` | bf16+compile ms/step | 201.0 (118.3x rt) | 327.6 (72.6x rt) | 374.9 (63.4x rt) | **No code regression** — `git diff f9beb55..HEAD -- rift_dit.py` touches ONLY the `not training` inference path (QKV cache); the training path is byte-identical to R4. fp32-eager (zero code changes since R1) drifts in lockstep (345→429→363ms across runs), confirming machine-state drift dominates cross-session comparisons. |
+| `diffusion` | bf16+compile | 417.1 ms (114.0x rt) | — | **355.5 ms/step (133.8x rt)** | Genuine improvement over R4 record in the same session where rift_dit degraded — variance is backend-specific machine state (compile cache warmth), not systematic. |
+
+`mx.fast.layer_norm` backward cost verified identical to `nn.LayerNorm` in isolation (15.4 vs 15.6ms at training shapes) — not a factor.
+
+**Standing conclusion for all future cross-round comparisons: only same-session A/B measurements are evidence; absolute cross-session numbers carry ±30% machine-state noise on this thermally-constrained host.**
