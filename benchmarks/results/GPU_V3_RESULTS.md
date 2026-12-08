@@ -55,3 +55,12 @@ pytorch 的 pin_memory 递归逻辑先查 hasattr(data, 'pin_memory')，dataclas
 rvc 364x → **453.6x (+24.6%)**, 零 NaN, 逐位/轨迹门控同 sovits。
 注: capture OOM 的根因是 graph pool 激活显存 (单步激活 ~batch 线性);
 f768/b32 激活超限, 与碎片无关。
+
+## R5: rift_dit batch 扩展（96/f256 甜点）
+| 配置 | ms/step | x-rt | VRAM | 备注 |
+|---|---|---|---|---|
+| b64/f256 基线 | 171.6 | 1105.9 | 7.38GB | 复测已优于旧榜 933x (R12 微调成果) |
+| b96/f256 | 245.2 | **1154.9** | 10.72GB | ✅ 甜点 (12G 卡边) |
+| b128/f256 | — | — | — | capture OOM → eager, 无效 |
+rift_dit 933x → **1154.9x (+23.8%)**; GPU util 43% 表明 replay 内仍有 kernel 间隙,
+QKV 合并/AdaLN 融合是后续深挖方向。
