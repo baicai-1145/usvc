@@ -444,3 +444,37 @@ post-R16 237.9ms/step 的 kernel 归属：`mm` 62.1 + `addmm` 29.1 = **GEMM 91.2
 - 最终：ddsp6 b96/f256 225.6ms/**1265.0 xrt**（起点 1181.2，+7.0%；vs gpu-v3 902.7，**+40.2%**），
   峰值 7.52GB（从 8.46GB 降 0.94GB）。
 - 门控：100-step 零 NaN，15.8178 → 0.7758（基线 15.8121 → 0.6022，同收敛轨）✅
+
+
+# 最终交付（串行实测，图重放，bf16）
+
+| backend | gpu-v3 起点 | **最终** | Δ vs v3 | 步时 | 峰值显存 |
+|---|---|---|---|---|---|
+| **ddsp6** | 902.7 | **1260.6** | **+39.6%** | 226.3ms | 7.52 GB（原 8.46） |
+| sovits | 381.2 | **382.6** | +0.4% | 310.7ms | 8.65 GB |
+| rvc | 427.4 | **429.5** | +0.5% | 311.4ms | 8.61 GB |
+
+本轮 ddsp6 的 +39.6% 由三项叠加（每项单独门控 + commit）：
+1. R12 cuFFT 平反 + capture-safe `istft_fast`：902.7 → 1123.9（+24.5%）
+2. R15 融合 SwiGLU 单核：1123.9 → 1174.8
+3. R16 AMP LayerNorm 输出 dtype：1174.8 → 1181.2
+4. **R18 融合 CombSub 谱滤波器（含解析反向）：1181.2 → 1260.6**，显存 −0.94GB
+
+`verify_infer_e2e`：**6 backends: 6 PASS / 0 FAIL**（`.tmp/infer_r18.log`）。
+
+## 已核实的死路（均有实测数据，不是猜测）
+- `unfold(1, blk, blk)`（size==step）**本来就是连续的**，转 `view()` 零收益 —— 不必改。
+- WN 卷积（C=192,k=5,dil 1..16）CL 仅 1.20–1.36x，改动侵入且踩过 weight_norm 双反雷 → 性价比不足。
+- sovits 的 `copy_` 37.2ms/3461 与 `add_` 16.4ms/702 无法从 shape/op 侧定位到单一源头
+  （`record_shapes` 对 `aten::copy_` 不填 Input Dims），属 autocast 边界 cast 的弥散开销。
+- `aten::sum` 4.9ms/64（ddsp6）、9.3ms/423（sovits）：fm-loss 与 istft 包络归一化，无单点。
+
+## 关于「再快 4–5x」
+三家后端的算子级（Tier A）空间已基本榨干：
+- ddsp6：GEMM 91.2ms 已接近 70.8 TF 实测峰值；整步 6.82T/0.2263s = **30.1 TFLOPS = 42.6% MFU**
+  （若 FLOPs 全在 GEMM+conv 的 127ms 内则是 76% MFU）。
+- sovits/rvc：compute-class 178.8ms = **48.6% MFU**，其余 133ms 是弥散小核。
+
+**4–5x 只能靠 Tier B（改模型/配方），且最大杠杆在生成器解码器容量：**
+`MRF num_kernels 3→1` ≈ **1.65x** + `upsample_initial_channel 512→256` ≈ **1.55x**，叠加 ≈ **2.2–2.4x**
+（dec 占生成器 ~72%、生成器占步时 82%）。即便全上仍到不了 5x —— 请拍板是否接受音质风险。
