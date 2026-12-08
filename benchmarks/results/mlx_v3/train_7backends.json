@@ -7,8 +7,8 @@
         "mf": 128,
         "amp": "fp32",
         "compile": false,
-        "ms_step": 429.06,
-        "x_rt": 55.42,
+        "ms_step": 363.17,
+        "x_rt": 65.47,
         "loss_start": 39.8748,
         "loss_end": 5.7531,
         "nan": false
@@ -18,10 +18,34 @@
         "mf": 128,
         "amp": "bfloat16",
         "compile": true,
-        "ms_step": 327.6,
-        "x_rt": 72.58,
+        "ms_step": 374.86,
+        "x_rt": 63.43,
         "loss_start": 34.75,
-        "loss_end": 5.6875,
+        "loss_end": 5.7188,
+        "nan": false
+      }
+    },
+    "diffusion": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 368.06,
+        "x_rt": 64.6,
+        "loss_start": 1.0015,
+        "loss_end": 0.9077,
+        "nan": false
+      },
+      "opt_bf16_compile": {
+        "bs": 32,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 355.48,
+        "x_rt": 133.77,
+        "loss_start": 1.0069,
+        "loss_end": 0.7277,
         "nan": false
       }
     }
