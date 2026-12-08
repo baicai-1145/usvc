@@ -3,6 +3,7 @@ skipping any hash already complete in meta.json; identical configs collapse to o
 """
 from __future__ import annotations
 
+import os
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -312,11 +313,12 @@ class PreprocessEngine:
                     if idxs:
                         chunks.append([clips[i] for i in idxs])
                 prm0 = fc_ex_pairs[0][0].params
-                jobs = [(ex0.extractor, prm0.get("model_ckpt"), ex0.thred, ex0.fcpe_decoder,
+                jobs = [(ji, len(chunks), (ex0.extractor, prm0.get("model_ckpt"), ex0.thred, ex0.fcpe_decoder,
                          ex0.fcpe_threshold, ex0.use_viterbi, "raw", sr, hop,
-                         str(self.audio_dir), chunk) for chunk in chunks]
+                         str(self.audio_dir), chunk)) for ji, chunk in enumerate(chunks)]
                 try:
-                    with ProcessPoolExecutor(max_workers=procs) as pool, \
+                    from ._cpu import preprocess_pool
+                    with preprocess_pool(procs) as pool, \
                             tqdm(total=len(clips), desc=f"f0-group (proc{procs})", leave=False) as pbar:
                         for nat in pool.map(_cpu_f0_worker, jobs):
                             natives.update(nat)
@@ -515,11 +517,12 @@ class PreprocessEngine:
                 chunks.append([clips[i] for i in idxs])
         pparams = dict(plain.params) if plain is not None else None
         tparams = dict(tta.params) if tta is not None else None
-        jobs = [(pparams, tparams, sr, hop, str(self.audio_dir), chunk, True, tta is not None)
-                for chunk in chunks]
+        jobs = [(ji, len(chunks), (pparams, tparams, sr, hop, str(self.audio_dir), chunk, True, tta is not None))
+                for ji, chunk in enumerate(chunks)]
         got = {"plain": {}, "tta": {}}
         try:
-            with ProcessPoolExecutor(max_workers=procs) as pool, \
+            from ._cpu import preprocess_pool
+            with preprocess_pool(procs) as pool, \
                     tqdm(total=len(clips), desc=f"units-group (proc{procs})", leave=False) as pbar:
                 for res in pool.map(_cpu_units_group_worker, jobs):
                     for key in got:
@@ -559,14 +562,15 @@ class PreprocessEngine:
                 chunks.append([pending[i] for i in idxs])
         prm = extractor.fc.params
         jobs = []
-        for chunk in chunks:
-            jobs.append((prm.get("kind", "contentvec"), prm.get("model_ckpt", ""),
+        for ji, chunk in enumerate(chunks):
+            jobs.append((ji, len(chunks), (prm.get("kind", "contentvec"), prm.get("model_ckpt", ""),
                          extractor.layer, extractor.sr_in, extractor.hop_native,
                          extractor.align_mode, extractor.use_proj, extractor.tta_2x,
-                         sr, self.meta.hop, str(self.audio_dir), chunk))
+                         sr, self.meta.hop, str(self.audio_dir), chunk)))
         done = 0
         try:
-            with ProcessPoolExecutor(max_workers=procs) as pool, \
+            from ._cpu import preprocess_pool
+            with preprocess_pool(procs) as pool, \
                     tqdm(total=len(pending), desc=f"units@{fc.hash()} (proc{procs})", leave=False) as pbar:
                 for feats in pool.map(_cpu_units_worker, jobs):
                     for (spk, fn), feat in feats.items():
@@ -623,16 +627,40 @@ class PreprocessEngine:
 
 
 
+def _setup_fanout_worker(job) -> None:
+    """Apply the per-worker thread budget + optional NUMA/core affinity.
+
+    Jobs are ``(job_index, n_jobs, payload)``; see ``usvc.data._cpu._pp_worker_setup``
+    for why few-process x many-thread is the right shape on many-core/low-RAM boxes.
+    """
+    from ._cpu import _pp_worker_setup
+
+    pl = job[2]
+    # payload shapes: f0 = 11 fields starting with the extractor name, plain units =
+    # 12 fields starting with the encoder kind, joint group = 8 fields starting with
+    # the plain-params dict. units_group and units share the units budget.
+    kind = "f0" if (len(pl) == 11 and isinstance(pl[0], str)) else "units"
+    _pp_worker_setup(int(job[0]), int(job[1]), kind)
+    # OpenVINO in multi-process workers is not stable on some platforms (EPYC 7532 /
+    # openvino 2026.5: glibc "double free or corruption" inside the fan-out even though
+    # single-process OV is fine; additionally its TBB pool straddles pinned NUMA nodes
+    # -> futex stall). Torch fp32 wins the throughput race there anyway because it
+    # carries no per-instance compile tax. Default OFF in fan-out workers;
+    # USVC_CPU_PP_OV=1 re-enables on platforms where multi-proc OV is proven stable.
+    if os.environ.get("USVC_CPU_PP_OV") != "1":
+        os.environ.setdefault("USVC_CPU_NO_OV", "1")
+
+
 def _cpu_units_worker(job):
     """ProcessPool worker: load + extract units for a contiguous slice of clips, 1 torch
     thread per process. P worker processes on P physical cores: intra-op parallelism
     inside each process would oversubscribe (measured catastrophic fork/join on Xeon
     6248); inter-process parallelism is GIL-free and scales ~linearly for GEMM-bound
     encoders. Returns feats keyed by (spk, stem) — order restored in the parent."""
+    _setup_fanout_worker(job)
     import torch as _t
-    _t.set_num_threads(1)
     (kind, ckpt, layer, sr_in, hop_native, align, use_proj, tta,
-     sr, hop, audio_dir, items) = job
+     sr, hop, audio_dir, items) = job[2]
     from ..features.batching import bucket_batch
     from ..features.units import UnitsExtractor
     from .feature_config import FeatureConfig
@@ -645,7 +673,9 @@ def _cpu_units_worker(job):
     ex = UnitsExtractor(FeatureConfig("units", p), sr, hop, device="cpu", dtype="fp32")
     lens = [it[2] for it in items]
     feats: dict = {}
-    for bi in bucket_batch(lens, batch_size=8, max_pad_ratio=0.05):
+    from ._cpu import default_pp_units_bs
+    _ubs = default_pp_units_bs()
+    for bi in bucket_batch(lens, batch_size=_ubs, max_pad_ratio=0.05):
         wavs_t = []
         for idx in bi:
             w = _proc_load(items[idx], "units", audio_dir, sr)
@@ -659,10 +689,10 @@ def _cpu_f0_worker(job):
     """ProcessPool worker: load + fcpe/rmvpe native inference for a slice of clips,
     1 torch thread per process (see _cpu_units_worker). Returns native ~100Hz f0 keyed
     by (spk, stem); uv/alignment postprocessing happens in the parent per config."""
+    _setup_fanout_worker(job)
     import torch as _t
-    _t.set_num_threads(1)
     (extractor, ckpt, thred, decoder, fcpe_threshold, use_viterbi, uv_policy,
-     sr, hop, audio_dir, items) = job
+     sr, hop, audio_dir, items) = job[2]
     from ..features.batching import bucket_batch
     from ..features.f0 import F0Extractor
     from .feature_config import FeatureConfig
@@ -674,7 +704,7 @@ def _cpu_f0_worker(job):
     ex = F0Extractor(FeatureConfig("f0", p), sr, hop, device="cpu", dtype="fp32")
     lens = [it[2] for it in items]
     nat: dict = {}
-    bs = 64 if extractor == "fcpe" else 1  # rmvpe conv is padding-sensitive
+    bs = int(os.environ.get("USVC_CPU_PP_F0_BS", "") or (64 if extractor == "fcpe" else 1))
     for bi in bucket_batch(lens, batch_size=bs, max_pad_ratio=0.10):
         wavs_t = []
         for idx in bi:
@@ -691,26 +721,30 @@ def _cpu_units_group_worker(job):
     joint pass (orig + shifted) replaces three forward passes with two (-33% units time).
     Returns {config_key: {clip: np.array}} for every requested config key.
     """
+    _setup_fanout_worker(job)
     import torch as _t
-    _t.set_num_threads(1)
-    (plain_params, tta_params, sr, hop, audio_dir, items, want_plain, want_tta) = job
+    (plain_params, tta_params, sr, hop, audio_dir, items, want_plain, want_tta) = job[2]
     from ..features.batching import bucket_batch
     from ..features.units import extract_units_group, UnitsExtractor
     from .feature_config import FeatureConfig
 
-    def build(params):
+    def build(params, skip_model=False):
         if params is None:
             return None
         p = dict(params)
         p.pop("kind", None)
         return UnitsExtractor(FeatureConfig("units", {**{"kind": params["kind"]}, **p}),
-                              sr, hop, device="cpu", dtype="fp32")
+                              sr, hop, device="cpu", dtype="fp32", skip_model=skip_model)
 
     plain_ex = build(plain_params) if want_plain else None
-    tta_ex = build(tta_params) if want_tta else None
+    # joint pass drives ONE extractor's model (plain when present); the other extractor
+    # is an alignment-parameter carrier only -> skip its 380MB weight copy (EPYC RAM budget)
+    tta_ex = build(tta_params, skip_model=want_plain) if want_tta else None
     lens = [it[2] for it in items]
     out: dict = {}
-    for bi in bucket_batch(lens, batch_size=8, max_pad_ratio=0.05):
+    from ._cpu import default_pp_units_bs
+    _gbs = default_pp_units_bs()
+    for bi in bucket_batch(lens, batch_size=_gbs, max_pad_ratio=0.05):
         wavs = []
         for idx in bi:
             w = _proc_load(items[idx], "units", audio_dir, sr)
@@ -746,8 +780,11 @@ def _pp_procs(n_items: int) -> int:
     import os
 
     from ._cpu import default_pp_procs
-    n = int(os.environ.get("USVC_CPU_PP_PROCS", "") or default_pp_procs())
-    return min(n, max(1, n_items // 24))
+    env = os.environ.get("USVC_CPU_PP_PROCS", "")
+    if env:
+        # explicit user override: exact worker count (never more workers than items)
+        return max(1, min(int(env), n_items))
+    return min(int(default_pp_procs()), max(1, n_items // 24))
 
 
 def _proc_load(item, kind, audio_dir, sr):

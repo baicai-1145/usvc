@@ -56,6 +56,14 @@ def run_training(cfg: TrainConfig, resume=None, device=None, cpu_procs: int = 1,
     _on_cpu = device == "cpu" or (device is None and not _t.cuda.is_available())
     if _on_cpu:
         import os as _os
+        if _local_sgd:
+            # per-rank budget: physical cores / ranks (one NUMA node's width on the
+            # 8x8 EPYC class), so ranks don't oversubscribe each other. The Xeon
+            # measurement (threads=2-3 per rank) was the same rule at smaller scale.
+            from ..data._cpu import physical_cores
+            budget = max(1, physical_cores() // int(cpu_procs))
+            if _t.get_num_threads() != budget and not _os.environ.get("USVC_CPU_THREADS"):
+                _t.set_num_threads(budget)
         if _os.environ.get("USVC_CPU_THREADS"):
             try:
                 _t.set_num_threads(int(_os.environ["USVC_CPU_THREADS"]))
