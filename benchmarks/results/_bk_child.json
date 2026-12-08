@@ -1,0 +1,19 @@
+{
+ "feature": "units/contentvec_tta2x/4706b85d7acdd663",
+ "elapsed_s": 101.6,
+ "s_per_audio_h": 18.24,
+ "gb": 4.94,
+ "gb_per_audio_h": 0.89,
+ "n_pt": 4000,
+ "hash": "4706b85d7acdd663",
+ "gpu": {
+  "n_samples": 1039,
+  "gpu_util_mean": 43.35,
+  "gpu_util_p50": 54.0,
+  "gpu_util_p95": 60.0,
+  "mem_util_mean": 32.31,
+  "power_w_mean": 250.1,
+  "power_w_max": 302.75,
+  "mem_used_mb_max": 3020.0
+ }
+}
