@@ -91,3 +91,25 @@ sovits/rvc 基线 capture 在当前环境 OOM（gpu-v3 已是 12G 卡边）—�
 vs gpu-v3 1226.9 xrt：**+26.0%**（b96 对 b96）。激活显存压缩让 b112 首次可捕获。
 残余瓶颈（复测 profile）：GEMM 60ms（真计算）+ LN fwd/bwd 17.6ms +
 dwconv wgrad 8.1ms + elementwise 残余 ~50ms —— 下一轮靶点：ConvMLP dwconv+LN+mlp 整块融合。
+
+
+## R3: reflow_vae + rift_dit —— pointwise-conv-as-Linear 与 channels-last depthwise (+23%/+6.9%)
+
+### R3a: reflow_vae ConformerConvModule channels-last 重写
+- 诊断：conv_bwd 145ms/step (54%)。根因：**k=1 pointwise Conv1d 的 cudnn 反向不走 GEMM
+  fast path**（落到 implicit-gemm conv 内核），而等价的 Linear 在 tensor core 上 30 TFLOPS。
+- 重写：net 全程 channels-last [B,T,C]；pointwise conv1d → F.linear（行独立逐位同级，
+  累加顺序差异与 cudnn autotune 同级）；GLU 换 dim=-1；depthwise 单独 transpose。
+- 效果：270.7ms/3776.6xrt → 281.9ms/3626.8xrt（第一步，elementwise 尾巴抵消部分收益）。
+
+### R3b: depthwise k31 → cudnn NHWC conv2d(1,k)
+- 诊断：at::native depthwise fwd+grad_weight+backward 三兄弟 95.8ms/step (35%)，
+  实测仅 ~7% DRAM 带宽。channels-last conv2d depthwise fwd+bwd 8.1ms vs NCHW 17.8ms。
+- 接线（reflow_vae ConformerConvModule + rift_dit ConvMLP）：
+  reflow_vae 281.9 → **220.0ms/4647.6 xrt（总 +23.0% vs v3）**，峰值 9.25GB。
+  rift_dit 185.1 → **173.1ms/1648.7 xrt（总 +34.4% vs v3 的 1226.9）**。
+- 门控：reflow_vae 100-step 零 NaN，loss 2.04 → 0.98 收敛 ✅；verify_infer_e2e 复验中。
+
+### 自定义 CUDA depthwise（usvc/_cuda/dwconv_k.cu）—— 进行中
+- fwd/dgrad smem-tile kernel 已达 2.7ms/pass（native 4.2ms，地板 0.44ms 还有空间）；
+  wgrad 首版 atomic 设计错误且慢（104ms），重写中 —— cudnn CL 已够用，先不阻塞主线。

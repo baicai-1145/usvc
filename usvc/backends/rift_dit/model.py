@@ -128,7 +128,17 @@ class ConvMLP(nn.Module):
         self.mlp_out = nn.Linear(inner_dim, dim_out)
 
     def forward(self, x):  # B,T,C -> B,C,T dwconv -> B,T,C
-        nx = _ln_bf16(self.dwconv(x.transpose(1, 2)).transpose(1, 2), self.norm.normalized_shape, self.norm.eps)
+        if torch.is_autocast_enabled() and x.is_cuda:
+            # gpu-v4 R3b: channels-last conv2d depthwise — cudnn NHWC depthwise kernels
+            # are ~2.2x faster fwd+bwd than the native NCHW path at k31 shapes, and the
+            # transposes to/from channels-last are the only extra traffic.
+            xc = x.transpose(1, 2).contiguous().unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            w4 = self.dwconv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+            xc = F.conv2d(xc, w4, self.dwconv.bias, padding=(0, self.dwconv.padding[0]),
+                          dilation=(1, self.dwconv.dilation[0]), groups=self.dwconv.groups)
+            nx = _ln_bf16(xc.squeeze(2).transpose(1, 2), self.norm.normalized_shape, self.norm.eps)
+        else:
+            nx = self.norm(self.dwconv(x.transpose(1, 2)).transpose(1, 2))
         return self.mlp_out(self.dropout(self.activation(self.mlp_proj(nx))))
 
 
