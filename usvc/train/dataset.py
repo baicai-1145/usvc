@@ -26,6 +26,21 @@ class SVCBatch:
     wav_len: torch.Tensor | None = None      # [B] valid wav samples per item (rest of wav is zero-pad)
     key: list[str] = field(default_factory=list)
 
+    def pin_memory(self):
+        # gpu-v3: DataLoader's pin_memory_device recursion never reaches inside a custom
+        # dataclass — it checks hasattr(data, 'pin_memory') BEFORE mappings/sequences, and
+        # a dataclass without this method silently ships every tensor UNPINNED. Pageable
+        # HtoD copies are synchronous even with non_blocking=True: measured 5-7 ms/step
+        # of 'Memcpy HtoD (Pageable)' inside the sovits graph step. Pinning here makes the
+        # grapher's input copies genuinely async.
+        import dataclasses
+        updates = {}
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if torch.is_tensor(v) and v.device.type == "cpu" and not v.is_pinned():
+                updates[f.name] = v.pin_memory()
+        return dataclasses.replace(self, **updates) if updates else self
+
 
 def _pad_stack(tensors, dim=0):
     """list of [T,...] -> [B, Tmax, ...] right-padded with 0 along dim 0.

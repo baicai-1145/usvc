@@ -1,0 +1,19 @@
+{
+ "feature": "units/contentvec",
+ "elapsed_s": 172.9,
+ "s_per_audio_h": 0.004,
+ "gb": 9.8,
+ "gb_per_audio_h": 0.89,
+ "n_pt": 8000,
+ "hash": "7b5f455ae0b6450d",
+ "gpu": {
+  "n_samples": 314,
+  "gpu_util_mean": 32.94,
+  "gpu_util_p50": 38.0,
+  "gpu_util_p95": 47.0,
+  "mem_util_mean": 9.24,
+  "power_w_mean": 200.6,
+  "power_w_max": 256.24,
+  "mem_used_mb_max": 1432.0
+ }
+}

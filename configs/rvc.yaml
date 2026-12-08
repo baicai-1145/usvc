@@ -18,7 +18,7 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/rvc           # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 16                     # [可调] task-7 吞吐顶点 b16f512 (16.5M samples/s @88% VRAM)
+batch_size: 24                     # [可调] task-7 吞吐顶点 b16f512 (16.5M samples/s @88% VRAM)
                                    #   小batch/高frames 赢的结构性原因: decoder 计算被 segment_size=20 锁死只随 batch 涨,
                                    #   encoder/flow/posterior 按 batch×frames 线性但相对 decoder 是小头 → frames 几乎免费,
                                    #   即使 f512 在 m4s 上有 22% padding 浪费后 effective 吞吐仍最高。VRAM 饱和对照见 RESULTS.md

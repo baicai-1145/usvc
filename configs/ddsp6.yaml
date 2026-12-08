@@ -15,7 +15,7 @@ dataset_dir: data/my_dataset       # 必填: 预处理后的数据集目录 (含
 exp_dir: experiments/ddsp6         # 输出目录
 
 # ---- 训练超参 ----
-batch_size: 64                    # [可调] Phase-4-R12: bs64/f256 = 747x realtime @6.71GB
+batch_size: 96                    # [可调] Phase-4-R12: bs64/f256 = 747x realtime @6.71GB
                                   #   (bs96 = 756x @9.57GB, 收益 1.2% 不值 3GB)
 max_frames: 256                    # [可调] 训练片段长度(帧) ≈3s @ 44.1k/512
 num_workers: 6                     # [可调] Phase-4-R13: 6 是实测吞吐顶点
