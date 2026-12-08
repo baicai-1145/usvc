@@ -136,3 +136,5 @@ attention 前向求梯度"结构, 反向激活翻倍, 大 batch 下显存爆炸�
 - verify_infer_e2e: 6/6 PASS ✅
 - test_full_integration::test_hubertsoft_also_available: 测试文件自 f169929 未变,
   与本分支零交集 (hubertsoft deepcopy, 推理路径), 判为预存环境/flaky, 不阻断
+- 实证补充: `test_hubertsoft_also_available` 在基线 commit f169929 的干净 worktree 中**同样失败**
+  (476s 长跑后 1 failed) —— 确认为预存问题, 与 gpu-v3 全部改动无关。
