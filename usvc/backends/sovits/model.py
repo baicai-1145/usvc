@@ -113,7 +113,12 @@ class LayerNorm(nn.Module):
         self.gamma = nn.Parameter(torch.ones(channels))
         self.beta = nn.Parameter(torch.zeros(channels))
     def forward(self, x):
-        return F.layer_norm(x.transpose(1, -1), (self.channels,), self.gamma, self.beta, self.eps).transpose(1, -1)
+        # gpu-v4 R16: F.layer_norm always emits fp32 under autocast (it is not in the
+        # autocast cast list). Emitting the autocast dtype stops the flow's residual
+        # stream from being promoted to fp32 (measured 264 bf16->fp32 copies/step).
+        from ...nn.amp_ln import ln_amp
+        return ln_amp(x.transpose(1, -1), (self.channels,), self.gamma, self.beta,
+                      self.eps).transpose(1, -1)
 
 class WN(torch.nn.Module):
     def __init__(self, hidden_channels, kernel_size, dilation_rate, n_layers, gin_channels=0, p_dropout=0):

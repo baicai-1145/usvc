@@ -297,3 +297,20 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
 `y_mel = slice_mel(spec_to_mel(batch.mel))` 虽然每步都重算且只依赖静态 batch，
 但实测仅 **169us/step**（占 311ms 步时的 0.05%）；`y_hat_mel`（依赖生成音频，无法预计算）
 322us。两者合计 <0.2%，即便完全消除也无感 —— 不值得动。
+
+
+## R16: AMP LayerNorm 输出 dtype —— 发现一个**全库性**的 dtype 提升源
+- 实测事实（torch 2.13/cu13）：`F.layer_norm` / `nn.LayerNorm` **不在 autocast cast 列表**，
+  无论输入与 affine 是何 dtype，autocast(bf16) 下**一律返回 fp32**：
+  `F.layer_norm(bf16_x, ..., bf16_w) -> float32`。`F.group_norm` 同理。
+- 后果：每个 LN 站点把 fp32 张量 (a) 以 fp32 存进 backward、(b) 在下一个 GEMM 处重新 recast
+  bf16 —— 每次 2 个额外 DRAM pass + 2 倍激活显存。rift_dit 的 775 copies/step（61ms，27%）
+  与 sovits flow 残差流被抬进 fp32（264 bf16→fp32 copies/step）都源自此。
+- 修复：`usvc/nn/amp_ln.py`（`ln_amp` / `group_norm_amp` / `LayerNormAMP` 子类），
+  归一化本身仍跑同一个 fp32 核，只把**物化 dtype** 换成当前 autocast dtype。
+  已接线：sovits `LayerNorm`、ddsp6 LYNXNet2 的 8 处 `nn.LayerNorm`、reflow_vae 3 处。
+- 收益（小但真实，且消除了系统性浪费）：
+  sovits b40 381.6 → **382.6 xrt**；rvc b24 427.4 → **429.5 xrt**；
+  ddsp6 b96 1174.8 → **1181.2 xrt**；reflow_shallow b192 4126.9 → 4118.4（噪声内）。
+  这三个后端的 LN 站点少（decoder 以 conv 为主），故不如 rift_dit (+11.6%) 显著；
+  真正的价值是**不再有 fp32 残差流在流式模块里传播**（canonical AMP 行为）。

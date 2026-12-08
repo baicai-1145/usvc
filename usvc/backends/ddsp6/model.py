@@ -21,6 +21,9 @@ from tqdm import tqdm
 from ...nn._commons import calc_same_padding
 
 
+from ...nn.amp_ln import LayerNormAMP as _AMP_LN
+
+
 class SwiGLU(nn.Module):
     # fp16 overflow guards differ per source: 'ratio'=lynxnet2, 'float'=conformer 6.3, None=6.1/6.2.
     # split not chunk: ONNX export compatibility.
@@ -118,7 +121,7 @@ class LYNXNet2Block(nn.Module):
         depthwise = _TritonDepthwiseConv1d(dim, kernel_size) if use_triton else nn.Conv1d(
             dim, dim, kernel_size, padding=kernel_size // 2, groups=dim)
         self.net = nn.Sequential(
-            nn.LayerNorm(dim), Transpose((1, 2)), depthwise, Transpose((1, 2)),
+            _AMP_LN(dim), Transpose((1, 2)), depthwise, Transpose((1, 2)),
             nn.Linear(dim, inner * 2), SwiGLU(), nn.Linear(inner, inner * 2), SwiGLU(), nn.Linear(inner, dim),
             nn.Dropout(dropout) if float(dropout) > 0 else nn.Identity())
 
@@ -135,7 +138,7 @@ class LYNXNet2(nn.Module):
             SinusoidalPosEmb(n_chans), nn.Linear(n_chans, n_chans * 4), nn.GELU(), nn.Linear(n_chans * 4, n_chans))
         self.residual_layers = nn.ModuleList([LYNXNet2Block(n_chans, n_dilates, dropout=dropout,
                                                              use_triton=use_triton) for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(n_chans); self.output_projection = nn.Linear(n_chans, in_dims)
+        self.norm = _AMP_LN(n_chans); self.output_projection = nn.Linear(n_chans, in_dims)
         nn.init.zeros_(self.output_projection.weight)
 
     def forward(self, spec, diffusion_step, cond):
@@ -161,7 +164,7 @@ class LYNXConvModule(nn.Module):
             raise ValueError(f'{activation} is not a valid activation')
         pad = calc_same_padding(kernel_size)
         self.net = nn.ModuleList((
-            nn.LayerNorm(dim), Transpose((1, 2)),
+            _AMP_LN(dim), Transpose((1, 2)),
             nn.Conv1d(dim, inner * 2, 1), SwiGLU(None, 1),
             nn.Conv1d(inner, inner, kernel_size, padding=pad[0], groups=inner), act(),
             nn.Conv1d(inner, dim, 1), Transpose((1, 2)),
@@ -195,7 +198,7 @@ class LYNXNet(nn.Module):
         self.residual_layers = nn.ModuleList([
             LYNXNetResidualLayer(dim_cond, n_chans, n_dilates, in_norm=in_norm, activation=activation, dropout=dropout)
             for _ in range(n_layers)])
-        self.norm = nn.LayerNorm(n_chans)
+        self.norm = _AMP_LN(n_chans)
         self.output_projection = nn.Conv1d(n_chans, in_dims * n_feats, 1)
         nn.init.zeros_(self.output_projection.weight)
 
@@ -225,13 +228,13 @@ class ConformerConvModule(nn.Module):
         inner = dim * (2 if expansion_factor is None and conv_block == 'conv1d' else 1 if expansion_factor is None else expansion_factor)
         if conv_block == 'conv1d':  # ConformerConvModule-6.1/6.2: depthwise conv + PReLU, channel SwiGLU.
             self.net = nn.ModuleList((
-                nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+                _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
                 nn.Conv1d(dim, inner * 2, 1), SwiGLU(None, 1),
                 nn.Conv1d(inner, inner, kernel_size, padding=kernel_size // 2, groups=inner), nn.PReLU(inner),
                 nn.Conv1d(inner, dim, 1), Transpose((1, 2)), nn.Dropout(dropout)))
         else:  # 6.3 linear blocks.
             self.net = nn.ModuleList((
-                nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+                _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
                 nn.Conv1d(dim, dim, kernel_size, padding=kernel_size // 2, groups=dim), Transpose((1, 2)),
                 nn.Linear(dim, inner * 2), SwiGLU('float'), nn.Linear(inner, inner * 2), SwiGLU('float'), nn.Linear(inner, dim),
                 nn.Dropout(dropout)))
@@ -249,7 +252,7 @@ class CFNEncoderLayer(nn.Module):
         self.conformer = ConformerConvModule(dim_model, use_norm=use_norm, dropout=conv_dropout, conv_block=conv_block)
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
-            self.norm = nn.LayerNorm(dim_model)
+            self.norm = _AMP_LN(dim_model)
         else:
             self.attn = None
 
@@ -294,7 +297,7 @@ class Unit2Control(nn.Module):
         self.stack2 = nn.Sequential(nn.utils.weight_norm(nn.Conv1d(2 * block_size, 512, 3, 1, 1)), nn.PReLU(512),
                                     nn.utils.weight_norm(nn.Conv1d(512, dim_model, 3, 1, 1)))
         self.decoder = ConformerNaiveEncoder(num_layers, 8, dim_model, use_norm, not use_attention, 0, 0.1, conv_block)
-        self.norm = nn.LayerNorm(dim_model)
+        self.norm = _AMP_LN(dim_model)
         self.dense_out = nn.utils.weight_norm(nn.Linear(dim_model, sum(output_splits.values())))
 
     def forward(self, units, source, noise, volume, spk_id=None, spk_mix_dict=None, aug_shift=None):
