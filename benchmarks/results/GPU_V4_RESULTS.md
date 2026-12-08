@@ -258,3 +258,17 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
 - 结果：ddsp6 b96/f256 316.1ms/902.7xrt → **253.9ms/1123.9xrt（+24.5%）**，capture 成功。
 - 门控：100-step 零 NaN，loss 15.82 → 0.58（比 matmul 路径收敛**更好**——精度红利）。
 - 环境变量：USVC_MATMUL_STFT=1 恢复旧 matmul 路径（调试逃生门）。
+
+
+## R13: sovits channels_last_gen —— NHWC 布局贯通（转置清零，负结果教训登记）
+- 实测 torch channels-last conv2d（NHWC）在解码器 resblock 形状比 NCHW **快 1.53-2.41x**
+  （C256/T2560 → C32/T40960 fwd+bwd），根因即 torch NCHW conv1d 触发 cuDNN 逐层
+  nchw↔nhwc 隐式转置（gpu-v3 就已识别的 31.2ms/step）。`forward_cl_train`（权重现算+显式 CL）
+  原本就有，默认未开 —— channels_last_gen=True 开启后转置 kernel 清零。
+- 端到端：sovits b40 381.2 → 381.6 xrt（持平 —— 转置时间被其他瓶颈掩盖，但布局贯通是
+  后续一切 epilogue 融合的前提）；
+  b44 可捕获（9.41GB）但 xrt 379.7 无增益 —— conv 效率墙，批扩展饱和。
+- **负结果**：resblock_pair Triton 融合在 weight_norm 生成器上不可用 —— wn 每次 fwd 动态
+  重算 .weight 形成独立 autograd 子图，D/G 双 backward 穿过共享参数链必然触雷
+  （"backward through the graph a second time"），非融合核本身问题。已回退。
+- 门控：sovits cl_gen 100-step 零 NaN（lg 334.97→37.61，ld 5.96→0.02，与基线收敛一致）✅
