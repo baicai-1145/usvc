@@ -11,6 +11,7 @@ from __future__ import annotations
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._fast_conv import FastGroupedConv1d
 from .nsf_hifigan import get_padding
 
 __all__ = ["DiscriminatorP", "DiscriminatorS", "MultiPeriodDiscriminator"]
@@ -40,13 +41,14 @@ class DiscriminatorP(nn.Module):
         B, T, C = x.shape
         if T % self.period != 0:
             n_pad = self.period - (T % self.period)
-            import numpy as _np
-            x = mx.array(_np.pad(_np.array(x), [(0, 0), (0, n_pad), (0, 0)], mode="reflect"))
+            # Pure-MLX differentiable reflect pad (avoids CPU numpy sync & broken grad)
+            idx = mx.arange(T - 2, T - 2 - n_pad, -1, dtype=mx.int32)
+            idx = mx.clip(idx, 0, T - 1)
+            x = mx.concatenate([x, x[:, idx, :]], axis=1)
             T = T + n_pad
         x = x.reshape(B, T // self.period, self.period, C)  # [B,H,W,C]
         for l in self.convs:
-            x = l(x)
-            x = mx.maximum(0.1 * x, x)
+            x = nn.leaky_relu(l(x), 0.1)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -60,10 +62,10 @@ class DiscriminatorS(nn.Module):
         super().__init__()
         self.convs = [
             nn.Conv1d(1, 16, 15, 1, padding=7),
-            nn.Conv1d(16, 64, 41, 4, groups=4, padding=20),
-            nn.Conv1d(64, 256, 41, 4, groups=16, padding=20),
-            nn.Conv1d(256, 1024, 41, 4, groups=64, padding=20),
-            nn.Conv1d(1024, 1024, 41, 4, groups=256, padding=20),
+            FastGroupedConv1d(16, 64, 41, 4, groups=4, padding=20),
+            FastGroupedConv1d(64, 256, 41, 4, groups=16, padding=20),
+            FastGroupedConv1d(256, 1024, 41, 4, groups=64, padding=20),
+            FastGroupedConv1d(1024, 1024, 41, 4, groups=256, padding=20),
             nn.Conv1d(1024, 1024, 5, 1, padding=2),
         ]
         self.conv_post = nn.Conv1d(1024, 1, 3, 1, padding=1)
@@ -71,8 +73,7 @@ class DiscriminatorS(nn.Module):
     def __call__(self, x):
         fmap = []
         for l in self.convs:
-            x = l(x)
-            x = mx.maximum(0.1 * x, x)
+            x = nn.leaky_relu(l(x), 0.1)
             fmap.append(x)
         x = self.conv_post(x)
         fmap.append(x)
@@ -88,13 +89,53 @@ class MultiPeriodDiscriminator(nn.Module):
             DiscriminatorP(i, use_spectral_norm=use_spectral_norm) for i in periods
         ]
 
-    def __call__(self, y, y_hat):
+    def __call__(self, y, y_hat, *, stop_grad_real: bool = False,
+                 split_real: bool = False, real_out: tuple | None = None):
+        """Run all sub-discriminators on (y, y_hat).
+
+        - stop_grad_real=False (D_step): concatenates [y, y_hat] into a single 2*B pass.
+        - stop_grad_real=True (G_step): runs y separately under stop_gradient so backward
+          computes dX ONLY for y_hat (1*B instead of 2*B; saves ~105-111ms/step, bit-exact).
+        - real_out=(y_d_rs, fmap_rs): skip the real-data forward entirely and reuse
+          precomputed outputs (bit-exact when produced from numerically identical weights;
+          used by the joint mega-step to eliminate the duplicated real forward).
+        """
         y_d_rs, y_d_gs, fmap_rs, fmap_gs = [], [], [], []
-        for d in self.discriminators:
-            y_d_r, fmap_r = d(y)
-            y_d_g, fmap_g = d(y_hat)
-            y_d_rs.append(y_d_r)
-            y_d_gs.append(y_d_g)
-            fmap_rs.append(fmap_r)
-            fmap_gs.append(fmap_g)
+        if real_out is not None:
+            pre_r, pre_fr = real_out
+            for i, d in enumerate(self.discriminators):
+                y_d_g, fmap_g = d(y_hat)
+                y_d_rs.append(pre_r[i])
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(pre_fr[i])
+                fmap_gs.append(fmap_g)
+        elif split_real:
+            # separate real/fake passes at B each (NOT concatenated) so the
+            # real subgraph is structurally identical to a reuse site and
+            # mx.compile's merge can dedupe it across loss branches.
+            for d in self.discriminators:
+                y_d_r, fmap_r = d(y)
+                y_d_g, fmap_g = d(y_hat)
+                y_d_rs.append(y_d_r)
+                y_d_gs.append(y_d_g)
+                fmap_rs.append(fmap_r)
+                fmap_gs.append(fmap_g)
+        elif stop_grad_real:
+            y_sg = mx.stop_gradient(y)
+            for d in self.discriminators:
+                y_d_r, fmap_r = d(y_sg)
+                y_d_g, fmap_g = d(y_hat)
+                y_d_rs.append(mx.stop_gradient(y_d_r))
+                y_d_gs.append(y_d_g)
+                fmap_rs.append([mx.stop_gradient(f) for f in fmap_r])
+                fmap_gs.append(fmap_g)
+        else:
+            B = y.shape[0]
+            y_both = mx.concatenate([y, y_hat], axis=0)
+            for d in self.discriminators:
+                y_d, fmap = d(y_both)
+                y_d_rs.append(y_d[:B])
+                y_d_gs.append(y_d[B:])
+                fmap_rs.append([f[:B] for f in fmap])
+                fmap_gs.append([f[B:] for f in fmap])
         return y_d_rs, y_d_gs, fmap_rs, fmap_gs

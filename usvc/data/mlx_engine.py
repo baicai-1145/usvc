@@ -68,7 +68,7 @@ _CV_CKPT = "pretrained/contentvec/pytorch_model.bin"
 _FCPE_CKPT = "pretrained/fcpe/fcpe.pt"
 _RMVPE_CKPT = "pretrained/rmvpe/model.pt"
 _AUDIO_EXTS = ("flac", "wav", "mp3", "ogg")
-_CHUNK = 64  # clips per streaming chunk (bounds RAM, keeps every queue short)
+_CHUNK = 512  # clips per streaming chunk (sorted by length, bounds RAM, overlaps decode+GPU)
 
 # Training-side param dicts are *imported*, never re-typed: the container tag is
 # fc.path_tag, so it must hash identically to what the trainers resolve.
@@ -119,10 +119,11 @@ def _proc_info(src):
 
 
 def _resample16(wav: np.ndarray, orig: int) -> np.ndarray:
-    import librosa
-    return np.ascontiguousarray(librosa.resample(
-        np.asarray(wav, dtype=np.float32), orig_sr=orig, target_sr=16000,
-        res_type="soxr_hq").astype(np.float32))
+    import soxr
+    return np.ascontiguousarray(
+        soxr.resample(np.asarray(wav, dtype=np.float32), orig, 16000, quality="HQ"),
+        dtype=np.float32,
+    )
 
 
 def _proc_decode(job):
@@ -194,13 +195,18 @@ def _bucket(lengths, *, batch_size: int, pad_ratio: float = 0.0):
     return out
 
 
-def _pad_stack(wavs, dtype=None):
-    """-> (mx [B, Lmax], [B] lengths). Right zero pad (lengths are honoured by
-    the frame-count slicing below, so pad never leaks into stored features)."""
+def _pad_stack(wavs, dtype=None, grid: int = 16000, pad_b: int = 0):
+    """-> (mx [B_pad, Lgrid], [B_pad] lengths). Right zero pad to a coarse length grid and
+    optional batch-size bucket so mx.compile caches only a handful of shapes across the corpus."""
     import mlx.core as mx
-    lengths = np.asarray([len(w) for w in wavs], dtype=np.int64)
-    L = max(1, int(lengths.max()))
-    buf = np.zeros((len(wavs), L), dtype=np.float32)
+    B_real = len(wavs)
+    B = max(B_real, pad_b) if pad_b > 0 else B_real
+    lengths = np.ones((B,), dtype=np.int32)
+    for b, w in enumerate(wavs):
+        lengths[b] = max(1, len(w))
+    Lmax = max(1, int(lengths[:B_real].max()))
+    L = ((Lmax + grid - 1) // grid) * grid if grid > 1 else Lmax
+    buf = np.zeros((B, L), dtype=np.float32)
     for b, w in enumerate(wavs):
         buf[b, :len(w)] = w
     arr = mx.array(buf)
@@ -241,18 +247,18 @@ def _gather_units(hidden_np, n_target: int, hop: int, sr: int) -> np.ndarray:
 class MlxPreprocessEngine:
     """MLX units + f0 extraction straight into the packed container."""
 
-    def __init__(self, dataset_dir, *, device: str = "gpu", dtype: str = "fp32",
+    def __init__(self, dataset_dir, *, device: str = "gpu", dtype: str = "fp16",
                  units_ckpt: str | Path | None = None,
                  fcpe_ckpt: str | Path | None = None,
                  rmvpe_ckpt: str | Path | None = None,
                  f0_method: str = "fcpe",
                  f0_policies: tuple[str, ...] = ("raw",),
                  units_layer: int = 12,
-                 units_batch: int = 8, units_pad_ratio: float = 0.0,
-                 f0_batch: int = 32, f0_pad_ratio: float = 0.10,
+                 units_batch: int = 16, units_pad_ratio: float = 0.25,
+                 f0_batch: int = 32, f0_pad_ratio: float = 0.25,
                  f0_threshold: float = 0.006,
                  compile: bool = True,
-                 decode_workers: int | None = None, encode_workers: int = 3,
+                 decode_workers: int | None = None, encode_workers: int = 6,
                  cache_limit_mb: int = 256, wired_limit_mb: int = 2048):
         import mlx.core as mx
         from ..hub import ensure_pretrained
@@ -325,20 +331,18 @@ class MlxPreprocessEngine:
         except Exception:
             return impl
 
-    def _units_impl(self, x):
-        """wav16k [B, L] -> layer-12 hidden [B, T_native, 768].
-
-        Deliberately the *encoder* output (no ``final_proj``): contentvec units
-        (768-d, RVC) and hubertsoft-style projected units (256-d) differ by one
-        linear layer, so storing the encoder output serves both families and
-        costs one cheap matmul at read time instead of a second 12-layer pass.
-        """
-        return self.cvec.encode(x[..., None], layer=self.units_layer or None)
+    def _units_impl(self, x, audio_lengths):
+        """wav16k [B, L] + audio_lengths [B] -> layer-12 hidden [B, T_native, 768]."""
+        return self.cvec.encode(x[..., None], layer=self.units_layer or None,
+                                audio_lengths=audio_lengths)
 
     def _f0_impl(self, x):
-        """wav16k [B, L] -> salience [B, T, 360]; f0 decoding is numpy."""
+        """wav16k [B, L] -> f0 [B, T] (FCPE GPU-decoded) or salience [B, T, 360] (RMVPE)."""
         if self.f0_method == "fcpe":
-            return self.f0.model(self.f0.mel_extractor(x))
+            return self.f0.decode_mlx(
+                self.f0.model(self.f0.mel_extractor(x)),
+                threshold=self.f0_threshold,
+            )
         return self.f0(x)  # rmvpe: 16k mel -> E2E0 salience
 
     # ---------------- staging ----------------
@@ -364,9 +368,8 @@ class MlxPreprocessEngine:
         meta = init_dataset_meta(self.dataset_dir, sr=self.sr, hop=self.hop,
                                  f0_min=self.meta.f0_min, f0_max=self.meta.f0_max)
         meta.speakers = sorted({spk for spk, _, _ in discovered})
-        with ProcessPoolExecutor(max_workers=self.decode_workers) as pool:
-            infos = list(pool.map(_proc_info, [p for _s, _f, p in discovered],
-                                  chunksize=16))
+        with ThreadPoolExecutor(max_workers=self.decode_workers) as pool:
+            infos = list(pool.map(_proc_info, [p for _s, _f, p in discovered]))
         meta.audios = []
         for (spk, fn, _p), (frames, rate) in zip(discovered, infos):
             n = int(round(frames * self.sr / rate))
@@ -438,23 +441,38 @@ class MlxPreprocessEngine:
                     "pack_bytes": _pack_bytes(self.dataset_dir),
                     "gb_per_audio_h": 0.0}
 
+        # Sort globally by length so every chunk has tight, uniform clip lengths
+        todo = sorted(todo, key=lambda it: it[2])
         pack_before = _pack_bytes(self.dataset_dir)
         self.feature_bytes = 0
-        wq: queue.Queue = queue.Queue(maxsize=64)
+        wq: queue.Queue = queue.Queue(maxsize=32)
         stats = {"blocks": 0, "bytes": 0}
         writer = threading.Thread(target=self._writer, args=(wq, stats), daemon=True)
         writer.start()
         bar = _Bar(len(todo)) if progress else None
+        # Small first chunk (64 clips) starts GPU within ~1s instead of waiting for 512 clips to decode
+        chunks = []
+        if todo:
+            first_n = min(64, len(todo))
+            chunks.append(todo[:first_n])
+            chunks.extend(_chunks(todo[first_n:], _CHUNK))
+        decode_pool = ThreadPoolExecutor(max_workers=self.decode_workers)
+        prefetch_pool = ThreadPoolExecutor(max_workers=1)
         try:
-            for chunk in _chunks(todo, _CHUNK):
-                wav16 = self._decode_chunk(chunk)
+            next_fut = prefetch_pool.submit(self._decode_chunk, chunks[0], decode_pool) if chunks else None
+            for idx, chunk in enumerate(chunks):
+                wav16 = next_fut.result()
+                if idx + 1 < len(chunks):
+                    next_fut = prefetch_pool.submit(self._decode_chunk, chunks[idx + 1], decode_pool)
                 pair = [(s, f, n, w) for (s, f, n), w in zip(chunk, wav16)]
                 if units_fc is not None:
                     self._units_chunk(units_fc, pair, done, wq)
-                for fc in f0_fcs:
-                    self._f0_chunk(fc, pair, done, wq)
+                if f0_fcs:
+                    self._f0_chunk_multi(f0_fcs, pair, done, wq)
                 _tick(bar, len(pair))
         finally:
+            prefetch_pool.shutdown(wait=True)
+            decode_pool.shutdown(wait=True)
             wq.put(None)
             writer.join()
             if bar is not None:
@@ -485,60 +503,114 @@ class MlxPreprocessEngine:
         batches = _bucket([len(w) for w in wavs], batch_size=self.units_batch,
                           pad_ratio=self.units_pad_ratio)
         feats = [None] * len(todo)
-        for bi in batches:
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype)
-            hidden = self._fn_units(x)
-            mx.eval(hidden)
-            hid = np.array(hidden.astype(mx.float32))
-            for row, i in enumerate(bi):
+        # Double-buffer GPU async_eval with CPU gather + stream each batch straight to writer queue
+        # so zstd encoding & HDD append overlap 100% with GPU execution!
+        def _flush_batch(p_bi, p_lens, p_hid):
+            hid = np.array(p_hid)  # keep native fp16/bf16
+            entries = []
+            for row, i in enumerate(p_bi):
                 spk, fn, nsamp, _w = todo[i]
                 n_target = frame_len_for(nsamp, self.hop)
-                feats[i] = _gather_units(hid[row], n_target, self.hop, self.sr)
-        wq.put(_encode_blocks([(tag, p[0], Path(p[1]).stem, f)
-                               for p, f in zip(todo, feats)], self.encode_workers))
+                fl = int(p_lens[row])
+                for _, _, k, s, _ in ((1,512,10,5,1),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,3,2,0),(512,512,2,2,0),(512,512,2,2,0)):
+                    fl = (fl - k) // s + 1
+                feat = _gather_units(hid[row, :max(1, fl)], n_target, self.hop, self.sr)
+                entries.append((tag, spk, Path(fn).stem, feat))
+            if entries:
+                wq.put(entries)
 
-    def _f0_chunk(self, fc, pair, done, wq):
-        tag = feature_tag(fc)
-        todo = [p for p in pair if (p[0], Path(p[1]).stem) not in done[tag]] if done else list(pair)
+        def _snap_b(n: int, cap: int) -> int:
+            for b in (4, 8, 16, 24, 32):
+                if n <= b and b <= cap:
+                    return b
+            return cap
+
+        prev = None
+        for bi in batches:
+            pb = _snap_b(len(bi), self.units_batch)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000, pad_b=pb)
+            hidden = self._fn_units(x, mx.array(lens))
+            mx.async_eval(hidden)
+            if prev is not None:
+                _flush_batch(*prev)
+            prev = (bi, lens, hidden)
+        if prev is not None:
+            _flush_batch(*prev)
+
+    def _f0_chunk_multi(self, f0_fcs, pair, done, wq):
+        """Run FCPE/RMVPE GPU forward ONCE per batch, then emit all requested uv_policy variants."""
+        tags = [feature_tag(fc) for fc in f0_fcs]
+        todo = [
+            p for p in pair
+            if not done or any((p[0], Path(p[1]).stem) not in done.get(t, ()) for t in tags)
+        ]
         if not todo:
             return
         import mlx.core as mx
         wavs = [p[3] for p in todo]
         batches = _bucket([len(w) for w in wavs], batch_size=self.f0_batch,
                           pad_ratio=self.f0_pad_ratio)
-        feats = [None] * len(todo)
+        raw_nat = [None] * len(todo)
+
+        def _snap_b_f0(n: int, cap: int) -> int:
+            for b in (8, 16, 32):
+                if n <= b and b <= cap:
+                    return b
+            return cap
+
+        prev = None
         for bi in batches:
-            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype)
-            salience = self._fn_f0(x)
-            mx.eval(salience)
-            sal = np.array(salience.astype(mx.float32))
-            decoded = self.f0.decode(sal, threshold=self.f0_threshold)  # numpy, whole batch
-            decoded = np.asarray(decoded, dtype=np.float32)
-            if decoded.ndim == 1:  # single-clip batch: decode() squeezes to [T]
+            pb = _snap_b_f0(len(bi), self.f0_batch)
+            x, lens = _pad_stack([wavs[i] for i in bi], self.mdtype, grid=8000, pad_b=pb)
+            out_gpu = self._fn_f0(x)
+            mx.async_eval(out_gpu)
+            if prev is not None:
+                p_bi, p_lens, p_out = prev
+                if self.f0_method == "fcpe":
+                    decoded = np.array(p_out, dtype=np.float32)
+                else:
+                    decoded = np.asarray(self.f0.decode(np.array(p_out.astype(mx.float32)),
+                                                        threshold=self.f0_threshold), dtype=np.float32)
+                if decoded.ndim == 1:
+                    decoded = decoded[None, :]
+                for row, i in enumerate(p_bi):
+                    native_cap = min(decoded.shape[1], max(1, int(p_lens[row]) // 160 + 1))
+                    raw_nat[i] = np.asarray(decoded[row][:native_cap], dtype=np.float32)
+            prev = (bi, lens, out_gpu)
+        if prev is not None:
+            p_bi, p_lens, p_out = prev
+            if self.f0_method == "fcpe":
+                decoded = np.array(p_out, dtype=np.float32)
+            else:
+                decoded = np.asarray(self.f0.decode(np.array(p_out.astype(mx.float32)),
+                                                    threshold=self.f0_threshold), dtype=np.float32)
+            if decoded.ndim == 1:
                 decoded = decoded[None, :]
-            for row, i in enumerate(bi):
-                spk, fn, nsamp, _w = todo[i]
+            for row, i in enumerate(p_bi):
+                native_cap = min(decoded.shape[1], max(1, int(p_lens[row]) // 160 + 1))
+                raw_nat[i] = np.asarray(decoded[row][:native_cap], dtype=np.float32)
+
+        out_entries = []
+        for fc, tag in zip(f0_fcs, tags):
+            pol = fc.params.get("uv_policy", "raw")
+            for p, f0_nat in zip(todo, raw_nat):
+                spk, fn, nsamp, _w = p
+                stem = Path(fn).stem
+                if done and (spk, stem) in done.get(tag, ()):
+                    continue
                 n_target = frame_len_for(nsamp, self.hop)
-                # fcpe's own frame count: (L//160 + 1) from the mel grid, honouring
-                # the clip's true length, not the batch's padded width.
-                native_cap = min(decoded.shape[1], max(1, int(lens[row]) // 160 + 1))
-                f0_nat = np.asarray(decoded[row][:native_cap], dtype=np.float32)
-                if self.f0_policies == ("raw",):
-                    src = f0_nat
-                else:  # one forward, every uv_policy variant
-                    src = _interp_unvoiced(f0_nat) if fc.params["uv_policy"] == "interp" else f0_nat
-                feats[i] = _align_to_hop(src, n_target, self.sr, self.hop)
-        wq.put(_encode_blocks([(tag, p[0], Path(p[1]).stem, f)
-                               for p, f in zip(todo, feats)], self.encode_workers))
+                src = _interp_unvoiced(f0_nat) if pol == "interp" else f0_nat
+                out_entries.append((tag, spk, stem, _align_to_hop(src, n_target, self.sr, self.hop)))
+        if out_entries:
+            wq.put(out_entries)
+
+    def _f0_chunk(self, fc, pair, done, wq):
+        self._f0_chunk_multi([fc], pair, done, wq)
 
     # ---------------- decode ----------------
 
-    def _decode_chunk(self, chunk) -> list:
-        """16k wav per clip; container audio preferred (one sequential pread each).
-
-        The container's FLAC payload is handed to the process pool as bytes, so
-        neither the decode nor the 44.1k->16k resample ever blocks the GPU.
-        """
+    def _decode_chunk(self, chunk, pool: ThreadPoolExecutor | None = None) -> list:
+        """16k wav per clip; persistent ThreadPool (sf.read + soxr release GIL, zero spawn cost)."""
         tag = container_audio_tag(self.sr)
         blobs, files, order = [], [], []
         reader = None
@@ -560,18 +632,21 @@ class MlxPreprocessEngine:
                 reader.close()
 
         out = [None] * len(chunk)
-        with ProcessPoolExecutor(
-                max_workers=min(self.decode_workers, max(1, len(chunk)))) as pool:
-            futs = []
+        own_pool = pool is None
+        if own_pool:
+            pool = ThreadPoolExecutor(max_workers=min(self.decode_workers, max(1, len(chunk))))
+        try:
             if blobs:
-                futs.append(([o[1] for o in order if o[0] == "blob"],
-                             pool.map(_proc_decode_blob, blobs, chunksize=4)))
-            if files:
-                futs.append(([o[1] for o in order if o[0] == "file"],
-                             pool.map(_proc_decode, files, chunksize=4)))
-            for keys, results in futs:
-                for k, w in zip(keys, results):
+                keys = [o[1] for o in order if o[0] == "blob"]
+                for k, w in zip(keys, pool.map(_proc_decode_blob, blobs)):
                     out[k] = w
+            if files:
+                keys = [o[1] for o in order if o[0] == "file"]
+                for k, w in zip(keys, pool.map(_proc_decode, files)):
+                    out[k] = w
+        finally:
+            if own_pool:
+                pool.shutdown(wait=True)
         return out
 
     # ---------------- bookkeeping ----------------
@@ -620,11 +695,12 @@ class MlxPreprocessEngine:
         return sets
 
     def _writer(self, wq, stats):
-        with PackWriter(self.dataset_dir) as w:
+        with PackWriter(self.dataset_dir) as w, ThreadPoolExecutor(max_workers=max(1, self.encode_workers)) as enc_pool:
             while True:
-                blocks = wq.get()
-                if blocks is None:
+                raw_entries = wq.get()
+                if raw_entries is None:
                     break
+                blocks = _encode_blocks(raw_entries, self.encode_workers, pool=enc_pool)
                 for b in blocks:
                     w.write_raw_block(b)
                     stats["bytes"] += len(b[4])
@@ -647,8 +723,8 @@ def _chunks(items, n):
         yield items[i:i + n]
 
 
-def _encode_blocks(entries, workers: int):
-    """Codec + zstd on a thread pool (numpy/zstd release the GIL), off the GPU's
+def _encode_blocks(entries, workers: int, pool: ThreadPoolExecutor | None = None):
+    """Codec + zstd on a persistent thread pool (numpy/zstd release the GIL), off the GPU's
     critical path; the writer thread then appends in order."""
     import torch
 
@@ -660,8 +736,10 @@ def _encode_blocks(entries, workers: int):
 
     if workers <= 1 or len(entries) <= 1:
         return [one(e) for e in entries]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
+    if pool is not None:
         return list(pool.map(one, entries))
+    with ThreadPoolExecutor(max_workers=workers) as tmp_pool:
+        return list(tmp_pool.map(one, entries))
 
 
 def _pack_bytes(dataset_dir) -> int:

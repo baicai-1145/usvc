@@ -1,0 +1,77 @@
+{
+  "pack_dir": "/Volumes/2T/usvc_work/data/mlx_ds/mlx_n1500_fp16",
+  "train": {
+    "reflow_vae": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 175.12,
+        "x_rt": 135.78,
+        "loss_start": 1.9308,
+        "loss_end": 0.9818,
+        "nan": false
+      },
+      "opt_bf16_compile": {
+        "bs": 32,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 292.76,
+        "x_rt": 162.43,
+        "loss_start": 1.4308,
+        "loss_end": 0.8271,
+        "nan": false
+      }
+    },
+    "reflow_shallow": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 234.53,
+        "x_rt": 101.38,
+        "loss_start": 1.1952,
+        "loss_end": 0.6353,
+        "nan": false
+      },
+      "opt_bf16_compile": {
+        "bs": 32,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 456.95,
+        "x_rt": 104.07,
+        "loss_start": 1.2361,
+        "loss_end": 0.3366,
+        "nan": false
+      }
+    },
+    "ddsp6": {
+      "base_fp32_eager": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "fp32",
+        "compile": false,
+        "ms_step": 785.77,
+        "x_rt": 30.26,
+        "loss_start": 10.4983,
+        "loss_end": 3.8019,
+        "nan": false
+      },
+      "opt_bf16_compile": {
+        "bs": 16,
+        "mf": 128,
+        "amp": "bfloat16",
+        "compile": true,
+        "ms_step": 558.92,
+        "x_rt": 42.54,
+        "loss_start": 10.8278,
+        "loss_end": 2.9517,
+        "nan": false
+      }
+    }
+  }
+}

@@ -265,8 +265,8 @@ def run_verify(args) -> dict:
         spk = "_root"
         if not reader.exists(un_tag, spk, stem):
             continue
-        packed_units = reader.read(un_tag, spk, stem).numpy()
-        packed_f0 = reader.read(f0_tag, spk, stem).numpy()
+        packed_units = reader.read(un_tag, spk, stem).numpy().astype(np.float32)
+        packed_f0 = reader.read(f0_tag, spk, stem).numpy().astype(np.float32)
 
         # reference: fresh fp32, single clip, unbatched, straight from source
         wav, orig = sf.read(p, dtype="float32")
