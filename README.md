@@ -153,24 +153,24 @@ All benchmarks below are measured on real M4Singer audio with strict quality gat
 
 ### 2. Pure CPU (Xeon Gold 6248, 6c/12t AVX-512, `CUDA_VISIBLE_DEVICES=""`)
 
-- **Preprocessing (400 clips, `fcpe`)**: `690.3s → 289.5s` (**7.0× realtime**, **2.38× speedup**) via process-parallel extraction, bucketed `contentvec` batching, and 3× `fcpe` dedup.
-- **Inference (6/6 PASS, 3.7×–13.1× speedup)** & **Training (7/7 zero-NaN, 1.34×–2.17× speedup)**:
+- **Preprocessing (400 clips, `fcpe`)**: `690.3s → 158.9s` (**12.74× realtime**, **4.34× speedup**) via `contentvec`+`tta2x` structural dedup, OpenVINO FP32 ContentVec & FCPE, shared mel/spec STFT, and SMT-aware multiprocessing.
+- **Training (7/7 zero-NaN, CLI `--cpu-procs 3` Local-SGD)** & **Inference (6/6 PASS, persistent pool `--batch --cpu-procs 3` up to 3.31× rt on SoVITS)**, plus automatic `avx512_bf16`/`amx_bf16` detection on newer CPUs:
 
-| Backend | CPU Train | Train speedup | CPU Infer | Infer speedup |
-|---------|-----------|---------------|-----------|---------------|
-| `reflow_shallow` | **11.19× rt** | 1.81× | — | — |
-| `reflow_vae` | **9.49× rt** | 1.84× | **1.83× rt** (RTF 0.545) | 5.6× |
-| `diffusion` | **5.01× rt** | 2.10× | **1.46× rt** (RTF 0.685) | 7.5× |
-| `rift_dit` | **4.45× rt** | 2.17× | **0.72× rt** (RTF 1.383) | 13.1× |
-| `ddsp6` | **3.96× rt** | 1.91× | **1.31× rt** (RTF 0.761) | 8.0× |
-| `sovits` | **0.55× rt** | 1.49× | **1.73× rt** (RTF 0.579) | 4.7× |
-| `rvc` | **0.39× rt** | 1.34× | **1.14× rt** (RTF 0.877) | 3.7× |
+| Backend | CPU Train (3×2t Local-SGD) | Train speedup | CPU Infer | Infer speedup |
+|---------|----------------------------|---------------|-----------|---------------|
+| `reflow_vae` | **16.63× rt** (`+jemalloc` 17.44×) | 1.75–1.84× | **2.08× rt** (RTF 0.480) | 5.9× |
+| `reflow_shallow` | **15.46× rt** | 1.38× | — | — |
+| `rift_dit` | **8.09× rt** | 1.82× | **0.87× rt** (RTF 1.154) | 15.7× |
+| `ddsp6` | **5.76× rt** | 1.45× | **1.51× rt** (RTF 0.662) | 8.5× |
+| `diffusion` | **5.01× rt** | 2.10× | **1.78× rt** (RTF 0.561) | 8.4× |
+| `sovits` | **1.01× rt** (realtime!) | 2.73× | **2.10× rt** (RTF 0.477) | 5.7× |
+| `rvc` | **0.74× rt** | 1.89× | **1.21× rt** (RTF 0.828) | 3.7× |
 
-### 3. Apple Silicon M4 (MLX + 2T External HDD)
+### 3. Apple Silicon M4 (MLX + Hand-Written Metal Kernels + 2T External HDD)
 
-- **Preprocessing (1,500 clips / 2.06h on 2T HDD)**: `490.9s → 312.9s` (**23.7× realtime** on `main`; single `pack.bin`, **12.3× smaller** feature disk `0.181 GB/h`).
-- **Inference (`fp16` + `mx.compile`, zero NaN, mel L2 ≤ 0.17%)**: `reflow_vae` **92.0×**, `frontend` **78.2×**, `ddsp6` **45.3×**, `rift_dit` **30.7×**, `vocoder` **24.9×**, `sovits` **22.4×**, `diffusion` **12.9×**, `rvc` **12.6×**.
-- **Training (`bf16` + `mx.compile` + `async_eval` + `MlxPackDataLoader`)**: `reflow_vae` **141.0×** pure GPU / **136.4×** streaming off 2T HDD (98.8% GPU util), `reflow_shallow` **131.1×**, `rift_dit` **86.7×**.
+- **Preprocessing (1,500 clips / 2.06h on 2T HDD)**: `490.9s → 65.43s` (**113.44× realtime**, **7.5× speedup**; single `pack.bin`, **23.6× smaller** feature disk `0.094 GB/h`, `units_cos mean = 0.9997`).
+- **Inference (`fp16` + `mx.compile` + Metal kernels, 5s clip, zero NaN, mel L2 ≤ 0.69%)**: `reflow_vae` **200.1×**, `ddsp6` **83.4×**, `frontend` **83.5×**, `rift_dit` **48.0×**, `vocoder` **40.5×**, `sovits` **36.3×**, `diffusion` **24.5×**, `rvc (48k)` **20.0×** (end-to-end `convert()` 5s/15s linear scaling: **14.0×–27.5× rt**).
+- **Training (7/7 backends streaming off 2T HDD, `bf16` + `mx.compile` + Metal custom VJPs, zero NaN)**: `reflow_shallow` **125.3×**, `reflow_vae` **122.6×**, `rift_dit` **118.3×**, `diffusion` **114.0×**, `ddsp6` **56.8×**, `sovits` (full GAN) **5.48×**, `rvc` (full GAN) **4.08×** (MPD backward reaches **2.93 TFLOPS** near M4 peak).
 
 ## Backend comparison
 
