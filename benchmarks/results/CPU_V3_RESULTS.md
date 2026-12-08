@@ -462,6 +462,27 @@ f0 提取是推理前端的一环,所以 FCPE OV 同样吃到收益(2 s 输入,�
 累计对 Phase-4 基线:rift_dit **15.7x**,ddsp6 **9.2x**,diffusion **9.1x**,
 reflow_vae **6.3x**,sovits **5.7x**,rvc **3.9x**。
 
+## 7m. R12: jemalloc 有效,但 OMP 绑核参数**有害**(重要负结果)
+
+Local-SGD 3×2t / reflow_vae / 每步同步,仅改环境变量:
+
+| 配置 | 聚合 xRT | vs 基线 |
+|---|---|---|
+| 基线(纯 Local-SGD) | 16.63 | 1.00x |
+| **+ `LD_PRELOAD=libjemalloc.so.2`** | **17.44**(rank 17.53/17.41/17.39) | **1.05x** ✅ |
+| + jemalloc **且** `OMP_PROC_BIND=close` `OMP_WAIT_POLICY=passive` | **4.60** | **0.28x** ❌ |
+
+**结论**:
+- **jemalloc 是真实的正收益(+5%,零 NaN)**,但它是 `LD_PRELOAD` 级别的部署参数,
+  在 Python 启动后无法设置 → 记录为**部署建议**而非代码默认。
+  ```bash
+  LD_PRELOAD=/usr/lib/x86_64-linux-gnu/libjemalloc.so.2 usvc-train -c ... --cpu-procs 3
+  ```
+- **`OMP_PROC_BIND=close` + `OMP_WAIT_POLICY=passive` 在 CPU 小算子负载上灾难性**
+  (3.6x 退化)。原因:`passive` 让 OMP 线程在每次 barrier 后**睡眠**而非自旋,
+  而这些模型是"大量小 conv + 高频 barrier",睡眠唤醒开销直接吃掉全部收益;
+  绑核又让 3 进程 × 2 线程落进重叠的核集。**因此不要对纯 CPU 训练用这两个变量。**
+
 ## 8. 验收
 
 | 项 | 结果 |
