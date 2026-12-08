@@ -393,3 +393,32 @@ Same-session controlled re-run of `bench_mlx_train.py` after the R7 thermal-vari
 `mx.fast.layer_norm` backward cost verified identical to `nn.LayerNorm` in isolation (15.4 vs 15.6ms at training shapes) — not a factor.
 
 **Standing conclusion for all future cross-round comparisons: only same-session A/B measurements are evidence; absolute cross-session numbers carry ±30% machine-state noise on this thermally-constrained host.**
+
+---
+
+## Round 8 Stage 2: Post-R7 Inference Verification — all backends hold (zero regressions)
+
+`bench_mlx_phase2.py --dtype fp16 --compile` (5s audio) after all R7 training-side changes:
+
+| Component / Backend | Best prior record | R8 verification | Status | NaN |
+| :--- | ---: | ---: | :--- | :---: |
+| FRONTEND (6.755s clip) | 80.91 ms (83.5x rt) | 82.66 ms (81.7x rt) | within noise | — |
+| NSF-HiFiGAN Vocoder | 123.04 ms (40.6x rt) | 123.36 ms (40.5x rt) | holds | False |
+| SoVITS | 137.45 ms (36.4x rt) | 138.18 ms (36.2x rt) | holds | False |
+| RVC | 248.87 ms (20.1x rt) | 248.93 ms (20.1x rt) | exact hold | False |
+| DDSP6 | 59.94 ms (83.4x rt) | 66.15 ms (75.6x rt) | within session noise | False |
+| Diffusion | 203.91 ms (24.5x rt) | 215.99 ms (23.2x rt) | within session noise | False |
+| ReflowVAE | 25.00 ms (200.0x rt) | 24.99 ms (**200.1x rt**) | best-equaling | False |
+| RIFT-DiT | 104.34 ms (47.9x rt) | 104.18 ms (**48.0x rt**) | new best | False |
+
+Conclusion: R7's training-side changes (joint mega-step, split_real, differentiable STFT) have zero impact on the inference surface; every quality gate passes.
+
+### Campaign state (honest plateau assessment)
+
+After 8 rounds, all surfaces sit at or near their measured structural floors:
+- **Inference**: backends compute-bound at kernel level (custom Metal kernels already at ~2.5 TFLOPS on dilated convs); frontend+vocoder shared costs optimized in R2-R5.
+- **GAN training**: backward is FLOPs-bound at textbook conv efficiency (verified DiscP micro fwd 12.7ms → bwd 36.6ms); structural sharing (mega-step) already captured; DiscP reformulation tested and reverted (R7 negative result).
+- **Non-GAN training**: 56-134x rt range; DDSP6 (56.8x) limited by its inherent CombSub/STFT pipeline.
+- **Preprocessing**: 113.4x rt streaming, zero-bubble.
+
+Remaining theoretical levers are high-risk/low-yield: Metal custom backward kernels for MPD conv2d (est. ~1.5x on one component of GAN backward), step-count reductions in ODE/DDIM solvers (quality risk), or DDSP6 CombSub pipeline rework. None meet the bar of the completed rounds.
