@@ -200,6 +200,14 @@ class ConformerConvModule(nn.Module):
         self._triton_dwconv_failed = False
 
     def forward(self, x):
+        # gpu-v4 R3: channels-last rewrite. The original chain transposes B,T,C -> B,C,T,
+        # runs pointwise k1 convs as cudnn convolutions (145ms/step of conv_bwd: cudnn
+        # backward of a k1 conv does NOT take the GEMM fast path) and depthwise convs
+        # as at::native kernels at ~7% of DRAM bandwidth. Mathematically identical
+        # rewrite: pointwise conv1d == Linear on the last dim (rows independent), GLU
+        # on the feature dim either way. Only the depthwise conv keeps the B,C,T form.
+        if getattr(self, "_use_cl_linear", True) and x.is_cuda and torch.is_grad_enabled():
+            return self._forward_cl(x)
         for layer in self.net:
             if (self._use_triton_dwconv and not self._triton_dwconv_failed
                     and isinstance(layer, nn.Conv1d)
@@ -212,6 +220,26 @@ class ConformerConvModule(nn.Module):
                     self._triton_dwconv_failed = True
             x = layer(x)
         return x
+
+    def _forward_cl(self, x):
+        # net layout: [ln/id, Transpose, conv_pw1, GLU, dwconv, SiLU, conv_pw2, Transpose, Dropout]
+        ln, _t1, conv_pw1, glu, dwconv, silu, conv_pw2, _t2, drop = self.net
+        x = ln(x)                                    # [B,T,C] channels-last throughout
+        w1 = conv_pw1.weight.squeeze(-1)             # pointwise conv == linear rows
+        x = F.linear(x, w1, conv_pw1.bias)           # [B,T,2I]
+        x = F.glu(x, dim=-1)                         # GLU on feature dim, same math as dim=1 channels
+        # gpu-v4 R3b: depthwise as channels-last conv2d(1,k) — cudnn's NHWC depthwise
+        # kernels run fwd+bwd in 8.1ms vs 17.8ms native NCHW at the conformer shape
+        # (B256/C1024/k31/T344). Weights are small; the CL conversion cost is trivial.
+        xc = x.transpose(1, 2).contiguous().unsqueeze(2)  # [B,I,1,T]
+        xc = xc.contiguous(memory_format=torch.channels_last)
+        w4 = dwconv.weight.unsqueeze(2).contiguous(memory_format=torch.channels_last)
+        xc = F.conv2d(xc, w4, dwconv.bias, padding=(0, dwconv.padding[0]),
+                      dilation=(1, dwconv.dilation[0]), groups=dwconv.groups)
+        x = F.silu(xc.squeeze(2)).transpose(1, 2)    # back to channels-last
+        w2 = conv_pw2.weight.squeeze(-1)
+        x = F.linear(x, w2, conv_pw2.bias)
+        return drop(x)
 
 
 class Transpose(nn.Module):
