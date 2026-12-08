@@ -118,6 +118,15 @@ def train_cpu(backend: str, ds: str, steps: int, batch_size: int, max_frames: in
     cfg.exp_dir = str(REPO / ".tmp" / f"exp_cpu_{backend}")
     if backend_opts_extra:
         cfg.backend_opts.update(backend_opts_extra)
+    # speaker embedding sizing: datasets with more speakers than the config default
+    # would crash the embedding lookup; size to the dataset (mirrors what a real
+    # finetune config does by hand).
+    try:
+        n_spk = len(getattr(load_meta(cfg.dataset_dir), "speakers", []) or [])
+        if n_spk and int(cfg.backend_opts.get("num_speaker", 1)) < n_spk:
+            cfg.backend_opts["num_speaker"] = n_spk
+    except Exception:
+        pass
 
     b = get_backend(cfg.backend)()
     meta = load_meta(cfg.dataset_dir)
