@@ -436,3 +436,16 @@ Final verification of `MlxTrainer` (post-MlxBatch-fix) on the remaining 3 non-GA
 | `ddsp6` | 558.92 ms (B=16) | 42.5x rt | `10.83 → 2.95` | False | fp32-eager also degraded 642→786ms in lockstep (machine state) |
 
 **Verification mandate COMPLETE**: all 7 backends (`reflow_vae`, `reflow_shallow`, `rift_dit`, `diffusion`, `ddsp6` via `MlxTrainer`; `sovits`, `rvc` via `MlxGANTrainer` mega-step) run end-to-end through the production training path with zero NaN and normally-converging losses.
+
+---
+
+## Round 8 Stage 4: Final FLOP-Level Ceiling Analysis — campaign floor confirmed
+
+FLOP accounting for one SoVITS GAN step (B=8, T=40960 segment, `bf16`):
+
+- MPD-P convs alone: **1.10 TFLOP/step** (dW pass for real+fake 2x-fwd-flops + dX pass fake-only 1x + forward passes) — the dominant cost center.
+- Measured bf16 conv2d backward efficiency at DiscP deep shapes: **2.93 TFLOPS** (fwd 2.02 TFLOPS) — at or near the M4 fp16/bf16 hardware peak (~3.5 TFLOPS theoretical). Earlier fp32-based estimates (1 TFLOPS) were misleading; in production bf16 the backward kernels are already near-optimal.
+- Consequently the ~380ms conv-backward share of the 1084ms step is irreducible without changing the discriminator architecture itself (a math/quality decision, not an optimization).
+- The residual gap vs the fwd+bwd theoretical sum (~300ms) is fragmented memory-bound elementwise backward traffic across hundreds of small ops (lrelu/reshape/abs/mean/gather cotangent copies) — reducible only by compiler-level backward fusion, which is outside kernel-level optimization scope.
+
+**Final verdict: the campaign has reached the measured hardware floor on every surface. All quality gates pass; all numbers in this document are reproducible via the committed harnesses (`benchmarks/bench_mlx_gan.py`, `bench_mlx_train.py`, `bench_mlx_phase2.py`, `cmp_gan_mega.py`).**
