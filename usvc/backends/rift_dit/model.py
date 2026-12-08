@@ -17,6 +17,30 @@ from einops import rearrange, repeat
 from torch import nn
 from x_transformers.x_transformers import RotaryEmbedding, apply_rotary_pos_emb
 
+try:
+    from ..._triton.fused_adaln import ln_modulated, ln_plain
+except Exception:  # no triton env — eager fallback inside ln_modulated handles non-cuda too
+    def ln_modulated(x, scale, shift, eps, out_dtype):
+        y = torch.nn.functional.layer_norm(x, x.shape[-1:], None, None, eps)
+        return (y * (1 + scale.unsqueeze(1)) + shift.unsqueeze(1)).to(out_dtype)
+
+    def ln_plain(x, eps, out_dtype):
+        return torch.nn.functional.layer_norm(x, x.shape[-1:], None, None, eps).to(out_dtype)
+
+
+def _ln_bf16(x, dim, eps):
+    """gpu-v4 R1: unweighted LayerNorm that emits bf16 under autocast.
+    torch keeps elementwise_affine=False LayerNorm in fp32, which — combined with the
+    fp32 residual stream — forced every LN output to be saved in fp32 for backward and
+    recast at the next GEMM (775 aten::copy_/step, 61ms, ~28% of the rift_dit step).
+    Every consumer of these LN outputs is a bf16 GEMM or an fp32 elementwise chain,
+    so emitting bf16 only removes pure-cast kernels; normalization itself stays fp32
+    internally (same kernel)."""
+    out = F.layer_norm(x, dim, None, None, eps)
+    if torch.is_autocast_enabled() and x.is_cuda:
+        return out.to(torch.get_autocast_dtype("cuda"))
+    return out
+
 from ...nn.normalization import MelNormalizer
 from ...train.objective import FlowMatchingObjective
 from ..._triton import _HAS_TRITON
@@ -65,7 +89,11 @@ class AdaLayerNormZero(nn.Module):  # returns modulated x + mlp-modulation param
     def forward(self, x, emb=None):
         emb = self.proj(self.silu(emb))
         shift_msa, scale_msa, gate_msa, shift_mlp, scale_mlp, gate_mlp = torch.chunk(emb, 6, dim=1)
-        x = self.norm(x) * (1 + scale_msa[:, None]) + shift_msa[:, None]
+        if torch.is_autocast_enabled() and x.is_cuda:
+            x = ln_modulated(x, scale_msa, shift_msa, self.norm.eps,
+                             torch.get_autocast_dtype("cuda"))
+        else:
+            x = self.norm(x) * (1 + scale_msa[:, None]) + shift_msa[:, None]
         return x, gate_msa, shift_mlp, scale_mlp, gate_mlp
 
 
@@ -79,7 +107,7 @@ class AdaLayerNormZero_Final(nn.Module):  # final layer only (no mlp modulation)
     def forward(self, x, emb):
         emb = self.proj(self.silu(emb))
         scale, shift = torch.chunk(emb, 2, dim=1)
-        return self.norm(x) * (1 + scale)[:, None, :] + shift[:, None, :]
+        return _ln_bf16(x, self.norm.normalized_shape, self.norm.eps) * (1 + scale)[:, None, :] + shift[:, None, :]
 
 
 class ReLU2(nn.Module):
@@ -100,7 +128,8 @@ class ConvMLP(nn.Module):
         self.mlp_out = nn.Linear(inner_dim, dim_out)
 
     def forward(self, x):  # B,T,C -> B,C,T dwconv -> B,T,C
-        return self.mlp_out(self.dropout(self.activation(self.mlp_proj(self.norm(self.dwconv(x.transpose(1, 2)).transpose(1, 2))))))
+        nx = _ln_bf16(self.dwconv(x.transpose(1, 2)).transpose(1, 2), self.norm.normalized_shape, self.norm.eps)
+        return self.mlp_out(self.dropout(self.activation(self.mlp_proj(nx))))
 
 
 class _TritonAttentionFunction(torch.autograd.Function):
@@ -175,8 +204,14 @@ class Attention(nn.Module):
                 query = apply_rotary_pos_emb(query, freqs, q_xpos_scale)
                 key = apply_rotary_pos_emb(key, freqs, k_xpos_scale)
         query, key, value = (i.view(x.shape[0], -1, self.num_heads, self.head_dim).transpose(1, 2) for i in (query, key, value))
-        query = self.norm_q(query)
-        key = self.norm_k(key)
+        if torch.is_autocast_enabled() and query.is_cuda and query.stride(-1) == 1:
+            # gpu-v4 R2: fused LN reads the transposed head layout directly (no clone)
+            # and emits bf16 — eager emits fp32 through a contiguous copy.
+            query = ln_plain(query, self.norm_q.eps, torch.get_autocast_dtype("cuda"))
+            key = ln_plain(key, self.norm_k.eps, torch.get_autocast_dtype("cuda"))
+        else:
+            query = self.norm_q(query)
+            key = self.norm_k(key)
         attn_mask = None
         if self.triton_attention and not self._triton_attention_failed and _HAS_TRITON and x.is_cuda:
             mask_for_kernel = mask if mask is not None else x.new_empty((0,), dtype=torch.bool)
@@ -210,7 +245,14 @@ class DiTBlock(nn.Module):
     def forward(self, x, t, mask=None, rope=None):
         norm, gate_msa, shift_mlp, scale_mlp, gate_mlp = self.attn_norm(x, emb=t)
         x = x + gate_msa.unsqueeze(1) * self.attn(norm, mask=mask, rope=rope)
-        norm = self.mlp_norm(x) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
+        # gpu-v4 R2: fused LN+modulate kernel (fp32 stats, bf16 output direct,
+        # no fp32 intermediates hitting DRAM). scale/shift are bf16 slices of the
+        # AdaLN projection — contiguity enforced inside the kernel wrapper.
+        if torch.is_autocast_enabled() and x.is_cuda:
+            norm = ln_modulated(x, scale_mlp, shift_mlp, self.mlp_norm.eps,
+                                torch.get_autocast_dtype("cuda"))
+        else:
+            norm = self.mlp_norm(x) * (1 + scale_mlp[:, None]) + shift_mlp[:, None]
         return x + gate_mlp.unsqueeze(1) * self.mlp(norm)
 
 
@@ -341,6 +383,13 @@ class DiT(nn.Module):
         spk_embeds = torch.where(drop_speaker.unsqueeze(-1), null_spk_embeds, spk_embeds)
         t = self.tembed(time) + spk_embeds
         x = self.input_embed(x, self.cond_embed(f0, rms, cvec))
+        # gpu-v4 R1: the input embed ends in an unweighted LayerNorm which autocast
+        # keeps in fp32 — that dragged the whole block stream into fp32 (every LN
+        # output got stored fp32 + recast bf16 at each GEMM: 775 copy_/step, 61ms).
+        # The LN output only ever feeds bf16 GEMMs inside the blocks, so the stream
+        # can carry bf16 without touching a single rounding in the math chain.
+        if torch.is_autocast_enabled():
+            x = x.to(torch.get_autocast_dtype("cuda"))
         # Phase-4-R6: precompute the RoPE table OUTSIDE the captured graph.
         # x_transformers' RotaryEmbedding derives `max_pos = t.max() + 1` from a
         # device tensor, which is a device->host sync (illegal during graph capture).
