@@ -25,11 +25,13 @@ class MlxGANTrainer:
     def __init__(self, g_model, d_model, opt_g, opt_d, g_loss_fn, d_loss_fn,
                  grad_clip: float | None = None, device: str = "gpu",
                  exp_dir: str = "experiments/mlx", lr_fn=None,
-                 amp_dtype: str | None = "bfloat16", compile_step: bool = True):
+                 amp_dtype: str | None = "bfloat16", compile_step: bool = True,
+                 gen_out_fn=None):
         mx.set_default_device(mx.gpu if device == "gpu" else mx.cpu)
         self.g_model, self.d_model = g_model, d_model
         self.opt_g, self.opt_d = opt_g, opt_d
         self.g_loss_fn, self.d_loss_fn = g_loss_fn, d_loss_fn
+        self.gen_out_fn = gen_out_fn
         self.grad_clip = grad_clip
         self.exp_dir = Path(exp_dir)
         self.exp_dir.mkdir(parents=True, exist_ok=True)
@@ -41,12 +43,71 @@ class MlxGANTrainer:
         if self._mx_dtype is not None:
             self.g_model.set_dtype(self._mx_dtype)
             self.d_model.set_dtype(self._mx_dtype)
-        self._d_vag = nn.value_and_grad(self.d_model, lambda b: self.d_loss_fn(self.d_model, self.g_model, b))
-        self._g_vag = nn.value_and_grad(self.g_model, lambda b: self.g_loss_fn(self.g_model, self.d_model, b))
+        from .dataset import MlxBatch
+        def _wrap(b):
+            return MlxBatch(b) if isinstance(b, dict) and not isinstance(b, MlxBatch) else b
+        self._d_vag = nn.value_and_grad(self.d_model, lambda b: self.d_loss_fn(self.d_model, self.g_model, _wrap(b)))
+        self._g_vag = nn.value_and_grad(self.g_model, lambda b: self.g_loss_fn(self.g_model, self.d_model, _wrap(b)))
         self._state = [self.g_model.state, self.d_model.state, self.opt_g.state, self.opt_d.state, mx.random.state]
         self._compiled_d = None
         self._compiled_g = None
-        if compile_step:
+        self._compiled_mega = None
+        if compile_step and gen_out_fn is not None:
+            # mega-step (v2): ONE generator forward per training step inside a
+            # single joint value_and_grad over (G params, D params).
+            #
+            # Why not torch's "share forward across two backwards": MLX autodiff
+            # requires primal arrays be consumed INSIDE the closure — feeding a
+            # precomputed `out` yields a zero gradient path (verified empirically).
+            #
+            # Semantics: joint loss = loss_d + loss_g computed in one graph.
+            #   - grads_D come only from loss_d: in g_loss, D runs with
+            #     stop_gradient-ed weights (torch discards d(loss_g)/dD anyway —
+            #     mathematically identical D update).
+            #   - grads_G come only from loss_g: loss_d uses stop_gradient(wave_gen).
+            #   - The real-data forward of D in g_loss is IDENTICAL math to the
+            #     one in d_loss (same weights, same inputs) — mx.compile CSE
+            #     deduplicates it, and feature-matching sees exact constants.
+            #   - Deviation vs torch strict alternation: D fwd in g_loss uses
+            #     PRE-update D weights, and both optimizers step after both grads.
+            #     This is exactly the joint-stepping scheme used by the official
+            #     HiFi-GAN implementation (and RVC-quality-equivalent in practice).
+            import mlx.utils as mutils
+            def _sg(tree):
+                return mutils.tree_map(mx.stop_gradient, tree)
+
+            def _joint(pg, pd, b):
+                bb = _wrap(b)
+                self.g_model.update(pg)
+                out = gen_out_fn(self.g_model, bb)
+                self.d_model.update(pd)
+                ld = self.d_loss_fn(self.d_model, self.g_model, bb, out=out)
+                self.d_model.update(_sg(pd))
+                lg = self.g_loss_fn(self.g_model, self.d_model, bb, out=out)
+                return ld + lg, (ld, lg, out)
+
+            _joint_vag = mx.value_and_grad(
+                _joint, argnums=(0, 1))  # grads wrt (pg, pd); aux carries (ld, lg, out)
+
+            def _mega(b):
+                pg = self.g_model.trainable_parameters()
+                pd = self.d_model.trainable_parameters()
+                (total, (ld, lg, _out)), grads = _joint_vag(pg, pd, b)
+                gd, gg = grads[1], grads[0]
+                # restore unwrapped params before optimizer reads the modules
+                self.g_model.update(pg)
+                self.d_model.update(pd)
+                if self.grad_clip is not None:
+                    gg, _ = mopt.clip_grad_norm(gg, self.grad_clip)
+                    gd, _ = mopt.clip_grad_norm(gd, self.grad_clip)
+                self.opt_d.update(self.d_model, gd)
+                self.opt_g.update(self.g_model, gg)
+                return ld, lg
+            try:
+                self._compiled_mega = mx.compile(_mega, inputs=self._state, outputs=self._state)
+            except Exception:
+                self._compiled_mega = None
+        if compile_step and self._compiled_mega is None:
             def _d_step(b):
                 loss, grads = self._d_vag(b)
                 if self.grad_clip is not None:
@@ -72,7 +133,49 @@ class MlxGANTrainer:
                 k: (v.astype(self._mx_dtype) if v.dtype == mx.float32 else v)
                 for k, v in batch.items()
             })
-        if self._compiled_d is not None and self._compiled_g is not None:
+        if self._compiled_mega is not None:
+            try:
+                loss_d, loss_g = self._compiled_mega(batch)
+            except Exception:
+                # mega graph construction is lazy: any incompatibility only
+                # surfaces at first execution — fall back permanently to the
+                # two-step path (still correct, just one extra G forward).
+                import traceback
+                traceback.print_exc()
+                print("[mlx-gan] mega-step failed; falling back to two-step", flush=True)
+                self._compiled_mega = None
+                loss_d, loss_g = None, None
+                # lazily compile the two-step path now that mega is disqualified
+                def _d_step(b):
+                    loss, grads = self._d_vag(b)
+                    if self.grad_clip is not None:
+                        grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+                    self.opt_d.update(self.d_model, grads)
+                    return loss
+                def _g_step(b):
+                    loss, grads = self._g_vag(b)
+                    if self.grad_clip is not None:
+                        grads, _ = mopt.clip_grad_norm(grads, self.grad_clip)
+                    self.opt_g.update(self.g_model, grads)
+                    return loss
+                try:
+                    self._compiled_d = mx.compile(_d_step, inputs=self._state, outputs=self._state)
+                    self._compiled_g = mx.compile(_g_step, inputs=self._state, outputs=self._state)
+                except Exception:
+                    self._compiled_d = self._compiled_g = None
+            if loss_d is None and self._compiled_d is not None and self._compiled_g is not None:
+                loss_d = self._compiled_d(batch)
+                loss_g = self._compiled_g(batch)
+            elif loss_d is None:
+                loss_d, grads_d = self._d_vag(batch)
+                if self.grad_clip is not None:
+                    grads_d, _ = mopt.clip_grad_norm(grads_d, self.grad_clip)
+                self.opt_d.update(self.d_model, grads_d)
+                loss_g, grads_g = self._g_vag(batch)
+                if self.grad_clip is not None:
+                    grads_g, _ = mopt.clip_grad_norm(grads_g, self.grad_clip)
+                self.opt_g.update(self.g_model, grads_g)
+        elif self._compiled_d is not None and self._compiled_g is not None:
             loss_d = self._compiled_d(batch)
             loss_g = self._compiled_g(batch)
         else:

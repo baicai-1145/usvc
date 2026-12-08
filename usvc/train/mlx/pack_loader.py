@@ -160,8 +160,10 @@ class MlxPackDataLoader:
             spec_b = np.zeros((B, T, self._n_fft // 2 + 1), dtype=np.float32)
             wav_b = np.zeros((B, T * self.hop), dtype=np.float32)
 
+        len_b = np.zeros((B,), dtype=np.int32)
         for i, d in enumerate(decoded):
             if d is None:
+                len_b[i] = T
                 continue
             if self.return_audio:
                 u_s, f_s, m_s, vol, n, sp_s, w_s = d
@@ -173,13 +175,16 @@ class MlxPackDataLoader:
             f0_b[i, :n] = f_s
             mel_b[i, :n] = m_s
             vol_b[i] = vol
+            len_b[i] = n
 
         out = {
             "units": mx.array(units_b),
             "f0": mx.array(f0_b),
             "mel": mx.array(mel_b),
             "volume": mx.array(vol_b),
+            "rms": mx.array(vol_b),
             "spk_id": mx.array(spk_b),
+            "frame_len": mx.array(len_b),
         }
         if self.return_audio:
             out["spec"] = mx.array(spec_b)

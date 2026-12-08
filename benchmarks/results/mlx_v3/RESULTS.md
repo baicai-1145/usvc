@@ -288,3 +288,38 @@ Refactored `usvc/infer/mlx_engine.py` to close the gap between operator microben
 
 
 
+
+---
+
+## Round 7 Stage 1: GAN Production Path Fixes + Differentiable GPU Mel-STFT (SoVITS 2280→1234ms)
+
+### Bug Fixes (production `MlxGANTrainer` + `MlxPackDataLoader` path — previously never run end-to-end)
+
+1. **`mx.compile` strips `MlxBatch` subclass** (`gan.py`, `trainer.py`): `tree_flatten` reconstructs `MlxBatch` as a plain `dict` inside compiled graphs, breaking `batch.units` attribute access. Fixed by re-wrapping `dict -> MlxBatch` inside the loss closures.
+2. **`MlxPackDataLoader` missing keys** (`pack_loader.py`): now emits per-sample `frame_len` (valid frame count) and `rms` (alias of `volume`), matching the torch `SVCBatch` contract.
+3. **Posterior spec key/layout bug** (`modules/sovits.py`, `modules/rvc.py`): the loss fns fed the 128-bin **log-mel** (`batch.mel` in pack layout) into `enc_q`, which requires the 1025-bin **linear magnitude spec** (torch `batch.mel` channels-first semantic). Now uses the pack-native `"spec"` key (NLC `[B,T,1025]`, zero transpose) with fallback to the torch-dataset layout.
+
+### Differentiable Pure-MLX STFT (`usvc/nn/mlx/stft.py`) — critical correctness fix
+
+`_stft_sovits`/`_pad_reflect` previously roundtripped through NumPy (`np.array`, `as_strided`). Consequences, all fixed:
+
+- **mel loss gradient was silently severed**: `np.array(x)` creates a new graph leaf, so `c_mel=45` mel-L1 — the dominant VITS reconstruction loss — never propagated gradients into the generator.
+- **bf16 crash** (`bfloat16 arrays cannot be converted to NumPy`) — the `mel_spectrogram` branch could not even execute.
+- **Compile graph splitting**: every numpy transfer is a CPU sync, shattering the fused GPU graph.
+
+Replaced with differentiable reflect pad (`concatenate` + negative-stride flip, bit-exact vs `np.pad(..., "reflect")`, maxdiff `0.0`) and gather-based framing (`x[:, idx]`, fully differentiable). Mel loss is computed in fp32 (torch parity + stability).
+
+### Autodiff pruning audit (question: does G_step waste D weight-gradients?)
+
+Read MLX v0.32.5 source (`transforms.cpp:499-548`, `primitives.cpp:1806-1833`):
+- Core autodiff **does prune**: tape only contains nodes on a path to gradient-requiring inputs, and each primitive vjp is called with only the `argnums` that require grad. Native `conv1d`/`conv2d` in G_step do **not** waste D-weight gradient compute.
+- `@mx.custom_function` vjps compute **all** branches (`dx` and `dw` built unconditionally), but MLX lazy evaluation means unreferenced `dw` arrays are never evaluated — under `mx.compile` dead branches are DCE-able. No measurable waste found; no change needed.
+
+### Full GAN Throughput (production `MlxGANTrainer`, real 2T HDD pack, `bf16 + compile`, `B=8, T=64`, zero NaN)
+
+| Backend | R6 baseline | R7 Stage 1 | Speedup | Loss (`lg start → end`) | Loss (`ld`) | NaN |
+| :--- | ---: | ---: | ---: | :--- | :--- | :---: |
+| `sovits` | 2280.2 ms/step (2.61x rt) | **1234.4 ms/step (4.82x rt)** | **1.85x** | `312.1 → 108.3` | `6.00 → 1.40` | False |
+| `rvc` | 1431.3 ms/step (3.58x rt) | **1376.5 ms/step (3.72x rt)** | **1.04x** | `303.0 → 133.8` | `9.00 → 1.22` | False |
+
+(SoVITS gain: numpy-STFT removal; RVC was already mostly GPU-resident.)

@@ -18,26 +18,32 @@ def hann_window(n: int, dtype=mx.float32) -> mx.array:
 
 
 def _pad_reflect(x: mx.array, pad_left: int, pad_right: int) -> mx.array:
-    """F.pad reflect 等价(含端点镜像;numpy 路径与 torch 逐位一致)。"""
-    if pad_left == 0 and pad_right == 0:
-        return x
-    x_np = np.array(x)
-    return mx.array(np.pad(x_np, (pad_left, pad_right), mode="reflect"))
+    """F.pad reflect 等价(含端点镜像)。纯 MLX 可微实现:
+    left  = x[:, 1:pad_left+1][:, ::-1]  (镜像,不含端点)
+    right = x[:, -pad_right-1:-1][:, ::-1]
+    与 np.pad(..., "reflect") 逐位一致(末维 pad)。"""
+    parts = []
+    if pad_left > 0:
+        parts.append(x[..., 1:pad_left + 1].flip(axis=-1) if hasattr(x, "flip")
+                     else x[..., 1:pad_left + 1][..., ::-1])
+    parts.append(x)
+    if pad_right > 0:
+        parts.append(x[..., -pad_right - 1:-1][..., ::-1])
+    return mx.concatenate(parts, axis=-1) if len(parts) > 1 else x
 
 
 def _stft_sovits(x: mx.array, n_fft: int, hop_length: int, win_length: int,
                  window: mx.array, eps: float = 1e-6) -> mx.array:
+    """纯 MLX 可微 STFT(功率谱)。用 gather 索引分帧替代 as_strided,
+    梯度经 take 反向正确回流(as_strided/numpy roundtrip 会切断梯度链)。"""
     B, L = x.shape
     pad = (n_fft - hop_length) // 2
     x = _pad_reflect(x, pad, pad)
-    x_np = np.array(x)
-    n_frames = 1 + (x_np.shape[1] - win_length) // hop_length
-    frames = np.lib.stride_tricks.as_strided(
-        x_np, shape=(B, n_frames, win_length),
-        strides=(x_np.strides[0], x_np.strides[1] * hop_length, x_np.strides[1]),
-        writeable=False,
-    ).copy()
-    spec = mx.fft.rfft(mx.array(frames) * window[None, None, :], axis=-1, n=n_fft)
+    Lp = x.shape[1]
+    n_frames = 1 + (Lp - win_length) // hop_length
+    idx = (hop_length * mx.arange(n_frames)[:, None] + mx.arange(win_length)[None, :])  # [T, W]
+    frames = x[:, idx]                                     # [B, T, W] 可微 gather
+    spec = mx.fft.rfft(frames * window.astype(x.dtype)[None, None, :], axis=-1, n=n_fft)
     return (spec.real * spec.real + spec.imag * spec.imag).transpose(0, 2, 1)
 
 

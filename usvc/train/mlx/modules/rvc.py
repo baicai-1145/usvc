@@ -7,12 +7,12 @@ fmin=0/fmax=None,clip_val=2e-6,eps=2e-7。"""
 from __future__ import annotations
 import mlx.core as mx
 from ..losses import (
-    feature_match_loss,
-    kl_loss,
-    lsgan_disc_loss,
-    lsgan_gen_loss,
-    slice_mel,
-    slice_wave_real,
+    feature_match_loss as _feature_match_loss,
+    kl_loss as _kl_loss,
+    lsgan_disc_loss as _lsgan_disc_loss,
+    lsgan_gen_loss as _lsgan_gen_loss,
+    slice_mel as _slice_mel,
+    slice_wave_real as _slice_wave_real,
 )
 __all__ = ["build"]
 def _d_slice(wave, wave_gen, ids_slice, hop):  # real wave 与 gen 对齐切片
@@ -46,38 +46,44 @@ def build(cfg):
         opts.get("mel_fmin", 0.0), opts.get("mel_fmax", None))
     mel_clip_val = float(opts.get("mel_clip_val", 2e-6))
     mel_eps = float(opts.get("mel_eps", 2e-7))
+    def _post_spec(batch):  # posterior 线性幅度谱 [B,T,1025] NLC
+        spec = batch.get("spec")
+        if spec is not None:
+            return spec
+        spec = batch.mel
+        return spec.transpose(0, 2, 1) if spec.ndim == 3 and spec.shape[1] == 1025 else spec
     def _gen_out(g_model, batch):
         pitch_token = batch.pitch_token
         if pitch_token is None:
             pitch_token = f0_to_coarse(batch.f0)
-        spec = batch.mel
-        spec = spec.transpose(0, 2, 1) if spec.ndim == 3 and spec.shape[1] == 1025 else spec
-        return g_model.forward_train(batch.units, pitch_token, batch.f0, spec,
+        return g_model.forward_train(batch.units, pitch_token, batch.f0, _post_spec(batch),
                                      batch.wav, batch.spk_id,
                                      frame_len=batch.frame_len, vol=batch.rms)
-    def g_fn(g_model, d_model, batch):
-        out = _gen_out(g_model, batch)
+    def g_fn(g_model, d_model, batch, out=None):
+        if out is None:
+            out = _gen_out(g_model, batch)
         wave_gen = out["wave_gen"]
         wave_real_sliced, segment = _d_slice(batch.wav, wave_gen, out["ids_slice"], hop)
-        real_logits, fake_logits, real_fmaps, fake_fmaps = d_model(wave_real_sliced, wave_gen)
+        real_logits, fake_logits, real_fmaps, fake_fmaps = d_model(
+            wave_real_sliced, wave_gen, stop_grad_real=True
+        )
         loss_gen = _lsgan_gen_loss(fake_logits)
         loss_fm = _feature_match_loss(real_fmaps, fake_fmaps, weight=2.0)
         loss_kl = _kl_loss(out["z_p"], out["logs_q"], out["m_p"], out["logs_p"],
                            out["z_mask"])
         from ....nn.mlx.stft import spec_to_mel, mel_spectrogram
-        spec = batch.mel
-        spec = spec.transpose(0, 2, 1) if spec.ndim == 3 and spec.shape[1] == 1025 else spec
         seg_frames = segment // hop
-        y_mel = _slice_mel(spec_to_mel(spec.transpose(0, 2, 1), n_fft, n_mels, sr_c,
-                                       fmin, fmax, clip_val=mel_clip_val),
+        y_mel = _slice_mel(spec_to_mel(_post_spec(batch).transpose(0, 2, 1).astype(mx.float32),
+                                       n_fft, n_mels, sr_c, fmin, fmax, clip_val=mel_clip_val),
                            out["ids_slice"], seg_frames)
-        y_hat_mel = mel_spectrogram(wave_gen[..., 0], n_fft, n_mels, sr_c, hop, win,
+        y_hat_mel = mel_spectrogram(wave_gen[..., 0].astype(mx.float32), n_fft, n_mels, sr_c, hop, win,
                                     fmin, fmax, clip_val=mel_clip_val, eps=mel_eps)
         return loss_gen + loss_fm + c_mel * mx.abs(y_mel - y_hat_mel).mean() + c_kl * loss_kl
-    def d_fn(d_model, g_model, batch):
-        out = _gen_out(g_model, batch)
+    def d_fn(d_model, g_model, batch, out=None):
+        if out is None:
+            out = _gen_out(g_model, batch)
         wave_gen = mx.stop_gradient(out["wave_gen"])
         wave_real_sliced, _ = _d_slice(batch.wav, wave_gen, out["ids_slice"], hop)
         real_logits, fake_logits, _, _ = d_model(wave_real_sliced, wave_gen)
         return _lsgan_disc_loss(real_logits, fake_logits)
-    return generator, discriminator, {"g": g_fn, "d": d_fn}
+    return generator, discriminator, {"g": g_fn, "d": d_fn, "gen_out": lambda g_model, batch: _gen_out(g_model, batch)}
