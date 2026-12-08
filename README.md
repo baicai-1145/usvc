@@ -136,20 +136,20 @@ usvc-train --config configs/sovits.yaml \
 
 All benchmarks below are measured on real M4Singer audio with strict quality gates (zero NaN, mel L2 ≤ 5% vs `fp32` reference, F0 dev ≤ 3%, zero `torch.compile`).
 
-### 1. NVIDIA RTX 3080 Ti (Pure PyTorch / zero `torch.compile`)
+### 1. NVIDIA RTX 3080 Ti (Zero `torch.compile`, Zero Quantization)
 
-- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe`)**: `364.3s → 49.9s` (**798× realtime**, **7.3× speedup**, 92.6% GPU util); feature disk `2.17 → 0.102 GB/h` (**21.3× smaller**), total packed dataset `0.248 GB/h` (**12× smaller**).
-- **Training (7/7 full-step CUDA Graph + `bf16` + `CL-train` + `mmap` pack, zero NaN)** & **Inference (6/6 default `fp16` + CUDA Graph)**:
+- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe`)**: `364.3s → 49.9s` (**798× realtime**, **7.3× speedup**); feature disk `2.17 → 0.102 GB/h` (**21.3× smaller**), total packed dataset `0.248 GB/h` (**12× smaller**).
+- **Training (7/7 full-step CUDA Graph + `bf16` + `CL-train` + optional Triton fused kernels + `mmap` pack, zero NaN)** & **Inference (6/6 default `fp16` + CUDA Graph)**:
 
 | Backend | Train speed | Train VRAM | Infer speed | Infer RTF |
 |---------|-------------|------------|-------------|-----------|
-| `reflow_vae` | **3,473× rt** | 8.50 GB | **~200× rt** | 0.0050 |
-| `reflow_shallow` | **3,018× rt** | 9.40 GB | — (enhancer) | — |
-| `diffusion` | **1,867× rt** | 10.0 GB | **146× rt** | 0.0068 |
-| `rift_dit` | **1,227× rt** | 10.7 GB | **196× rt** | 0.0051 |
-| `ddsp6` | **865× rt** | 9.80 GB | **104× rt** (4-step) | 0.0096 |
-| `rvc` | **454× rt** | 8.80 GB | **149× rt** | 0.0067 |
-| `sovits` | **356× rt** | 9.00 GB | **207× rt** | 0.0048 |
+| `reflow_vae` | **4,693× rt** | 9.25 GB | **~200× rt** | 0.0050 |
+| `reflow_shallow` | **4,127× rt** | 7.72 GB | — (enhancer) | — |
+| `diffusion` | **2,056× rt** | 10.0 GB | **146× rt** | 0.0068 |
+| `rift_dit` | **1,839× rt** | 6.99 GB | **196× rt** | 0.0051 |
+| `ddsp6` | **1,261× rt** | 7.52 GB | **104× rt** (4-step) | 0.0096 |
+| `rvc` | **458× rt** | 8.61 GB | **149× rt** | 0.0067 |
+| `sovits` | **383× rt** | 8.65 GB | **207× rt** | 0.0048 |
 
 ### 2. Pure CPU (Xeon Gold 6248 6c/12t AVX-512 & Dual EPYC 7532 64c / 8-NUMA AVX2, `CUDA_VISIBLE_DEVICES=""`)
 
