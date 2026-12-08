@@ -72,3 +72,13 @@ QKV 合并/AdaLN 融合是后续深挖方向。
 | b96/f256 | 328.7 | **864.6** | 9.79GB ✅ |
 | b128/f256 | — | — | capture OOM |
 ddsp6 747x → **864.6x (+15.7%)**
+
+## R7: 流系后端复测 + batch 甜点扫描（diffusion/reflow_vae/reflow_shallow）
+注意：复测数字远高于旧榜基线 (R12 微调+`x-rt` 口径修正后), 同口径比较:
+| 后端 | 默认配置实测 (gpuv3) | 旧榜 x-rt | 更大 batch |
+|---|---|---|---|
+| diffusion b128/f344 | 271.3ms / **1867.4x** @9.97GB | 1381x | b160 capture OOM |
+| reflow_vae b256/f344 | 285.8ms / **3473.5x** @8.54GB | 1896x | b320 capture OOM |
+| reflow_shallow b192/f344 | 249.0ms / **3018.1x** @9.44GB | 1812x | b224 capture OOM |
+三流系默认 batch 已贴近显存天花板 (9.4-10GB), b+25% 即 capture OOM ——
+batch 扩展空间已尽, 后续深挖必须靠 kernel 融合/显存压缩。

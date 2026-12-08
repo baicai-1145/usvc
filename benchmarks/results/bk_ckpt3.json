@@ -1,0 +1,43 @@
+{
+ "train": {
+  "ddsp6": {
+   "backend": "ddsp6",
+   "dataset": "data/m4s_bk",
+   "n_clips": 4000,
+   "audio_h": 5.571,
+   "is_gan": false,
+   "batch_size": 64,
+   "max_frames": 128,
+   "precision": "bf16-mixed",
+   "global_step": 30,
+   "steps_measured": 24,
+   "warmup_steps_dropped": 6,
+   "ms_per_step_median": 96.71,
+   "ms_per_step_mean": 96.59,
+   "ms_per_step_std": 0.84,
+   "ms_per_step_p10": 95.58,
+   "ms_per_step_p90": 97.54,
+   "samples_per_s": 43422372.9,
+   "audio_realtime_factor": 984.63,
+   "vram_peak_mb": 3375.0,
+   "vram_nvsmi_peak_mb": 4112.0,
+   "vram_pct_of_card": 34.52,
+   "params_total_m": 54.91,
+   "params_generator_m": null,
+   "tf32_matmul": true,
+   "tf32_cudnn": true,
+   "cudnn_benchmark": true,
+   "wall_s": 13.7,
+   "gpu": {
+    "n_samples": 22,
+    "gpu_util_mean": 18.82,
+    "gpu_util_p50": 48.0,
+    "gpu_util_p95": 0.0,
+    "mem_util_mean": 10.23,
+    "power_w_mean": 158.3,
+    "power_w_max": 223.23,
+    "mem_used_mb_max": 4112.0
+   }
+  }
+ }
+}
