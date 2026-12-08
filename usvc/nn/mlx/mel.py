@@ -94,6 +94,33 @@ class MelExtractor:
         mel = self._mel_basis @ spec  # [n_mels, T]
         return mx.log(mx.maximum(mel, 1e-5)).T  # [T, n_mels]
 
+    def extract_batched(self, wav_2d: mx.array) -> mx.array:
+        """Vectorized batched log-mel: [B, L] -> [B, T, n_mels] (zero Python per-sample loop)."""
+        wav = wav_2d.astype(mx.float32)
+        self._ensure_basis()
+        B, L = wav.shape
+        if not self.center:
+            pad_left = (self.win_length - self.hop) // 2
+            pad_right = max((self.win_length - self.hop + 1) // 2, self.win_length - L - pad_left)
+            if L > max(pad_left, pad_right):
+                left = wav[:, pad_left:0:-1] if pad_left > 0 else wav[:, :0]
+                right = wav[:, -2 : -(pad_right + 2) : -1] if pad_right > 0 else wav[:, :0]
+                wav = mx.concatenate([left, wav, right], axis=1)
+            else:
+                wav = mx.pad(wav, [(0, 0), (pad_left, pad_right)])
+        Lp = wav.shape[1]
+        n_frames = (Lp - self.win_length) // self.hop + 1
+        frames = mx.as_strided(
+            wav,
+            shape=(B, n_frames, self.win_length),
+            strides=(Lp, self.hop, 1),
+        )
+        win = self._hanns[0.0]
+        spec = mx.fft.rfft(frames * win, n=self.n_fft, axis=-1)
+        mag = mx.sqrt(spec.real * spec.real + spec.imag * spec.imag + 1e-9)  # [B, T, F]
+        mel = mag @ self._mel_basis.T  # [B, T, n_mels]
+        return mx.log(mx.maximum(mel, 1e-5))
+
     def extract_batch(self, wavs: list, keyshifts: list[float] | None = None) -> list:
         if not wavs:
             return []

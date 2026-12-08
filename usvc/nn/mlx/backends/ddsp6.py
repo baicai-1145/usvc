@@ -14,6 +14,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
+
 from .._convert import load_torch_ckpt_to_mlx
 from .._ops import (
     hann_window,
@@ -74,11 +76,11 @@ def _glu_net(dim, inner, k, drop, conv=False, act=None, in_norm=True):
     if conv:
         net = [nn.LayerNorm(dim) if in_norm else nn.Identity(), nop(),
                nn.Conv1d(dim, inner * 2, 1), SwiGLU(),
-               nn.Conv1d(inner, inner, k, padding=k // 2, groups=inner),
+               FastDepthwiseConv1d(inner, inner, k, padding=k // 2, groups=inner),
                act, nn.Conv1d(inner, dim, 1), nop(), nn.Dropout(drop)]
     else:
         net = [nn.LayerNorm(dim) if in_norm else nn.Identity(), nop(),
-               nn.Conv1d(dim, dim, k, padding=k // 2, groups=dim), nop(),
+               FastDepthwiseConv1d(dim, dim, k, padding=k // 2, groups=dim), nop(),
                nn.Linear(dim, inner * 2), SwiGLU(),
                nn.Linear(inner, inner * 2), SwiGLU(),
                nn.Linear(inner, dim), nn.Dropout(drop)]
@@ -112,13 +114,21 @@ class LYNXNet2(nn.Module):
         self.output_projection.weight = mx.zeros_like(self.output_projection.weight)  # torch nn.init.zeros_
 
     def __call__(self, spec, diffusion_step, cond):
+        dt = self.input_projection.weight.dtype
         t4 = spec.ndim == 4
         x = spec[:, 0] if t4 else spec  # [B,1,M,T] -> [B,M,T]
+        if x.dtype != dt:
+            x = x.astype(dt)
+        if cond.dtype != dt:
+            cond = cond.astype(dt)
         x = self.input_projection(x.transpose(0, 2, 1)) + \
             self.conditioner_projection(cond.transpose(0, 2, 1))
         if diffusion_step.ndim == 2:
             diffusion_step = diffusion_step.reshape(-1)
-        x = x + self.diffusion_embedding(diffusion_step)[:, None, :]
+        step_emb = self.diffusion_embedding[0](diffusion_step).astype(dt)
+        for m in self.diffusion_embedding[1:]:
+            step_emb = m(step_emb)
+        x = x + step_emb[:, None, :]
         for layer in self.residual_layers:
             x = layer(x)
         x = self.output_projection(self.norm(x)).transpose(0, 2, 1)  # [B,in_dims,T]
@@ -413,27 +423,32 @@ class CombSubSuperFast(nn.Module):
     def __call__(self, units_frames, f0_frames, volume_frames, spk_id=None,
                  spk_mix_dict=None, aug_shift=None, initial_phase=None,
                  infer=True, **kwargs):
-        combtooth = self.fast_source_gen(f0_frames)  # [B, T*block]
+        dt = self.unit2ctrl.volume_embed.weight.dtype
+        combtooth = mx.stop_gradient(self.fast_source_gen(f0_frames.astype(mx.float32)))  # [B, T*block] fp32
         B = combtooth.shape[0]
-        combtooth_frames = combtooth.reshape(B, f0_frames.shape[1], self.block_size)
-        noise = mx.random.normal(combtooth.shape)
-        noise_frames = noise.reshape(B, f0_frames.shape[1], self.block_size)
+        combtooth_frames = combtooth.reshape(B, f0_frames.shape[1], self.block_size).astype(dt)
+        noise = mx.random.normal(combtooth.shape, dtype=mx.float32)
+        noise_frames = noise.reshape(B, f0_frames.shape[1], self.block_size).astype(dt)
 
         ctrls, hidden = self.unit2ctrl(
-            units_frames, combtooth_frames, noise_frames, volume_frames,
+            units_frames.astype(dt), combtooth_frames, noise_frames, volume_frames.astype(dt),
             spk_id=spk_id, spk_mix_dict=spk_mix_dict, aug_shift=aug_shift,
         )
 
-        src_filter = mx.exp(ctrls["harmonic_magnitude"] + 1j * math.pi * ctrls["harmonic_phase"])
+        h_mag = ctrls["harmonic_magnitude"].astype(mx.float32)
+        h_pha = ctrls["harmonic_phase"].astype(mx.float32)
+        n_mag = ctrls["noise_magnitude"].astype(mx.float32)
+        n_pha = ctrls["noise_phase"].astype(mx.float32)
+        src_filter = mx.exp(h_mag + 1j * math.pi * h_pha)
         src_filter = mx.concatenate([src_filter, src_filter[:, -1:, :]], axis=1)
-        noise_filter = mx.exp(ctrls["noise_magnitude"] + 1j * math.pi * ctrls["noise_phase"]) / 128
+        noise_filter = mx.exp(n_mag + 1j * math.pi * n_pha) / 128
         noise_filter = mx.concatenate([noise_filter, noise_filter[:, -1:, :]], axis=1)
 
         pad_mode = "reflect" if combtooth.shape[-1] > self.win_length // 2 else "constant"
-        combtooth_stft = _stft_center_complex(
-            combtooth, self.win_length, self.block_size, self.window, pad_mode)
-        noise_stft = _stft_center_complex(
-            noise, self.win_length, self.block_size, self.window, pad_mode)
+        combtooth_stft = mx.stop_gradient(_stft_center_complex(
+            combtooth, self.win_length, self.block_size, self.window, pad_mode))
+        noise_stft = mx.stop_gradient(_stft_center_complex(
+            noise, self.win_length, self.block_size, self.window, pad_mode))
 
         signal_stft = combtooth_stft * src_filter.transpose(0, 2, 1) \
             + noise_stft * noise_filter.transpose(0, 2, 1)
@@ -463,7 +478,8 @@ class RectifiedFlow(nn.Module):
     def __call__(self, condition, gt_spec=None, infer: bool = True,
                  infer_step: int = 10, method: str = "euler",
                  t_start: float = 0.0, use_tqdm: bool = True, mask=None):
-        cond = condition.transpose(0, 2, 1)  # [B,T,M] -> [B,M,T]
+        dt_w = self.velocity_fn.input_projection.weight.dtype
+        cond = condition.transpose(0, 2, 1).astype(dt_w)  # [B,T,M] -> [B,M,T]
         b = condition.shape[0]
         t_start = max(t_start, 0.0)
 
@@ -474,13 +490,13 @@ class RectifiedFlow(nn.Module):
 
         shape = (b, 1, self.out_dims, cond.shape[2])  # [B,1,M,T]
         if gt_spec is None:
-            x = mx.random.normal(shape)
-            t = mx.zeros((b,))
+            x = mx.random.normal(shape, dtype=dt_w)
+            t = mx.zeros((b,), dtype=dt_w)
             dt = 1.0 / infer_step
         else:
-            norm_spec = self.norm_spec(gt_spec).transpose(0, 2, 1)[:, None]
-            x = t_start * norm_spec + (1 - t_start) * mx.random.normal(shape)
-            t = mx.full((b,), t_start)
+            norm_spec = self.norm_spec(gt_spec).transpose(0, 2, 1)[:, None].astype(dt_w)
+            x = t_start * norm_spec + (1 - t_start) * mx.random.normal(shape, dtype=dt_w)
+            t = mx.full((b,), t_start, dtype=dt_w)
             dt = (1.0 - t_start) / infer_step
 
         step = {"euler": self.sample_euler, "rk4": self.sample_rk4}.get(method)
@@ -490,7 +506,7 @@ class RectifiedFlow(nn.Module):
             x, t = step(x, t, dt, cond)
 
         x = mx.clip(x.squeeze(1).transpose(0, 2, 1), -1.0, 1.0)  # [B,1,M,T]->[B,T,M]
-        return self.denorm_spec(x)
+        return self.denorm_spec(x).astype(dt_w)
 
     def norm_spec(self, x):
         return _norm_spec(x, self.spec_min, self.spec_max, cast=False)
@@ -568,6 +584,8 @@ class DDSP6Model(nn.Module):
         wav, _ = self.ddsp_model(units, f0, volume, spk_id=spk_id, aug_shift=aug_shift,
                                  infer=True)
         ext = self._ensure_mel_extractor()
+        if hasattr(ext, "extract_batched"):
+            return ext.extract_batched(wav)  # [B,T,M] vectorized batched STFT
         return mx.stack([ext.extract(wav[i]) for i in range(wav.shape[0])])  # [B,T,M]
 
     def forward(self, units, f0, volume, spk_id, gt_spec, aug_shift=None,
@@ -586,8 +604,7 @@ class DDSP6Model(nn.Module):
         else:
             reflow_loss = 0.0
         total = lambda_ddsp * ddsp_loss + reflow_loss
-        return total, {"ddsp_loss": float(ddsp_loss.item()),
-                       "reflow_loss": float(reflow_loss.item())}
+        return total, {"ddsp_loss": ddsp_loss, "reflow_loss": reflow_loss}
 
     def sample(self, units, f0, volume, spk_id=None, aug_shift=None,
                infer_step: int = 10, method: str = "euler",

@@ -13,6 +13,8 @@ from typing import Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from ._fast_conv import fused_instancenorm_gelu_fp16
+
 __all__ = ["ContentVec", "contentvec_from_hf_ckpt"]
 
 # HF hubert-base 固定常量
@@ -40,10 +42,29 @@ class _ConvLayer(nn.Module):
         # GroupNorm(out,out) = InstanceNorm;pytorch_compatible 必须置真才对齐
         self.layer_norm = nn.GroupNorm(out_ch, out_ch, pytorch_compatible=True) if has_norm else None
 
-    def __call__(self, x):
+    def __call__(self, x, valid_lens=None):
         x = self.conv(x)  # NLC
         if self.layer_norm is not None:
-            x = self.layer_norm(x)
+            if (
+                not self.training
+                and x.dtype == mx.float16
+                and self.layer_norm.weight.dtype == mx.float16
+            ):
+                return fused_instancenorm_gelu_fp16(
+                    x, self.layer_norm.weight, self.layer_norm.bias, valid_lens=valid_lens
+                )
+            if valid_lens is not None:
+                T = x.shape[1]
+                m = (mx.arange(T)[None, :, None] < valid_lens[:, None, None]).astype(mx.float32)
+                xf = x.astype(mx.float32) * m
+                cnt = mx.maximum(mx.sum(m, axis=1, keepdims=True), 1.0)
+                mean = mx.sum(xf, axis=1, keepdims=True) / cnt
+                var = mx.sum(((xf - mean) * m) ** 2, axis=1, keepdims=True) / cnt
+                w = self.layer_norm.weight.astype(mx.float32)
+                b = self.layer_norm.bias.astype(mx.float32)
+                x = (((xf - mean) * mx.rsqrt(var + self.layer_norm.eps) * w + b) * m).astype(x.dtype)
+            else:
+                x = self.layer_norm(x)
         return nn.gelu(x)
 
 
@@ -52,9 +73,10 @@ class HubertFeatureExtractor(nn.Module):
         super().__init__()
         self.conv_layers = [_ConvLayer(i, o, k, s, n) for (i, o, k, s, n) in _CONV_CFG]
 
-    def __call__(self, x):  # [B,T,1] -> [B,T',512]
-        for layer in self.conv_layers:
-            x = layer(x)
+    def __call__(self, x, audio_lengths=None):  # [B,T,1] -> [B,T',512]
+        vl0 = (audio_lengths - 10) // 5 + 1 if audio_lengths is not None else None
+        for idx, layer in enumerate(self.conv_layers):
+            x = layer(x, valid_lens=vl0 if idx == 0 else None)
         return x
 
 
@@ -66,7 +88,9 @@ class HubertFeatureProjection(nn.Module):
         self.dropout = nn.Dropout(0.1)
 
     def __call__(self, x):  # [B,T,512] -> [B,T,768]
-        return self.dropout(self.projection(self.layer_norm(x)))
+        ln = self.layer_norm
+        h = mx.fast.layer_norm(x, ln.weight, ln.bias, ln.eps)
+        return self.projection(h) if not self.training else self.dropout(self.projection(h))
 
 
 class HubertPositionalConvEmbedding(nn.Module):
@@ -101,8 +125,22 @@ class _Attention(nn.Module):
     def __call__(self, x, attn_mask=None):
         B, T, D = x.shape
         h, hd = self.h, self.head_dim
-        q, k, v = [i.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
-                   for i in (self.q_proj(x), self.k_proj(x), self.v_proj(x))]
+        if not self.training:
+            key = (id(self.q_proj.weight), id(self.k_proj.weight), id(self.v_proj.weight))
+            cached = getattr(self, "_qkv_cache", None)
+            if cached is None or cached[0] != key:
+                w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0).T
+                b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
+                self._qkv_cache = (key, w_qkv, b_qkv)
+            else:
+                _, w_qkv, b_qkv = cached
+            qkv = mx.addmm(b_qkv, x, w_qkv)
+            q, k, v = mx.split(qkv, 3, axis=-1)
+        else:
+            q, k, v = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        q = q.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
+        k = k.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
+        v = v.reshape(B, T, h, hd).transpose(0, 2, 1, 3)
         sdpa_mask = attn_mask[:, None, None, :] if attn_mask is not None else None
         out = mx.fast.scaled_dot_product_attention(q, k, v, scale=self.scale,
                                                    mask=sdpa_mask)
@@ -131,9 +169,12 @@ class HubertEncoderLayer(nn.Module):
         self.dropout = nn.Dropout(0.1)
 
     def __call__(self, x, attn_mask=None):
-        residual = x
-        x = self.layer_norm(residual + self.dropout(self.attention(x, attn_mask=attn_mask)))
-        return self.final_layer_norm(x + self.feed_forward(x))
+        ln1, ln2 = self.layer_norm, self.final_layer_norm
+        attn_out = self.attention(x, attn_mask=attn_mask)
+        if self.training:
+            attn_out = self.dropout(attn_out)
+        x = mx.fast.layer_norm(x + attn_out, ln1.weight, ln1.bias, ln1.eps)
+        return mx.fast.layer_norm(x + self.feed_forward(x), ln2.weight, ln2.bias, ln2.eps)
 
 
 class HubertEncoder(nn.Module):
@@ -146,7 +187,10 @@ class HubertEncoder(nn.Module):
         self.layers = [HubertEncoderLayer(dim, heads, inter) for _ in range(layers)]
 
     def __call__(self, x, output_layer: Optional[int] = None, attn_mask=None):
-        x = self.dropout(self.layer_norm(x + self.pos_conv_embed(x)))
+        ln = self.layer_norm
+        x = mx.fast.layer_norm(x + self.pos_conv_embed(x), ln.weight, ln.bias, ln.eps)
+        if self.training:
+            x = self.dropout(x)
         for layer in self.layers[:output_layer if output_layer else len(self.layers)]:
             x = layer(x, attn_mask=attn_mask)
         return x
@@ -170,11 +214,15 @@ class ContentVec(nn.Module):
         自动检测。audio_lengths → attn_mask:frame = (len//320-1).clamp(min=1)。"""
         if x.ndim == 3 and x.shape[1] == 1 and x.shape[2] != 1:
             x = x.transpose(0, 2, 1)  # torch 布局 [B,1,T] -> [B,T,1]
-        feats = self.feature_projection(self.feature_extractor(x))
+        feats = self.feature_projection(self.feature_extractor(x, audio_lengths=audio_lengths))
         attn_mask = None
         if audio_lengths is not None:
-            frame_lens = mx.maximum(audio_lengths // 320 - 1, 1)
+            fl = audio_lengths
+            for _, _, k, s, _ in _CONV_CFG:
+                fl = (fl - k) // s + 1
+            frame_lens = mx.maximum(fl, 1)
             attn_mask = mx.arange(feats.shape[1])[None, :] < frame_lens[:, None]
+            feats = mx.where(attn_mask[:, :, None], feats, mx.zeros((), dtype=feats.dtype))
         return self.encoder(feats, output_layer=layer, attn_mask=attn_mask)
 
     def projected(self, x: mx.array) -> mx.array:

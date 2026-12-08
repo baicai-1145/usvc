@@ -32,6 +32,7 @@ class MlxPackDataLoader:
         prefetch: int = 4,
         num_workers: int = 4,
         seed: int = 42,
+        return_audio: bool = False,
     ):
         self.dataset_dir = Path(dataset_dir)
         self.batch_size = int(batch_size)
@@ -43,6 +44,7 @@ class MlxPackDataLoader:
         self.prefetch = int(prefetch)
         self.num_workers = max(1, int(num_workers))
         self.seed = int(seed)
+        self.return_audio = bool(return_audio)
 
         self._tls = threading.local()
         conn = sqlite3.connect(str(self.dataset_dir / "pack.idx"))
@@ -140,6 +142,8 @@ class MlxPackDataLoader:
         if len(w_trim) >= self.hop:
             frames = w_trim.reshape(-1, self.hop)
             vol[: len(frames)] = np.sqrt(np.mean(frames * frames, axis=1) + 1e-8)
+        if self.return_audio:
+            return u_s[:n], f_s[:n], mel[:n], vol, n, spec[:n], w_pad[: T * self.hop]
         return u_s[:n], f_s[:n], mel[:n], vol, n
 
     def _load_batch(self, items: list[tuple[str, str]], rng: random.Random, pool: ThreadPoolExecutor) -> dict[str, mx.array]:
@@ -152,23 +156,40 @@ class MlxPackDataLoader:
         mel_b = np.zeros((B, T, self.n_mels), dtype=np.float32)
         vol_b = np.zeros((B, T), dtype=np.float32)
         spk_b = np.zeros((B,), dtype=np.int32)
+        if self.return_audio:
+            spec_b = np.zeros((B, T, self._n_fft // 2 + 1), dtype=np.float32)
+            wav_b = np.zeros((B, T * self.hop), dtype=np.float32)
 
+        len_b = np.zeros((B,), dtype=np.int32)
         for i, d in enumerate(decoded):
             if d is None:
+                len_b[i] = T
                 continue
-            u_s, f_s, m_s, vol, n = d
+            if self.return_audio:
+                u_s, f_s, m_s, vol, n, sp_s, w_s = d
+                spec_b[i, :n] = sp_s
+                wav_b[i] = w_s
+            else:
+                u_s, f_s, m_s, vol, n = d
             units_b[i, :n] = u_s
             f0_b[i, :n] = f_s
             mel_b[i, :n] = m_s
             vol_b[i] = vol
+            len_b[i] = n
 
-        return {
+        out = {
             "units": mx.array(units_b),
             "f0": mx.array(f0_b),
             "mel": mx.array(mel_b),
             "volume": mx.array(vol_b),
+            "rms": mx.array(vol_b),
             "spk_id": mx.array(spk_b),
+            "frame_len": mx.array(len_b),
         }
+        if self.return_audio:
+            out["spec"] = mx.array(spec_b)
+            out["wav"] = mx.array(wav_b)
+        return out
 
     def __iter__(self) -> Iterator[dict[str, mx.array]]:
         order = self._make_epoch_order()

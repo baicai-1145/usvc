@@ -255,8 +255,9 @@ def reflow_loss(v, x_1, t, cond, loss_type="l2_lognorm", mask=None, x_0=None,
     b1mt = layout == "b1mt"
     if x_0 is None:
         x_0 = mx.random.normal(x_1.shape, dtype=x_1.dtype)
+    dt = x_1.dtype
     t_b = t[:, None, None, None] if b1mt else t[:, None, None]
-    x_t = x_0 + t_b * (x_1 - x_0)
+    x_t = (x_0 + t_b * (x_1 - x_0)).astype(dt)
     v_pred = v(x_t, 1000 * t, cond)
 
     if mask is not None:

@@ -54,7 +54,8 @@ def run_training_mlx(cfg: TrainConfig, resume: str | None = None,
         trainer = MlxGANTrainer(model_g, model_d, opt_g, opt_d,
                                 g_loss_fn=loss_fns["g"], d_loss_fn=loss_fns["d"],
                                 grad_clip=cfg.grad_clip, device=device,
-                                exp_dir=cfg.exp_dir, lr_fn=lr_fn)
+                                exp_dir=cfg.exp_dir, lr_fn=lr_fn,
+                                gen_out_fn=loss_fns.get("gen_out"))
     else:
         opt, lr_fn = build_optimizer(model_g, cfg.optimizer, cfg.schedule, max_steps)
         from .trainer import MlxTrainer

@@ -15,6 +15,8 @@ from pathlib import Path
 import mlx.core as mx
 import mlx.nn as nn
 
+from .._fast_conv import FastDepthwiseConv1d
+
 from .._ops import denorm_spec as _denorm_spec, norm_spec as _norm_spec
 
 __all__ = [
@@ -58,7 +60,8 @@ class TimestepEmbedding(nn.Module):
         self.proj = nn.Linear(dim, dim)
 
     def __call__(self, timestep):
-        return self.proj(nn.silu(self.time_emb(self.time2emb(timestep))))
+        emb = self.time2emb(timestep).astype(self.time_emb.weight.dtype)
+        return self.proj(nn.silu(self.time_emb(emb)))
 
 
 class AdaLayerNormZero(nn.Module):
@@ -104,8 +107,8 @@ class ConvMLP(nn.Module):
         super().__init__()
         inner_dim = int(dim * mult)
         dim_out = dim_out if dim_out is not None else dim
-        self.dwconv = nn.Conv1d(dim, dim, kernel_size=kernel_size,
-                                padding=kernel_size // 2, groups=dim)
+        self.dwconv = FastDepthwiseConv1d(dim, dim, kernel_size=kernel_size,
+                                          padding=kernel_size // 2, groups=dim)
         self.norm = nn.LayerNorm(dim, affine=False, eps=1e-6)
         self.activation = ReLU2()
         self.dropout = nn.Dropout(dropout)
@@ -132,9 +135,11 @@ def _apply_rotary_pos_emb(t, freqs, scale=1.0):
     freqs = freqs[:, -seq_len:, :]  # [1, n, hd]
     if t.ndim == 4 and freqs.ndim == 3:
         freqs = freqs[:, None, :, :]
-    cos_f = mx.cos(freqs) * scale
-    sin_f = mx.sin(freqs) * scale
+    cos_f = (mx.cos(freqs) * scale).astype(t.dtype)
+    sin_f = (mx.sin(freqs) * scale).astype(t.dtype)
     rot_dim = freqs.shape[-1]
+    if rot_dim == t.shape[-1]:
+        return t * cos_f + _rotate_half(t) * sin_f
     t_rot, t_pass = t[..., :rot_dim], t[..., rot_dim:]
     return mx.concatenate([t_rot * cos_f + _rotate_half(t_rot) * sin_f, t_pass], axis=-1)
 
@@ -191,23 +196,49 @@ class Attention(nn.Module):
 
     def __call__(self, x, mask=None, rope=None):
         batch_size, seq_len = x.shape[0], x.shape[1]
-        query, key, value = self.q_proj(x), self.k_proj(x), self.v_proj(x)
+        if (
+            not self.training
+            and isinstance(self.q_proj, nn.Linear)
+            and isinstance(self.k_proj, nn.Linear)
+            and isinstance(self.v_proj, nn.Linear)
+        ):
+            key = (id(self.q_proj.weight), id(self.k_proj.weight), id(self.v_proj.weight))
+            cached = getattr(self, "_qkv_cache", None)
+            if cached is None or cached[0] != key:
+                w_qkv = mx.concatenate([self.q_proj.weight, self.k_proj.weight, self.v_proj.weight], axis=0).T
+                b_qkv = mx.concatenate([self.q_proj.bias, self.k_proj.bias, self.v_proj.bias], axis=0)
+                self._qkv_cache = (key, w_qkv, b_qkv)
+            else:
+                _, w_qkv, b_qkv = cached
+            qkv = mx.addmm(b_qkv, x, w_qkv)
+            query, key, value = mx.split(qkv, 3, axis=-1)
+        else:
+            query, key, value = self.q_proj(x), self.k_proj(x), self.v_proj(x)
 
         # rotary 在 reshape 前(与 torch 一致)
         if rope is not None:
-            freqs, xpos_scale = rope
-            q_xpos_scale, k_xpos_scale = (
-                (xpos_scale, xpos_scale ** -1.0) if xpos_scale is not None else (1.0, 1.0))
-            query = _apply_rotary_pos_emb(query, freqs, q_xpos_scale)
-            key = _apply_rotary_pos_emb(key, freqs, k_xpos_scale)
+            if len(rope) == 3:
+                cos_f, sin_f, rot_dim = rope
+                if rot_dim == query.shape[-1]:
+                    query = query * cos_f + _rotate_half(query) * sin_f
+                    key = key * cos_f + _rotate_half(key) * sin_f
+                else:
+                    query = mx.concatenate([query[..., :rot_dim] * cos_f + _rotate_half(query[..., :rot_dim]) * sin_f, query[..., rot_dim:]], axis=-1)
+                    key = mx.concatenate([key[..., :rot_dim] * cos_f + _rotate_half(key[..., :rot_dim]) * sin_f, key[..., rot_dim:]], axis=-1)
+            else:
+                freqs, xpos_scale = rope
+                q_xpos_scale, k_xpos_scale = (
+                    (xpos_scale, xpos_scale ** -1.0) if xpos_scale is not None else (1.0, 1.0))
+                query = _apply_rotary_pos_emb(query, freqs, q_xpos_scale)
+                key = _apply_rotary_pos_emb(key, freqs, k_xpos_scale)
 
         h, hd = self.num_heads, self.head_dim
         query = query.reshape(batch_size, seq_len, h, hd).transpose(0, 2, 1, 3)
         key = key.reshape(batch_size, seq_len, h, hd).transpose(0, 2, 1, 3)
         value = value.reshape(batch_size, seq_len, h, hd).transpose(0, 2, 1, 3)
 
-        query = self.norm_q(query)
-        key = self.norm_k(key)
+        query = mx.fast.layer_norm(query, None, None, 1e-6)
+        key = mx.fast.layer_norm(key, None, None, 1e-6)
 
         sdpa_mask = mask[:, None, None, :] if mask is not None else None  # [B,1,1,T] True=参与
         out = mx.fast.scaled_dot_product_attention(
@@ -248,13 +279,14 @@ class CondEmbedding(nn.Module):
         self.ln = nn.LayerNorm(cond_dim, affine=True, eps=1e-6)
 
     def __call__(self, f0, rms, cvec):
+        dt = self.f0_embed.weight.dtype
         if f0.ndim == 2:
             f0 = f0[:, :, None]
         if rms.ndim == 2:
             rms = rms[:, :, None]
-        cond = (self.f0_embed(f0.astype(mx.float32) / 1200)
-                + self.rms_embed(rms.astype(mx.float32))
-                + self.ln_cvec(self.cvec_embed(cvec.astype(mx.float32))))
+        cond = (self.f0_embed((f0.astype(mx.float32) / 1200).astype(dt))
+                + self.rms_embed(rms.astype(dt))
+                + self.ln_cvec(self.cvec_embed(cvec.astype(dt))))
         return self.ln(self.out(cond))
 
 
@@ -322,7 +354,7 @@ class DiT(nn.Module):
                     setattr(block.attn, attr, lin)
 
     def __call__(self, x, spk, f0, rms, cvec, time, drop_speaker=False,
-                 mask=None, skip_layers=None):
+                 mask=None, skip_layers=None, precomputed_cond=None, precomputed_rope=None):
         """x [B,n,n_mel] noised mel → [B,n,n_mel](time/spk 标量或 [B])。"""
         batch, seq_len = x.shape[0], x.shape[1]
         if time.ndim == 0:
@@ -342,8 +374,13 @@ class DiT(nn.Module):
                               self.spk_embed(spk))
         t = self.tembed(time) + spk_embeds
 
-        x = self.input_embed(x, self.cond_embed(f0, rms, cvec))
-        rope = self.rotary_embed.forward_from_seq_len(seq_len)
+        cond_emb = precomputed_cond if precomputed_cond is not None else self.cond_embed(f0, rms, cvec)
+        x = self.input_embed(x, cond_emb)
+        if precomputed_rope is not None:
+            rope = precomputed_rope
+        else:
+            freqs, _ = self.rotary_embed.forward_from_seq_len(seq_len)
+            rope = (mx.cos(freqs).astype(x.dtype), mx.sin(freqs).astype(x.dtype), freqs.shape[-1])
 
         if isinstance(skip_layers, int):
             skip_layers = [skip_layers]
@@ -495,9 +532,10 @@ class RIFTDiTModel(nn.Module):
                cfg_rescale: float = 0.7, frame_len=None, mask=None):
         """噪声 Euler ODE → denormalized mel [B, n, M](aug_shift 占位忽略)。"""
         self.eval()
-        cvec = units.astype(mx.float32)
-        f0 = f0.astype(mx.float32)
-        rms = rms.astype(mx.float32)
+        dt = self.transformer.spk_embed.weight.dtype
+        cvec = units.astype(dt)
+        f0 = f0.astype(dt)
+        rms = rms.astype(dt)
         batch, mel_seq_len = cvec.shape[0], cvec.shape[1]
         M = self.n_mel_channels
 
@@ -512,27 +550,47 @@ class RIFTDiTModel(nn.Module):
             spk_id = mx.full((batch,), spk_id, dtype=mx.int32)
 
         # mask 外位置置 0(与 torch 一致)
-        y0 = mx.random.normal((batch, mel_seq_len, M), dtype=mx.float32)
+        y0 = mx.random.normal((batch, mel_seq_len, M), dtype=dt)
         y0 = mx.where(mask[:, :, None], y0, mx.zeros_like(y0))
 
         t_start = max(0.0, t_start)
-        t = mx.linspace(t_start, 1.0, steps, dtype=mx.float32)
+        t = mx.linspace(t_start, 1.0, steps, dtype=dt)
 
         x = y0
         eval_step = bool(getattr(self, "_eval_per_step", False))
-        for i in range(steps - 1):
-            dt = t[i + 1] - t[i]
-            x = x + dt * self._ode_velocity(
-                t[i], x, cvec, f0, rms, spk_id, mask, bad_units,
-                ds_cfg_strength, spk_cfg_strength, skip_cfg_strength,
-                cfg_skip_layers, cfg_rescale,
-            )
-            if eval_step:
-                mx.eval(x)
+        no_cfg = (
+            ds_cfg_strength < 1e-5
+            and spk_cfg_strength < 1e-5
+            and skip_cfg_strength < 1e-5
+        )
+        if no_cfg:
+            # Precompute cond_embed & RoPE cos/sin once outside the ODE loop!
+            pre_cond = self.transformer.cond_embed(f0, rms, cvec)
+            freqs, _ = self.transformer.rotary_embed.forward_from_seq_len(mel_seq_len)
+            pre_rope = (mx.cos(freqs).astype(dt), mx.sin(freqs).astype(dt), freqs.shape[-1])
+            for i in range(steps - 1):
+                dt_step = t[i + 1] - t[i]
+                x = x + dt_step * self.transformer(
+                    x=x, spk=spk_id, f0=f0, rms=rms, cvec=cvec, time=t[i],
+                    mask=mask, drop_speaker=False,
+                    precomputed_cond=pre_cond, precomputed_rope=pre_rope,
+                )
+                if eval_step:
+                    mx.eval(x)
+        else:
+            for i in range(steps - 1):
+                dt_step = t[i + 1] - t[i]
+                x = x + dt_step * self._ode_velocity(
+                    t[i], x, cvec, f0, rms, spk_id, mask, bad_units,
+                    ds_cfg_strength, spk_cfg_strength, skip_cfg_strength,
+                    cfg_skip_layers, cfg_rescale,
+                )
+                if eval_step:
+                    mx.eval(x)
 
-        out = self.denorm_spec(x)
+        out = self.denorm_spec(x).astype(dt)
         if gt_spec is not None:
-            out = mx.where(mask[:, :, None], out, gt_spec.astype(mx.float32))
+            out = mx.where(mask[:, :, None], out, gt_spec.astype(dt))
         return out
 
     @classmethod
