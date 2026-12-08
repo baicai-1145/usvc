@@ -407,13 +407,22 @@ class CombSubSuperFast(nn.Module):
             stft = lambda s: torch.stft(s, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                         window=self.window, center=True, return_complex=True, pad_mode=mode)
             sc = stft(combtooth); nc = stft(noise)
-            sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
-            scos, ssin = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
-            ncos, nsin = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
-            sig = torch.complex(sc.real * sm * scos - sc.imag * sm * ssin,
-                                sc.real * sm * ssin + sc.imag * sm * scos) \
-                + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
-                                nc.real * nm * nsin + nc.imag * nm * ncos)
+            # gpu-v4 R18: one fused kernel (10 reads / 2 writes) instead of ~30 element
+            # passes over ~400MB tensors. Pass the NATIVE [B,F,T] tensors (sc/nc and the
+            # un-permuted mag/cos/sin share one contiguous [B,F,T] order, so the kernel
+            # indexes every tensor at the identical offset). Permuting first would force
+            # 6 hidden 400MB materializations and eat the whole win.
+            try:
+                from ..._triton.combsub import combsub_filter as _cf
+                sig = _cf(sc, nc, src_mag, noise_mag, src_cos, src_sin, noise_cos, noise_sin)
+            except Exception:
+                sm, nm = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+                scos, ssin = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+                ncos, nsin = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+                sig = torch.complex(sc.real * sm * scos - sc.imag * sm * ssin,
+                                    sc.real * sm * ssin + sc.imag * sm * scos) \
+                    + torch.complex(nc.real * nm * ncos - nc.imag * nm * nsin,
+                                    nc.real * nm * nsin + nc.imag * nm * ncos)
             from ...nn.real_stft import istft_fast as _istft_fast
             return _istft_fast(sig, n_fft=wl_int, win_length=wl_int, hop_length=bs_int,
                                window=self.window, center=True), hidden
@@ -424,13 +433,20 @@ class CombSubSuperFast(nn.Module):
         # real-valued filter application (capture-safe; see note above)
         sc_r = _stft_real(combtooth, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
         nc_r = _stft_real(noise, n_fft_, hop_, wl_int, win_, center=True, pad_mode=mode)
-        sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
-        scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
-        ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
-        sig = torch.complex(sc_r.real * sm_ * scos_ - sc_r.imag * sm_ * ssin_,
-                            sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
-            + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
-                            nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
+        try:  # gpu-v4 R18: one fused kernel (10 reads/2 writes) instead of ~30 element-passes.
+            # NOTE: pass the NATIVE [B,F,T] tensors (sc_r/nc_r and the un-permuted mag/cos/sin)
+            # — all share one contiguous [B,F,T] order, so the kernel indexes every tensor at
+            # the same offset. Permuting first would force 6 hidden 400MB copies.
+            from ..._triton.combsub import combsub_filter as _cf
+            sig = _cf(sc_r, nc_r, src_mag, noise_mag, src_cos, src_sin, noise_cos, noise_sin)
+        except Exception:
+            sm_, nm_ = src_mag.permute(0, 2, 1), noise_mag.permute(0, 2, 1)
+            scos_, ssin_ = src_cos.permute(0, 2, 1), src_sin.permute(0, 2, 1)
+            ncos_, nsin_ = noise_cos.permute(0, 2, 1), noise_sin.permute(0, 2, 1)
+            sig = torch.complex(sc_r.real * sm_ * scos_ - sc_r.imag * sm_ * ssin_,
+                                sc_r.real * sm_ * ssin_ + sc_r.imag * sm_ * scos_) \
+                + torch.complex(nc_r.real * nm_ * ncos_ - nc_r.imag * nm_ * nsin_,
+                                nc_r.real * nm_ * nsin_ + nc_r.imag * nm_ * ncos_)
         return _istft_real(sig, n_fft_, hop_, wl_int, win_, center=True), hidden
 
 
