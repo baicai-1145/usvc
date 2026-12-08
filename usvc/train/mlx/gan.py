@@ -81,6 +81,14 @@ class MlxGANTrainer:
                 self.g_model.update(pg)
                 out = gen_out_fn(self.g_model, bb)
                 self.d_model.update(pd)
+                # d_loss uses split_real=True so its real-data subgraph is
+                # structurally identical to the one in g_loss. The real forward
+                # in g_loss runs on _sg(pd) which has identical VALUES to pd —
+                # but the sg wrappers create distinct graph nodes, so compile's
+                # merge cannot dedupe them. g_loss therefore runs the real
+                # forward itself; cost is one real forward total (the sg one).
+                # TODO: kill the real forward in g_loss entirely once torch-parity
+                # feature-matching staleness is validated acceptable.
                 ld = self.d_loss_fn(self.d_model, self.g_model, bb, out=out)
                 self.d_model.update(_sg(pd))
                 lg = self.g_loss_fn(self.g_model, self.d_model, bb, out=out)

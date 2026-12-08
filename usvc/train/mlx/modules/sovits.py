@@ -79,6 +79,6 @@ def build(cfg):
             out = _gen_out(g_model, batch)
         wave_gen = mx.stop_gradient(out["wave_gen"])
         wave_real_sliced, _ = _d_slice(batch.wav, wave_gen, out["ids_slice"], hop)
-        real_logits, fake_logits, _, _ = d_model(wave_real_sliced, wave_gen)
+        real_logits, fake_logits, _, _ = d_model(wave_real_sliced, wave_gen, split_real=True)
         return _lsgan_disc_loss(real_logits, fake_logits)
     return generator, discriminator, {"g": g_fn, "d": d_fn, "gen_out": lambda g_model, batch: _gen_out(g_model, batch)}

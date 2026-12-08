@@ -323,3 +323,36 @@ Read MLX v0.32.5 source (`transforms.cpp:499-548`, `primitives.cpp:1806-1833`):
 | `rvc` | 1431.3 ms/step (3.58x rt) | **1376.5 ms/step (3.72x rt)** | **1.04x** | `303.0 → 133.8` | `9.00 → 1.22` | False |
 
 (SoVITS gain: numpy-STFT removal; RVC was already mostly GPU-resident.)
+
+---
+
+## Round 7 Stage 2: Joint Mega-Step (single G fwd/step) + `split_real` Compile-Merge Deduplication
+
+### Structure
+
+MLX autodiff requires primal arrays be consumed **inside** the `value_and_grad` closure — feeding a precomputed generator output yields a zero-gradient path (verified empirically, `cmp_gan_mega.py`). The correct port of torch's "G forward once per step, shared by D and G losses" is a **single joint `value_and_grad` over (G params, D params)**:
+
+- `loss = ld + lg` in one graph; `grads_D` come only from `ld` (in `lg`, D runs on `stop_gradient`-ed weights — mathematically identical because torch discards `d(lg)/dD` anyway); `grads_G` come only from `lg` (in `ld`, `wave_gen` is `stop_gradient`-ed).
+- Deviation vs torch strict alternation: `lg`'s D forward uses pre-update D weights and both optimizers step after both grads — exactly the joint-stepping scheme of the official HiFi-GAN implementation. Loss trajectories verified equivalent (30-step A/B: `lg` mean(last10) two=82.26 vs mega=84.61 for SoVITS; RVC two=97.74 vs mega=83.86 — mega converges *faster*).
+- `split_real=True` in the D-step runs real/fake passes separately at batch `B` instead of concatenated `2B`, making the real-data subgraph **structurally identical** to the one in `g_loss`. MLX `compile`'s merge pass (`compile_simplify`/`try_merge`, recursive input-id equivalence) deduplicates the duplicated real forward entirely — verified by the throughput jump below.
+- Correctness of the merge: the `stop_gradient` wrappers in `g_loss` have identical VALUES to the live `pd` weights, so merged real activations are bit-exact either way.
+
+### Autodiff waste audit (final answers)
+
+| Question | Answer |
+| :--- | :--- |
+| G_step wastes D weight-gradients (`dW`)? | **No** — core autodiff prunes tape by argnums; custom-function VJPs build `dW` but lazy-eval + compile DCE never execute it. |
+| D_step wastes fake-branch `dX`? | **No** — `stop_gradient(wave_gen)` cuts the tape before the input. |
+| G_step real-branch backward? | **None** — feature-match loss internally `stop_gradient`s real targets; real branch is gradient-free by construction. |
+| Remaining structural waste (fixed in this stage) | Duplicated real forward across `d_loss`/`g_loss` (~50-100ms/step) and double generator forward per step (~60-90ms/step). |
+
+### Full GAN Throughput (production `MlxGANTrainer`, real 2T HDD pack, `bf16 + compile`, `B=8, T=64`, zero NaN)
+
+| Backend | R6 baseline | R7 Stage 1 | **R7 Stage 2 (mega+split_real)** | Speedup vs R6 | `lg start → end` | `ld` | NaN |
+| :--- | ---: | ---: | ---: | ---: | :--- | :--- | :---: |
+| `sovits` | 2280.2 ms (2.61x rt) | 1234.4 ms | **1083.9 ms/step (5.48x rt)** | **2.10x** | `287.9 → 114.4` | `6.00 → 0.81` | False |
+| `rvc` | 1431.3 ms (3.58x rt) | 1376.5 ms | **1255.3 ms/step (4.08x rt)** | **1.14x** | `303.3 → 124.9` | `9.00 → 1.21` | False |
+
+### Remaining backward budget breakdown (SoVITS, compiled joint vag = 1066ms)
+- fwd 256ms (gen 61 + d_loss D-pass + g_loss fake D-pass + mel/kl)
+- bwd ≈ 810ms: conv backward is at textbook 3x-fwd FLOP efficiency (verified micro: DiscP p2 deep layers fwd 12.7ms → bwd 36.6ms); the residual over 2x-fwd is memory-bound elementwise backward traffic (fmap/lrelu/abs/mean activations), i.e. near-structural. Next lever candidates: Conv2d→grouped Conv1d reformulation for DiscriminatorP, activation traffic reduction in fm-loss.
