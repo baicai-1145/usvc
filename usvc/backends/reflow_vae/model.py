@@ -14,6 +14,8 @@ import random
 
 import torch
 import torch.nn.functional as F
+
+from ...nn.amp_ln import LayerNormAMP as _AMP_LN
 from torch import nn
 from tqdm import tqdm
 
@@ -169,7 +171,7 @@ class CFNEncoderLayer(nn.Module):
     def __init__(self, dim_model, num_heads=8, use_norm=False, conv_only=False, conv_dropout=0., atten_dropout=0.1):
         super().__init__()
         self.conformer = ConformerConvModule(dim_model, use_norm=use_norm, dropout=conv_dropout)
-        self.norm = nn.LayerNorm(dim_model)
+        self.norm = _AMP_LN(dim_model)
         self.dropout = nn.Dropout(0.1)  # 废弃代码,仅做兼容性保留
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
@@ -192,7 +194,7 @@ class ConformerConvModule(nn.Module):
         inner = dim * expansion_factor
         pad = calc_same_padding(kernel_size)
         self.net = nn.ModuleList((
-            nn.LayerNorm(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
+            _AMP_LN(dim) if use_norm else nn.Identity(), Transpose((1, 2)),
             nn.Conv1d(dim, inner * 2, 1), nn.GLU(dim=1),
             nn.Conv1d(inner, inner, kernel_size, padding=pad[0], groups=inner), nn.SiLU(),
             nn.Conv1d(inner, dim, 1), Transpose((1, 2)), nn.Dropout(dropout)))
@@ -292,7 +294,7 @@ class NaiveV2DiffLayer(nn.Module):
         self.condition_projection = nn.Conv1d(dim_cond, dim_model, 1) if dim_cond > 0 else nn.Identity()
         if not conv_only:
             self.attn = nn.TransformerEncoderLayer(dim_model, num_heads, dim_model * 4, atten_dropout, activation='gelu')
-            self.norm = nn.LayerNorm(dim_model)
+            self.norm = _AMP_LN(dim_model)
         else:
             self.attn = None
 
