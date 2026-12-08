@@ -286,7 +286,14 @@ class Unit2Control(nn.Module):
                 for k, v in spk_mix_dict.items():
                     x = x + v * self.spk_embed(torch.tensor([[k]], dtype=torch.long, device=units.device))
             else:
-                x = x + self.spk_embed(spk_id)
+                # spk_id arrives as [B] from svc_collate; the embedding then is [B, dim]
+                # while x is [B, T, dim] — broadcast needs the frame axis inserted.
+                # (single-speaker configs never hit this path, which is why it went
+                # unnoticed until multi-speaker datasets.)
+                emb = self.spk_embed(spk_id)
+                if emb.dim() == x.dim() - 1:
+                    emb = emb.unsqueeze(1)
+                x = x + emb
         if self.aug_shift_embed is not None and aug_shift is not None:
             x = x + self.aug_shift_embed(aug_shift / 5)
         x = self.norm(self.decoder(x))

@@ -1,0 +1,147 @@
+{
+  "sovits": {
+    "backend": "sovits",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 3734.8,
+    "ms_per_step_mean": 3734.8,
+    "x_realtime": 0.7958,
+    "losses_nan_free": true,
+    "losses": [
+      378.183,
+      269.596,
+      184.153,
+      173.189
+    ],
+    "wall_s": 16.3
+  },
+  "rvc": {
+    "backend": "rvc",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 4872.5,
+    "ms_per_step_mean": 4872.5,
+    "x_realtime": 0.61,
+    "losses_nan_free": true,
+    "losses": [
+      350.791,
+      252.031,
+      187.586,
+      203.628
+    ],
+    "wall_s": 20.9
+  },
+  "ddsp6": {
+    "error": "RuntimeError: The size of tensor a (64) must match the size of tensor b (4) at non-singleton dimension 1"
+  },
+  "diffusion": {
+    "backend": "diffusion",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 460.5,
+    "ms_per_step_mean": 460.7,
+    "x_realtime": 6.4515,
+    "losses_nan_free": true,
+    "losses": [
+      0.988,
+      1.013,
+      1.001,
+      0.993,
+      0.994,
+      1.002,
+      0.982,
+      0.998
+    ],
+    "wall_s": 3.9
+  },
+  "rift_dit": {
+    "backend": "rift_dit",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 490.0,
+    "ms_per_step_mean": 487.8,
+    "x_realtime": 6.0936,
+    "losses_nan_free": true,
+    "losses": [
+      1.051,
+      1.067,
+      1.064,
+      1.058,
+      1.067,
+      1.081,
+      1.073,
+      1.073
+    ],
+    "wall_s": 4.2
+  },
+  "reflow_vae": {
+    "backend": "reflow_vae",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 252.8,
+    "ms_per_step_mean": 253.2,
+    "x_realtime": 11.7405,
+    "losses_nan_free": true,
+    "losses": [
+      1.483,
+      1.825,
+      1.468,
+      1.909,
+      1.57,
+      1.929,
+      1.372,
+      1.642
+    ],
+    "wall_s": 2.2
+  },
+  "reflow_shallow": {
+    "backend": "reflow_shallow",
+    "precision": "32-true",
+    "batch_size": 4,
+    "max_frames": 64,
+    "num_workers": 0,
+    "local_sgd_every": 0,
+    "served_batch_size": 4,
+    "global_step": 8,
+    "ms_per_step_median": 244.2,
+    "ms_per_step_mean": 246.4,
+    "x_realtime": 12.0606,
+    "losses_nan_free": true,
+    "losses": [
+      1.539,
+      1.043,
+      1.618,
+      0.831,
+      0.913,
+      1.311,
+      0.592,
+      1.362
+    ],
+    "wall_s": 2.2
+  }
+}
