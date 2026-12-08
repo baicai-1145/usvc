@@ -90,6 +90,18 @@ def _local_sgd_rank(rank_job):
     import torch
     import torch.distributed as dist
     torch.set_num_threads(threads)
+    if os.environ.get("USVC_CPU_TRAIN_AFFINITY"):
+        # pin this rank to a contiguous slice of CPUs in NUMA-node order; for
+        # world == n_nodes on an 8x8 EPYC box this is exactly one rank per node.
+        try:
+            from usvc.data._cpu import numa_node_cpus
+            logical = os.cpu_count() or 1
+            flat = [c for node in (numa_node_cpus() or [list(range(logical))]) for c in node]
+            width = max(1, len(flat) // max(1, world))
+            start = min(rank * width, len(flat) - width)
+            os.sched_setaffinity(0, set(flat[start:start + width]))
+        except (OSError, AttributeError):
+            pass
     os.environ["MASTER_ADDR"] = "127.0.0.1"
     os.environ["MASTER_PORT"] = "29700"
     os.environ["LOCAL_RANK"] = os.environ["RANK"] = str(rank)

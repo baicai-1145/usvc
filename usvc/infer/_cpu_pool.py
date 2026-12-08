@@ -30,8 +30,37 @@ _W = {}
 
 def _init_engine_worker(cfg_path: str, ckpt: str | None, device: str, threads: int,
                         half: bool = False, opts: dict | None = None):
+    import os
+
+    # OpenVINO inside multiple worker processes corrupts the glibc heap on some
+    # platforms (EPYC 7532 / openvino 2026.5: "double free or corruption (out)" in
+    # every batch run, while single-process OV is stable and fast). Workers therefore
+    # default to the torch encoder path; set USVC_CPU_POOL_OV=1 on platforms where
+    # multi-process OV is proven stable to re-enable it.
+    if os.environ.get("USVC_CPU_POOL_OV") != "1":
+        os.environ.setdefault("USVC_CPU_NO_OV", "1")
+
     import torch
     torch.set_num_threads(max(1, int(threads)))
+    # optional NUMA-aware core pinning (USVC_CPU_POOL_AFFINITY=1): each worker takes a
+    # contiguous slice of the machine in NUMA-node order. For procs == n_nodes on an
+    # 8x8 EPYC topology this puts exactly one worker inside each NUMA node, which keeps
+    # the engine's GEMM/conv threads on-node instead of straddling the interconnect.
+    if os.environ.get("USVC_CPU_POOL_AFFINITY"):
+        try:
+            import re
+            m = re.search(r"(\d+)$", mp.current_process().name or "")
+            n_workers_probe = int(os.environ.get("USVC_CPU_POOL_PROCS", "") or 1)
+            idx = ((int(m.group(1)) - 1) % max(1, n_workers_probe)) if m else 0
+            from ..data._cpu import numa_node_cpus
+            logical = os.cpu_count() or 1
+            flat = [c for node in (numa_node_cpus() or [list(range(logical))]) for c in node]
+            n_workers = int(os.environ.get("USVC_CPU_POOL_PROCS", "") or 1)
+            width = max(1, len(flat) // max(1, n_workers))
+            start = min(idx * width, len(flat) - width)
+            os.sched_setaffinity(0, set(flat[start:start + width]))
+        except (OSError, AttributeError):
+            pass
     from usvc.infer.engine import InferenceEngine
     eng = InferenceEngine(Path(cfg_path), Path(ckpt) if ckpt else None, device=device,
                           half=half)
@@ -66,6 +95,8 @@ def get_pool(procs: int, threads: int, cfg_path, ckpt_path, device="cpu", half=F
     if pool is not None:
         return pool
     ctx = mp.get_context("spawn")
+    import os as _os
+    _os.environ["USVC_CPU_POOL_PROCS"] = str(int(procs))  # inherited by spawn children
     pool = ctx.Pool(int(procs), initializer=_init_engine_worker,
                     initargs=(str(cfg_path), str(ckpt_path) if ckpt_path else None,
                               device, int(threads), half, opts))

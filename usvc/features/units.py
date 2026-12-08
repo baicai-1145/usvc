@@ -20,7 +20,7 @@ _HUBERT_CACHE = {}
 class UnitsExtractor:
     _DTYPE_MAP = {"fp32": torch.float32, "fp16": torch.float16, "bf16": torch.bfloat16}
 
-    def __init__(self, fc, sr, hop, device="cpu", *, dtype="fp32"):
+    def __init__(self, fc, sr, hop, device="cpu", *, dtype="fp32", skip_model=False):
         assert fc.kind == "units"
         p = fc.params
         self.fc, self.sr, self.hop, self.device = fc, sr, hop, device
@@ -33,7 +33,33 @@ class UnitsExtractor:
         self.align_mode = p.get("align_mode", "gather")
         from ..hub import ensure_pretrained
         self.ckpt = ensure_pretrained(p["model_ckpt"])
-        self.model = self._load_model()
+        # skip_model: joint-group workers only ever drive ONE extractor's model (see
+        # extract_units_group); the other extractor is purely an alignment-parameter
+        # carrier. Loading it anyway costs 2 copies of the ~380MB contentvec weights
+        # per worker (plus the deepcopy master) — on 15-GiB many-core boxes that RAM
+        # decides how many workers can exist at all. None of the alignment/params
+        # accessors touch .model, so a bare carrier is safe.
+        # Lazy weights: when the OpenVINO path serves the encoder, the torch weights
+        # are pure dead RSS (~380 MB/worker on contentvec). They are only materialised
+        # on the first .model access, which is exactly the torch-fallback condition.
+        self._model_obj = None
+        self._weights_lazy = not skip_model
+        if skip_model:
+            self._weights_lazy = False
+
+    @property
+    def model(self):
+        if self._model_obj is None:
+            if not self._weights_lazy:
+                raise RuntimeError("UnitsExtractor built as a parameter carrier "
+                                   "(skip_model); it has no weights by design")
+            self._model_obj = self._load_model()
+        return self._model_obj
+
+    @model.setter
+    def model(self, m):  # tolerate legacy `ex.model = ...` writes
+        self._model_obj = m
+        self._weights_lazy = True
 
     def _load_model(self):
         import copy
@@ -243,7 +269,14 @@ def extract_units_group(plain_ex, tta_ex, wavs):
     audio_lengths = lens.repeat(nstream).to(ex.device)
     layer = ex.layer if ex.layer else None
     with torch.no_grad():
-        hidden = ex.model.encode(x, layer=layer, audio_lengths=audio_lengths)
+        # OpenVINO fast path: the exported graph embeds the SAME masked attention, so
+        # orig/shifted are just rows of one batched call — parity contract identical to
+        # the single-config OV path (max|Δ| ~2e-4 fp32, cosine 1.000000).
+        _ov = ex._ov_runner() if hasattr(ex, "_ov_runner") else None
+        if callable(_ov) and layer in (None, 12):
+            hidden = torch.from_numpy(_ov(x.numpy(), audio_lengths.numpy().astype("int64")))
+        else:
+            hidden = ex.model.encode(x, layer=layer, audio_lengths=audio_lengths)
         if ex.use_proj:
             hidden = ex.model.final_proj(hidden)
 
