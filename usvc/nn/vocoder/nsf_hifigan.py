@@ -174,9 +174,9 @@ class Generator(torch.nn.Module):
         rad_acc = rad2.cumsum(dim=1).fmod(1.0).to(f0)
         rad += F.pad(rad_acc[:, :-1, :], (0, 0, 1, 0))
         return torch.sin(2 * math.pi * rad.reshape(f0.shape[0], 1, -1))
-    def forward(self, x, f0):
+    def forward(self, x, f0, har_source=None):
         if self._use_cl:
-            return self.forward_cl(x, f0)
+            return self.forward_cl(x, f0, har_source=har_source)
         # fused 路由（task-20）：仅推理态 + C<=_fused_max_ch 的 resblock 启用，每次调用
         # 按当前 flag 重算（关闭时须回落 eager，不能残留旧状态）
         use = getattr(self, "_use_fused", False) and not torch.is_grad_enabled()
@@ -189,10 +189,21 @@ class Generator(torch.nn.Module):
             rb._use_fused = bool(use) and ch <= max_ch and hasattr(rb, "forward_fused")
             rb._fused_fp16acc = acc16
         return self._forward(x, f0, cl=False)
-    def forward_cl(self, x, f0):  # channels_last 版（x: [B,M,1,T] CL，等价于 forward）
-        return self._forward(x, f0, cl=True)[:, :, 0, :]  # [B,1,T]（view，无拷贝）
-    def _forward(self, x, f0, cl=False):
-        har_source = self.fastsinegen(f0) if self.mini_nsf else self.m_source(f0, self.upp).transpose(1, 2)
+    def forward_cl(self, x, f0, har_source=None):  # channels_last 版（x: [B,M,1,T] CL，等价于 forward）
+        return self._forward(x, f0, cl=True, har_source=har_source)[:, :, 0, :]  # [B,1,T]（view，无拷贝）
+    def har_source(self, f0):
+        """SineGen/source module output, computed ONCE on the full f0 (Phase CPU-v3 R3).
+
+        Split-boundary contract: the source carries the cumulative sine phase, so it must
+        never be recomputed per chunk; it is cheap (pure elementwise sin, <2% of vocoder
+        time) and is sliced by frame afterwards. The heavy conv stack below only has a
+        finite receptive field, which is why chunked convs with overlap reproduce the
+        full-run output exactly.
+        """
+        return self.fastsinegen(f0) if self.mini_nsf else self.m_source(f0, self.upp).transpose(1, 2)
+
+    def _forward(self, x, f0, cl=False, har_source=None):
+        har_source = self.har_source(f0) if har_source is None else har_source
         if cl:
             hs4 = har_source[:, :, None, :].to(memory_format=torch.channels_last)
             x = conv2d_cl(x[:, :, None, :].to(memory_format=torch.channels_last), self.conv_pre)

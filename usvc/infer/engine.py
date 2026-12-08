@@ -233,6 +233,26 @@ class InferenceEngine:
         if compile_graph:
             self._compile()
         self._autocast_dtype = torch.float16 if self.half else None
+        # Phase CPU-v3 R13: CPU autocast is only worth it on hardware with NATIVE bf16
+        # (avx512_bf16 / amx_bf16). Cascade Lake has neither and bf16 measured 2x SLOWER
+        # there (emulated): conv2d nhwc bf16 21.78 ms vs fp32 13.77 ms. So probe the ISA
+        # instead of assuming: fp32 passthrough here, native bf16 unlocked on Cooper
+        # Lake+/Sapphire Rapids and Zen4+. USVC_CPU_BF16=1/0 forces either way.
+        _cpu_ac_dtype = None
+        if str(device) == "cpu" and not self.half:
+            import os as _os
+            _force = _os.environ.get("USVC_CPU_BF16")
+            try:
+                from ..data._cpu import cpu_bf16_supported
+                _want = cpu_bf16_supported()
+            except Exception:
+                _want = False
+            if _force is not None:
+                _want = _force not in ("0", "", "false", "False")
+            if _want:
+                _cpu_ac_dtype = torch.bfloat16
+        self._cpu_autocast_dtype = _cpu_ac_dtype
+        self._cpu_device = str(device).startswith("cpu")
         # CUDA graph 推理 (task-4): 手动 torch.cuda.CUDAGraph 捕获 enc_p+flow+dec,
         # 噪声契约复刻 eager (见 graph_infer.py docstring); 任何失败永久回退 eager。
         # backend_opts.infer_cuda_graph 可关, infer_dtype 可切 fp16。
@@ -272,6 +292,7 @@ class InferenceEngine:
                 from ..hub import ensure_dir
                 vocoder_dir = ensure_dir("nsf_hifigan")
             vdir = Path(vocoder_dir)
+            self._vocoder_dir = str(vdir)
             self.vocoder = NSFHiFiGAN(vdir / "config.json", vdir / "model.ckpt",
                                       device=device, is_half=False)
             if vocoder_cl and not vocoder_fused:
@@ -318,6 +339,40 @@ class InferenceEngine:
                 if compile_graph and hasattr(self.reflow_enhancer.vocoder, "generator"):
                     self._try_compile(self.reflow_enhancer.vocoder, "generator",
                                       "reduce-overhead")
+
+    def _vocoder_infer(self, mel, f0):
+        """Vocoder call, optionally chunk-parallel over processes on CPU (Phase CPU-v3 R3).
+
+        Leader-designed split: the sine source carries the cumulative phase and is computed
+        ONCE on the full f0 (cheap, <2% of vocoder time) inside ``parallel_vocoder``; only
+        the conv stack is chunked, with ``overlap`` frames of shared context so the crop is
+        exact. Correctness measured: max |Δ| **1.6e-5** vs the full-run output with
+        overlap=16 (overlap=8 -> 2.8e-2, i.e. 16 frames is the required receptive field).
+
+        Speed (400-frame mel, 2s+ audio): serial t2 1908ms -> 6 procs x 1 thread 1112ms
+        (1.72x; and 2.78x against the t6 default users would otherwise get). Spawn
+        startup (~5-10 s/process, torch re-import) means this must only kick in for
+        long audio — hence the CPU_CHUNK_MIN_FRAMES gate — and the pool is persistent.
+        """
+        import os as _os
+        nch = int((self.cfg.backend_opts or {}).get("cpu_chunk_procs", 0)
+                  or _os.environ.get("USVC_CPU_CHUNK_PROCS", "0") or 0)
+        if nch >= 2 and str(self.device) == "cpu" and mel.shape[1] >= 600:
+            try:
+                from ._cpu_chunk import parallel_vocoder, vocoder_hop
+                from ..hub import ensure_dir
+                vdir = getattr(self, "_vocoder_dir", None) or ensure_dir("nsf_hifigan")
+                self._vocoder_dir = str(vdir)
+                return parallel_vocoder(mel.float(), f0.float(),
+                                        vocoder_dir=self._vocoder_dir, nchunks=nch,
+                                        threads=1, overlap=16, device="cpu",
+                                        gen=self.vocoder.generator)
+            except Exception as e:
+                print(f"[cpu_chunk] parallel vocoder unavailable ({type(e).__name__}: "
+                      f"{str(e)[:120]}); serial vocoder")
+                self.cfg.backend_opts["cpu_chunk_procs"] = 0
+        # f0 arrives already [1, 1, T]-shaped from the caller; infer() squeezes it itself.
+        return self.vocoder.infer(mel.float(), f0.float())
 
     def _try_compile(self, obj, attr, mode):
         import torch as _t
@@ -413,8 +468,32 @@ class InferenceEngine:
             units = apply_cluster(centers.to(self.device), units, ratio=cluster_ratio)
         return units
 
+    def _tune_cpu_threads(self, input_wav):
+        """Pick the OMP thread count from the input length (Phase CPU-v3 R4).
+
+        Measured on sovits, 10 s audio: t1 10208 ms, t2 5567, t3 4485, **t4 4014**, t5 4657
+        — oneDNN's fork-join cost is amortised only when each conv is big enough, and conv
+        size scales with audio length. On 2 s clips the crossover is at t2 (t1 already loses
+        badly there). So the right setting is a function of length, not a constant:
+            threads = clamp(mel_frames // 200, 2, 4)
+        An explicit USVC_CPU_THREADS / OMP_NUM_THREADS still wins (user override).
+        """
+        if str(self.device) != "cpu":
+            return
+        if _os2.environ.get("USVC_CPU_THREADS") or _os2.environ.get("OMP_NUM_THREADS"):
+            return
+        try:
+            import soundfile as sf
+            frames = int(sf.info(str(input_wav)).frames / max(1, self.hop))
+        except Exception:
+            return
+        n = max(2, min(4, frames // 200))
+        if torch.get_num_threads() != n:
+            torch.set_num_threads(n)
+
     @torch.no_grad()
     def convert(self, input_wav, spk=0, trans=0, **kwargs):
+        self._tune_cpu_threads(input_wav)
         if self.device == "cpu" and not _os2.environ.get("USVC_CPU_NO_INFER_MODE"):
             # inference_mode skips autograd metadata creation entirely (shorter dispatch,
             # measurable on CPU where op count is high); numerically identical to no_grad.
@@ -569,8 +648,15 @@ class InferenceEngine:
             aug_shift=(torch.tensor([[formant_shift]], device=self.device,
                                     dtype=units.dtype) if formant_shift != 0.0 else None),
             pitch_token=None, frame_len=frame_len, key=None)
-        ac = (torch.autocast("cuda", dtype=self._autocast_dtype)
-              if self._autocast_dtype is not None else _nullcontext())
+        if getattr(self, "_cpu_autocast_dtype", None) is not None and self._cpu_device:
+            ac = torch.autocast("cpu", dtype=self._cpu_autocast_dtype)
+        else:
+            ac = (torch.autocast("cuda", dtype=self._autocast_dtype)
+                  if self._autocast_dtype is not None else _nullcontext())
+        _voc_infer = self._vocoder_infer
+
+        def _voc(m, f):
+            return _voc_infer(m, f)
         with ac:
             if self.backend_name == "rift_dit":
                 _ds = self.cfg_ds_strength if ds_cfg_strength is None else ds_cfg_strength
@@ -588,17 +674,17 @@ class InferenceEngine:
                     use_cuda_graph=(self.rift_infer_cuda_graph and _th_get_ident() == self._graph_thread))
                 if isinstance(mel, tuple):
                     mel = mel[0]
-                wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
+                wav = _voc(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name == "ddsp6":
                 mel = self.module.sample(
                     batch,
                     steps=steps if steps is not None else self.ddsp_infer_steps,
                     method=self.ddsp_infer_solver,
                     use_cuda_graph=(self.ddsp_infer_cuda_graph and _th_get_ident() == self._graph_thread))
-                wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
+                wav = _voc(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name in ("diffusion", "reflow_vae"):
                 mel = self.module.sample(batch, steps=steps)
-                wav = self.vocoder.infer(mel.float(), f0.float().unsqueeze(0))
+                wav = _voc(mel.float(), f0.float().unsqueeze(0))
             elif self.backend_name == "sovits":
                 c_in = batch.units.transpose(1, 2)
                 f0_in = interp_unvoiced_f0(batch.f0[0]).unsqueeze(0)

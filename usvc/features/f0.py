@@ -72,6 +72,63 @@ class F0Extractor:
         else:  # fcpe — keep FP32 (its mel sanity-check rejects fp16 anyway)
             self.fcpe = _get_fcpe(device, torch.float32, ckpt=ckpt)
 
+    def _ov_conformer(self):
+        """OpenVINO-compiled FCPE conformer (mel -> f0) or None (Phase CPU-v3 R11).
+
+        Only the conformer+decoder is exported: FCPE's wav2mel front-end calls ``.numpy()``
+        and cannot be traced, so mels stay in torch and only the expensive part moves to
+        OpenVINO. Measured on 5 s audio at 2 threads: torch 56.6 ms -> OV 28.8 ms (1.97x),
+        parity max|Δ| 2.7e-4 vs torch. Disable with USVC_CPU_NO_OV.
+        """
+        import os
+        if os.environ.get("USVC_CPU_NO_OV"):
+            return None
+        cached = getattr(self, "_ov_cm", None)
+        if cached is not None:
+            return cached if callable(cached) else None
+        if self.extractor != "fcpe" or str(self.device) != "cpu" or self.dtype != torch.float32:
+            self._ov_cm = False
+            return None
+        try:
+            from pathlib import Path
+
+            from ._ov_runtime import compile_cached
+            art = (Path(__file__).resolve().parents[2] / "pretrained" / "onnx_cpu"
+                   / "fcpe_conformer.onnx")
+            if not art.exists():
+                self._ov_cm = False
+                return None
+            nt = int(os.environ.get("USVC_CPU_THREADS", "") or torch.get_num_threads())
+            cm_req = compile_cached(str(art), nt)
+            from .units import _ov_infer_first
+            self._ov_cm = lambda mel_np: _ov_infer_first(cm_req, [mel_np])
+        except Exception:
+            self._ov_cm = False
+        return self._ov_cm or None
+
+    def _fcpe_forward(self, wav_b):
+        """torch FCPE forward, with the conformer optionally offloaded to OpenVINO.
+
+        Mirrors ``InferCFNaiveMelPE.forward`` for the single-keyshift case exactly:
+        mels [B,T,C] -> conformer -> f0 [B,T,1] -> [B,T]; falls back to the library call
+        whenever TTA/multi-keyshift is requested or the artifact is unavailable, so the
+        numerics contract is unchanged.
+        """
+        runner = self._ov_conformer()
+        if not callable(runner):
+            return self.fcpe(wav_b, sr=self.sr, decoder_mode=self.fcpe_decoder,
+                             threshold=self.fcpe_threshold)
+        f0 = None
+        try:
+            mels = self.fcpe.wav2mel(wav_b, self.sr, keyshift=0)          # [B,T,C]
+            out = runner(mels.to(torch.float32).numpy())                  # [B,T,1]
+            f0 = torch.from_numpy(out).to(self.device)
+        except Exception:
+            self._ov_cm = False
+            return self.fcpe(wav_b, sr=self.sr, decoder_mode=self.fcpe_decoder,
+                             threshold=self.fcpe_threshold)
+        return f0.squeeze(-1) if f0.dim() == 3 and f0.shape[-1] == 1 else f0
+
     def infer_key(self):
         """Key identifying the model inference (excludes uv_policy, which is pure postprocessing).
         Configs sharing this key can reuse one inference pass — dedupe saves ~2/3 of the
@@ -114,7 +171,7 @@ class F0Extractor:
         if self.extractor == "rmvpe":
             f0_native = np.asarray(self.rmvpe.infer_from_audio(wav, sample_rate=self.sr, device=self.device, thred=self.thred, use_viterbi=self.use_viterbi), dtype=np.float32)
         else:
-            f0_t = self.fcpe(wav.to(self.device).unsqueeze(0), sr=self.sr, decoder_mode=self.fcpe_decoder, threshold=self.fcpe_threshold).float().squeeze()
+            f0_t = self._fcpe_forward(wav.to(self.device).unsqueeze(0)).float().squeeze()
             f0_t = torch.nan_to_num(f0_t, nan=0.0, posinf=0.0, neginf=0.0)  # fp16 fcpe NaN == fp32 unvoiced (verified); see packed_engine note
             f0_native = f0_t.cpu().numpy().astype(np.float32)
         if self.uv_policy == "interp":

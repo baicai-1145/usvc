@@ -25,13 +25,23 @@ class SpecExtractor:
 
     @torch.inference_mode()
     def extract(self, wav):  # -> [T, n_fft//2+1], same padding grid as GAN-internal re-extract
-        if isinstance(wav, np.ndarray): wav = torch.from_numpy(wav).float()
+        # padding lives inside stft_complex (single source of truth for the shared grid)
+        return self.mag_from_complex(self.stft_complex(wav))
+
+    def stft_complex(self, wav):
+        """Complex STFT (shared primitive; see MelExtractor.stft_complex)."""
+        if isinstance(wav, np.ndarray):
+            wav = torch.from_numpy(wav).float()
         wav = wav.to(self._device)
         if self._hann is None or str(self._hann.device) != self._device:
             self._hann = torch.hann_window(self.win_length).to(self._device)
         if not self.center:
             from .mel import nvstft_pad
             wav = nvstft_pad(wav, self.win_length, self.hop)
-        spec = torch.stft(wav, n_fft=self.n_fft, hop_length=self.hop, win_length=self.win_length,
-                          window=self._hann, center=self.center, pad_mode="reflect", return_complex=True)
-        return torch.sqrt(spec.real ** 2 + spec.imag ** 2 + 1e-6).T
+        return torch.stft(wav, n_fft=self.n_fft, hop_length=self.hop, win_length=self.win_length,
+                          window=self._hann, center=self.center, pad_mode="reflect",
+                          return_complex=True)
+
+    def mag_from_complex(self, cstft):
+        """sqrt(re^2+im^2+1e-6) -> [T, n_fft//2+1], byte-identical to the previous inline math."""
+        return torch.sqrt(cstft.real ** 2 + cstft.imag ** 2 + 1e-6).T
