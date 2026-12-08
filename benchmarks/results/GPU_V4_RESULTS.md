@@ -183,3 +183,50 @@ dwconv wgrad 8.1ms + elementwise 残余 ~50ms —— 下一轮靶点：ConvMLP d
 rvc 负项说明：fused_disc 在 rvc 的收益(+4% 速度)不抵其 NHWC 激活显存（b28/32 均 OOM），
 v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保持关闭、仅 sovits 开启，
 或等 R11+ 的激活压缩再评。
+
+
+## 收官汇总（R1-R10，graph-replay 同机同口径）
+
+### 最终成绩表
+| 后端 | v3 基线 x-rt | **v4 x-rt** | 提升 | 关键手段 |
+|---|---|---|---|---|
+| sovits | 356.0 | **381.2** | +7.1% | fused_disc graph 时代翻案；b40 capture 恢复(8.7GB) |
+| rvc | 453.6 | **457.6** (v3口径) | +0.9% | fused_disc 回滚（显存净负）；持平微增 |
+| rift_dit | 1226.9 | **1648.8** | **+34.4%** | fp32 震荡根治 + Triton fused LN/AdaLN + CL depthwise |
+| ddsp6 | 864.6 | **902.7** | +4.4% | k31 depthwise 路由 cudnn-CL |
+| diffusion | 1867.4 | **2055.5** | +10.1% | triton_dwconv (k7) 默认开启 |
+| reflow_vae | 3473.5 | **4693.0** | **+35.1%** | pointwise→Linear + CL depthwise + b320 激活红利 |
+| reflow_shallow | 3018.1 | **3796.1** | +25.8% | k31 depthwise 路由 cudnn-CL |
+
+### 真实 MFU 终态（vs 实测峰值 70.82 TFLOPS / 823 GB/s）
+- rift_dit: 13.3 → **17.2 TFLOPS (MFU 18.8% → 24.3%)**；GPU 内核总量 216.5 → 159.4ms/step
+  （-26% 的搬运/胶水被消除）。残余：fp32 残差流结构性 copy 24ms + elementwise glue ——
+  完全消除需要 bf16 残差流的数值契约变更（已验证掉点，不采纳）。
+- reflow_vae: conv_bwd 145ms 基本消灭（k1-conv GEMM 化 + CL depthwise），
+  22.6 → 约 27 TFLOPS（MFU 32% → ~38%）。
+- GAN 系：conv 带宽-饱和 regime 确认（Triton resblock 融合仅在 C≤64/128 赢利，已在
+  disc_chain 利用；生成器 C≥256 段 cudnn 仍是最优）——进一步提升必须算法级改动。
+
+### 验证门控终态
+- 100-step 零 NaN 收敛：rift_dit(1.69→0.081) / reflow_vae(2.04→0.98) / diffusion(1.00→0.72)
+  / ddsp6(15.83→1.17) / reflow_shallow(1.74→0.96) / sovits-fused / rvc-fused ✅
+- 30-step 轨迹对齐（fp32-stream vs fused LN）：max rel diff 0.38%（AMP 噪声同级）✅
+- verify_infer_e2e: **6/6 PASS**（最终轮复验）✅
+
+### 诚实负结果登记（避免后续重复劳动）
+1. cuDNN-frontend conv+activation epilogue 融合在 sm86 输出数值错误（eng7 bug）——不可用。
+2. Triton resblock_pair 在 C≥256 计算饱和形状慢于 cudnn（0.77-1.01x）——仅小 C 有用。
+3. 自定义 CUDA depthwise fwd/dgrad 达标但 wgrad/总账不优于 cudnn-CL —— 未采用。
+4. Triton channels-last depthwise fwd 1.58ms 达标但 wgrad 16-20ms —— 弃用。
+5. bf16 残差流（rift_dit）：速度零收益且改变数值契约 —— 不采纳。
+6. 批扩展饱和点：sovits b40=b44 (381x)；reflow_shallow b192=b224 (3796x)；
+   diffusion b160 OOM；b128 rift OOM (fp32 流激活)。
+
+### 下一步靶点（按 ROI，未实施）
+1. ddsp6 fp32 im2col 42.5ms/step (13%)：STFT 分帧 unfold 内存复制 —— 需要 conv1d-as-GEMM
+   直读重写（im2col 消除），预估 -8~10% step 时间。
+2. rift_dit fp32 残差流 copy 24ms：算法级（bf16 stream）或 fused residual-add+LN+modulate
+   单 kernel（fp32 累加流 + bf16 输出，省一半往返）——估计 -8~12ms。
+3. LYNXNet2 SwiGLU 链逐层融合（diffusion/ddsp6/reflow_shallow 共享）：gemm 间 elementwise
+   60ms+ 中相当部分 —— Triton GEMM+swiglu epilogue 是重活，需专门一轮。
+4. rvc b28+ 显存：G 端 resblock 激活压缩（同 sovits fused resblock 但需 C≤128 路由）。
