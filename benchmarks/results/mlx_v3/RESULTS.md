@@ -356,3 +356,25 @@ MLX autodiff requires primal arrays be consumed **inside** the `value_and_grad` 
 ### Remaining backward budget breakdown (SoVITS, compiled joint vag = 1066ms)
 - fwd 256ms (gen 61 + d_loss D-pass + g_loss fake D-pass + mel/kl)
 - bwd ≈ 810ms: conv backward is at textbook 3x-fwd FLOP efficiency (verified micro: DiscP p2 deep layers fwd 12.7ms → bwd 36.6ms); the residual over 2x-fwd is memory-bound elementwise backward traffic (fmap/lrelu/abs/mean activations), i.e. near-structural. Next lever candidates: Conv2d→grouped Conv1d reformulation for DiscriminatorP, activation traffic reduction in fm-loss.
+
+---
+
+## Round 7 Stage 3: Negative Results Documented (dead-ends tested and excluded)
+
+### DiscriminatorP Conv2d→Conv1d reformulation — REVERTED after measurement
+
+Tested replacing DiscP's native `Conv2d(K,1)` path with: (a) full conv1d folding, and (b) hybrid conv2d-fwd + custom residue-class backward (per-tap GEMM dW + residue dX; fp32 err_x ~ 2e-5 vs native autodiff, verified bit-close in `benchmarks/verify_discp_conv.py`).
+
+Measurements (compiled, bf16, full DiscP p=2 chain fwd+backward-through):
+- native conv2d chain: **72.83 ms**
+- hybrid custom chain: **75.63 ms** — the transpose/reshape memory traffic of the fold cancels the GEMM gains; full conv1d folding is worse because native conv1d strided forward is ~2x slower than conv2d forward at these shapes (9.0ms vs 4.4ms per deep layer).
+
+**Conclusion: native MLX conv2d backward is already at textbook efficiency (~3x fwd FLOPs; micro: fwd 12.7ms → bwd 36.6ms at the deepest layer). DiscP backward is compute-bound, not overhead-bound. Both variants reverted; production unchanged.**
+
+### Batch scaling — B8 confirmed optimal for GAN training
+
+`B=16` measured: SoVITS 2845ms (4.18x rt) vs B8 1084ms (5.48x rt); RVC 3479ms (2.94x rt) vs B8 1255ms (4.08x rt). Throughput per unit time *drops* with larger batch — the GPU is already saturated at B=8 (step time more than doubles for 2x compute). B8 stands.
+
+### Thermal variance caution
+
+`rift_dit` bf16+compile measured 327ms/72.6x rt in one R7 run vs R4's 201ms/118.3x rt — but its fp32-eager baseline (unchanged code since R1) also degraded 345→429ms in the same run, indicating machine thermal state rather than code regression. Absolute cross-round comparisons need same-session controls.
