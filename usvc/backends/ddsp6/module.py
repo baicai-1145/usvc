@@ -34,10 +34,7 @@ class DDSPModule(BaseSVCModule):
         # unblocked. USVC_CUFFT_STFT=1 restores the cuFFT path (debug escape hatch;
         # capture then fails and the module falls back to eager automatically).
         import os as _os
-        if self._use_cuda_graph and _os.environ.get("USVC_CUFFT_STFT", "") == "1":
-            print("[cuda_graph] cuFFT STFT path is not graph-capture safe; using eager fallback")
-            self._use_cuda_graph = False
-            self.automatic_optimization = True
+        # gpu-v4 R12: cuFFT capture is fine (see model.py note) — keep cuda graph on.
 
         self.model = DDSP6Model(
             n_units=opts.get("n_units", 768),

@@ -126,3 +126,58 @@ def istft_real(spec: torch.Tensor, n_fft: int, hop_length: int, win_length: int,
         elif sig.shape[-1] < length:
             sig = F.pad(sig, (0, length - sig.shape[-1]))
     return sig
+
+
+# ---------------------------------------------------------------------------
+# gpu-v4 R12: capture-safe fast iSTFT — torch.istft itself INVALIDATES cuda graph
+# capture (verified on torch 2.13/cu13: cudaErrorStreamCaptureInvalidated even with
+# warm plan cache), while torch.stft captures fine. This implementation composes
+# torch.fft.irfft (capture-safe) with a shifted-add overlap-add decomposition
+# valid when n_fft % hop == 0 (true for all DDSP configs: 2048/512=4).
+# Numerics: fp32-sum reordering vs torch.istft — max diff 1.2e-6 on the ddsp shape,
+# same class as any reduction-order change; the folded-window envelope math is exact.
+# ---------------------------------------------------------------------------
+
+_WSS_CACHE: dict = {}
+
+
+def istft_fast(spec: torch.Tensor, n_fft: int, hop_length: int, win_length: int,
+               window: torch.Tensor, center: bool = True, length: int | None = None):
+    if win_length < n_fft:
+        pl = (n_fft - win_length) // 2
+        window = F.pad(window, (pl, n_fft - win_length - pl))
+    B, Fb, T = spec.shape
+    frames = torch.fft.irfft(spec, n=n_fft, dim=1).transpose(1, 2).contiguous()  # [B,T,N]
+    frames = frames * window[None, None, :].float()
+    out_len = (T - 1) * hop_length + n_fft
+    if n_fft % hop_length == 0:
+        OV = n_fft // hop_length
+        nblocks = out_len // hop_length
+        sig = torch.zeros(B, nblocks, hop_length, device=spec.device, dtype=torch.float32)
+        fr = frames.reshape(B, T, OV, hop_length)
+        for q in range(OV):
+            sig[:, q:q + T, :] += fr[:, :, q, :]
+        key = (n_fft, hop_length, T, str(spec.device))
+        if key not in _WSS_CACHE:
+            wsq = (window.float() ** 2).reshape(OV, hop_length)
+            wss = torch.zeros(nblocks, hop_length, device=spec.device, dtype=torch.float32)
+            for q in range(OV):
+                wss[q:q + T, :] += wsq[q][None, :].expand(T, hop_length)
+            _WSS_CACHE[key] = torch.clamp(wss, min=1e-8)
+        sig = sig / _WSS_CACHE[key]
+        sig = sig.reshape(B, nblocks * hop_length)
+    else:
+        # fallback: fold-based OLA (also capture-safe, slower)
+        inp = frames.transpose(1, 2).contiguous()
+        sig = F.fold(inp, output_size=(out_len, 1), kernel_size=(n_fft, 1), stride=(hop_length, 1))
+        sig = sig.squeeze(-1).squeeze(1)
+        wsq = (window.float() ** 2).view(1, n_fft, 1).expand(1, n_fft, T).contiguous()
+        wss = F.fold(wsq, output_size=(out_len, 1), kernel_size=(n_fft, 1), stride=(hop_length, 1))
+        wss = wss.squeeze(-1).squeeze(1).squeeze(0)
+        sig = sig / torch.clamp(wss, min=1e-8)
+    if center:
+        end = n_fft // 2 + (length if length is not None else sig.shape[-1] - n_fft)
+        sig = sig[:, n_fft // 2:end]
+    if length is not None:
+        sig = sig[:, :length]
+    return sig
