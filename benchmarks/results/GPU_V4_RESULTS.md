@@ -242,3 +242,19 @@ v3 的 b24/f512 unfused 453.6 仍是 rvc 最优 —— fused_disc 应在 rvc 保
   此前 b128 都 capture OOM）。vs gpu-v3 1226.9：**+51.7%**。
 - 数值契约：100-step 零 NaN（1.6934→0.0837），前 30 步 vs fp32-基线 max rel diff 0.43%、
   第 30 步 0.05% —— AMP 噪声级对齐。r*r 与 square() 是同一单舍入乘法的两种写法。
+
+
+## R12: ddsp6 —— cuFFT 平反 + capture-safe istft（902.7 → 1123.9 xrt, +24.5%）
+- 翻案：gpu-v3 时期断言 "cuFFT 不可捕获" 是**错误**的（或不完整）——torch.stft 在
+  warm plan cache 下可正常捕获（sovits/rvc mel 生产路径一直在图内跑 torch.stft 即为明证）；
+  真正的 capture 破坏者是 **torch.istft**（其内部操作序列在 torch 2.13/cu13 上仍触发
+  cudaErrorStreamCaptureInvalidated，warm plan 无效）。此前 matmul 替代 STFT 的代价是
+  fp32 im2col 42.5ms/step (13%) + TF32 精度折损。
+- 新路径：torch.stft（cuFFT，比 matmul 快 8.5x：959us vs 8134us @ b96/n2048）+
+  `usvc/nn/real_stft.istft_fast`（torch.fft.irfft 捕获安全 + 移位加法 overlap-add
+  分解 n_fft=k·hop，零 Python 帧循环；与 torch.istft max diff 1.2e-6 fp32 级）。
+- 精度：cuFFT 比 TF32-matmul **更精确**（真 fp32 FFT），单向改善；
+  istft_fast 数学与 torch.istft 同构（同 irfft 归一化 + 同 wss 包络），非近似。
+- 结果：ddsp6 b96/f256 316.1ms/902.7xrt → **253.9ms/1123.9xrt（+24.5%）**，capture 成功。
+- 门控：100-step 零 NaN，loss 15.82 → 0.58（比 matmul 路径收敛**更好**——精度红利）。
+- 环境变量：USVC_MATMUL_STFT=1 恢复旧 matmul 路径（调试逃生门）。
