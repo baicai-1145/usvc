@@ -233,6 +233,26 @@ class InferenceEngine:
         if compile_graph:
             self._compile()
         self._autocast_dtype = torch.float16 if self.half else None
+        # Phase CPU-v3 R13: CPU autocast is only worth it on hardware with NATIVE bf16
+        # (avx512_bf16 / amx_bf16). Cascade Lake has neither and bf16 measured 2x SLOWER
+        # there (emulated): conv2d nhwc bf16 21.78 ms vs fp32 13.77 ms. So probe the ISA
+        # instead of assuming: fp32 passthrough here, native bf16 unlocked on Cooper
+        # Lake+/Sapphire Rapids and Zen4+. USVC_CPU_BF16=1/0 forces either way.
+        _cpu_ac_dtype = None
+        if str(device) == "cpu" and not self.half:
+            import os as _os
+            _force = _os.environ.get("USVC_CPU_BF16")
+            try:
+                from ..data._cpu import cpu_bf16_supported
+                _want = cpu_bf16_supported()
+            except Exception:
+                _want = False
+            if _force is not None:
+                _want = _force not in ("0", "", "false", "False")
+            if _want:
+                _cpu_ac_dtype = torch.bfloat16
+        self._cpu_autocast_dtype = _cpu_ac_dtype
+        self._cpu_device = str(device).startswith("cpu")
         # CUDA graph 推理 (task-4): 手动 torch.cuda.CUDAGraph 捕获 enc_p+flow+dec,
         # 噪声契约复刻 eager (见 graph_infer.py docstring); 任何失败永久回退 eager。
         # backend_opts.infer_cuda_graph 可关, infer_dtype 可切 fp16。
@@ -628,8 +648,11 @@ class InferenceEngine:
             aug_shift=(torch.tensor([[formant_shift]], device=self.device,
                                     dtype=units.dtype) if formant_shift != 0.0 else None),
             pitch_token=None, frame_len=frame_len, key=None)
-        ac = (torch.autocast("cuda", dtype=self._autocast_dtype)
-              if self._autocast_dtype is not None else _nullcontext())
+        if getattr(self, "_cpu_autocast_dtype", None) is not None and self._cpu_device:
+            ac = torch.autocast("cpu", dtype=self._cpu_autocast_dtype)
+        else:
+            ac = (torch.autocast("cuda", dtype=self._autocast_dtype)
+                  if self._autocast_dtype is not None else _nullcontext())
         _voc_infer = self._vocoder_infer
 
         def _voc(m, f):
