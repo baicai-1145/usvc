@@ -136,24 +136,26 @@ usvc-train --config configs/sovits.yaml \
 
 All benchmarks below are measured on real M4Singer audio with strict quality gates (zero NaN, mel L2 ≤ 5% vs `fp32` reference, F0 dev ≤ 3%, zero `torch.compile`).
 
-### 1. NVIDIA RTX 3080 Ti (Zero `torch.compile`, Zero Quantization)
+### 1. NVIDIA RTX 4090 24GB (Full re-measurement, upstream repos re-benchmarked on the same card)
 
-- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe`)**: `364.3s → 49.9s` (**798× realtime**, **20.1×–85.8× faster** than unmodified upstream repos' `9.3×–39.8× rt`); feature disk `0.102 GB/h`, total packed dataset `0.248 GB/h` (**5.1×–8.5× smaller** than upstream `1.27–2.11 GB/h`).
-- **Training (7/7 full-step CUDA Graph + `bf16` + `CL-train` + optional Triton fused kernels + `mmap` pack, zero NaN)** & **Inference (6/6 default `fp16` + CUDA Graph)** — compared against unmodified upstream repos (default out-of-the-box configs on the same RTX 3080 Ti & M4Singer audio):
+- **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe` + packed)**: **1,178× realtime** (35.8s); **21.2×–70.1× faster** than unmodified upstream repos on the same 4090 (`16.8×–55.5× rt`); feature disk `0.102 GB/h` (**5.4×–8.5× smaller** than upstream `1.32–2.10 GB/h`).
+- **Training (7/7 zero NaN, unified production-tier config)** & **Inference (6/6 PASS, `fp16` + CUDA Graph, steady state on real 5s audio)** — same-card comparison against unmodified upstream repos at their default out-of-the-box configs:
 
-| Backend | Preprocess vs Upstream (usvc: 798×) | Train speed | Train vs Upstream | Train VRAM | Infer speed (RTF) | Infer vs Upstream |
-|---------|-------------------------------------|-------------|-------------------|------------|-------------------|-------------------|
-| `reflow_vae` | **22.4×** (vs 35.7×) | **4,693× rt** | **7.3×** (vs 639×) | 9.25 GB | **~200× rt** (0.0050) | **17.4×** (vs 11.5×) |
-| `reflow_shallow` | — (shared) | **4,127× rt** | — | 7.72 GB | — (enhancer) | — |
-| `diffusion` | **85.8×** (vs 9.3×, crepe) | **2,056× rt** | **3.0×** (vs 683×) | 10.0 GB | **146× rt** (0.0068) | **42.9×** (vs 3.4×) |
-| `rift_dit` | **28.8×** (vs 27.7×) | **1,839× rt** | **6.1×** (vs 300×) | 6.99 GB | **196× rt** (0.0051) | **115×**¹ (vs 1.7×) |
-| `ddsp6` | **20.1×** (vs 39.8×) | **1,261× rt** | **1.9×** (vs 662×) | 7.52 GB | **104× rt** (0.0096) | **3.2×** (vs 32.5×) |
-| `rvc` | **27.7×** (vs 28.8×) | **458× rt** | **57.3×**² (vs 8.0×) | 8.61 GB | **149× rt** (0.0067) | **64.8×**³ (vs 2.3×) |
-| `sovits` | **62.3×** (vs 12.8×) | **383× rt** | **116.1×**² (vs 3.3×) | 8.65 GB | **207× rt** (0.0048) | **7.9×** (vs 26.1×) |
+| Backend | Train speed | Train vs Upstream | Infer speed (RTF) | Infer vs Upstream |
+|---------|-------------|-------------------|-------------------|-------------------|
+| `reflow_vae` | **7,795× rt** | **5.4×** (vs 1,440×) | **307× rt** (0.0033) | **18×** (vs 16.9×) |
+| `reflow_shallow` | **7,609× rt** | — | — (enhancer) | — |
+| `diffusion` | **3,497× rt** | **2.4×** (vs 1,468×) | **110× rt** (0.0091) | **42×**¹ (vs 2.6×) |
+| `rift_dit` | **3,326× rt** | **7.2×** (vs b16 465×) / **6.1×** (vs b64 default 549×²) | **168× rt** (0.0059) | **32×** (vs 5.3×) |
+| `ddsp6` | **2,180× rt** | **1.6×** (vs 1,354×) | **74× rt** (0.0136) | **1.8×** (vs 41.6×) |
+| `rvc` | **1,093× rt** | **98×** (vs 11.1×) | **349× rt** (0.0029) | **113×**³ end-to-end / **22×** synthesis-only (vs 15.7×) |
+| `sovits` | **919× rt** | **219×** (vs 4.2×) | **382× rt** (0.0026) | **9.8×** (vs 38.9×) |
 
-> ¹ Upstream RIFT-SVC defaults to 32 ODE steps with dual CFG; speedup includes both kernel/CUDA-Graph gains and default step/CFG differences.  
-> ² Upstream `so-vits-svc 4.1` defaults to `batch_size=6` in `fp32` (10.2 GB VRAM) and `RVC` to `batch_size=8`; `usvc` unlocks VRAM-saturated batches (`bs=40` / `bs=24`) via `bf16` + activation compression + CUDA Graphs. Measured strictly by decoder clips/sec (excluding sequence-length coverage), pure compute throughput is **9.2×** (`sovits`) and **4.1×** (`rvc`).  
-> ³ End-to-end RVC inference speedup is 64.8× (`2.9s` vs `45ms`); synthesis-only speedup is ~11× (`740ms`).
+> ¹ Upstream Diffusion-SVC defaults to 100 network evaluations; usvc uses 20 steps — per-evaluation parity is ~8×.
+> ² Upstream RIFT-SVC's default `batch_size=64` OOMs on 12GB cards but **runs for the first time on the 4090 24GB** (17.6 GB): 549× rt, 18% faster than the forced b16 fallback — yet usvc still leads 6.1× at the same tier.
+> ³ Upstream RVC end-to-end includes per-call rmvpe loading (71% of its wall time), CLI ≈2.2s.
+>
+> **Generational scaling observations** (unoptimized upstream code as the natural control group): upstream projects scale only 1.27×–2.25× generationally in training (only GEMM-dense mel-domain flow backends come close to saturating; GAN discriminators are small-conv bandwidth-bound at 1.27–1.39×) and 0.76×–3.12× in inference — **upstream Diffusion-SVC inference does not benefit from the newer card at all**, since fp32 WaveNet batch-1 is latency-bound small GEMMs and the newer generation adds only +10% DRAM bandwidth. **The 24GB of VRAM is largely wasted in upstream hands** (all training fits ≤9 GB); usvc's bf16 + CUDA Graph saturation strategy is what actually cashes in the hardware headroom. Full data: `benchmarks/results/UPSTREAM_BASELINES_RTX4090.md` and `RTX4090_RESULTS.md`.
 
 ### 2. Pure CPU (Xeon Gold 6248 6c/12t AVX-512 & Dual EPYC 7532 64c / 8-NUMA AVX2, `CUDA_VISIBLE_DEVICES=""`)
 
