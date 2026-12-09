@@ -141,15 +141,15 @@ All benchmarks below are measured on real M4Singer audio with strict quality gat
 - **Preprocessing (8,000 clips / 11.04h M4Singer, `fcpe` + packed)**: **1,178× realtime** (35.8s); **21.2×–70.1× faster** than unmodified upstream repos on the same 4090 (`16.8×–55.5× rt`); feature disk `0.102 GB/h` (**5.4×–8.5× smaller** than upstream `1.32–2.10 GB/h`).
 - **Training (7/7 zero NaN, unified production-tier config)** & **Inference (6/6 PASS, `fp16` + CUDA Graph, steady state on real 5s audio)** — same-card comparison against unmodified upstream repos at their default out-of-the-box configs:
 
-| Backend | Train speed | Train vs Upstream | Infer speed (RTF) | Infer vs Upstream |
-|---------|-------------|-------------------|-------------------|-------------------|
-| `reflow_vae` | **7,795× rt** | **5.4×** (vs 1,440×) | **307× rt** (0.0033) | **18×** (vs 16.9×) |
-| `reflow_shallow` | **7,609× rt** | — | — (enhancer) | — |
-| `diffusion` | **3,497× rt** | **2.4×** (vs 1,468×) | **110× rt** (0.0091) | **42×**¹ (vs 2.6×) |
-| `rift_dit` | **3,326× rt** | **7.2×** (vs b16 465×) / **6.1×** (vs b64 default 549×²) | **168× rt** (0.0059) | **32×** (vs 5.3×) |
-| `ddsp6` | **2,180× rt** | **1.6×** (vs 1,354×) | **74× rt** (0.0136) | **1.8×** (vs 41.6×) |
-| `rvc` | **1,093× rt** | **98×** (vs 11.1×) | **349× rt** (0.0029) | **113×**³ end-to-end / **22×** synthesis-only (vs 15.7×) |
-| `sovits` | **919× rt** | **219×** (vs 4.2×) | **382× rt** (0.0026) | **9.8×** (vs 38.9×) |
+| Backend | Preprocess vs Upstream (usvc: 1,178×) | Train speed | Train vs Upstream | Infer speed (RTF) | Infer vs Upstream |
+|---------|--------------------------------------|-------------|-------------------|-------------------|-------------------|
+| `reflow_vae` | **25.4×** (vs 46.3×) | **7,795× rt** | **5.4×** (vs 1,440×) | **307× rt** (0.0033) | **18×** (vs 16.9×) |
+| `reflow_shallow` | — (shared preprocess) | **7,609× rt** | — | — (enhancer) | — |
+| `diffusion` | **65.1×** (vs 18.1×, crepe) | **3,497× rt** | **2.4×** (vs 1,468×) | **110× rt** (0.0091) | **42×**¹ (vs 2.6×) |
+| `rift_dit` | **39.0×** (vs 30.2×) | **3,326× rt** | **7.2×** (vs b16 465×) / **6.1×** (vs b64 default 549×²) | **168× rt** (0.0059) | **32×** (vs 5.3×) |
+| `ddsp6` | **21.2×** (vs 55.5×) | **2,180× rt** | **1.6×** (vs 1,354×) | **74× rt** (0.0136) | **1.8×** (vs 41.6×) |
+| `rvc` | **29.3×** (vs 40.2×) | **1,093× rt** | **98×** (vs 11.1×) | **349× rt** (0.0029) | **113×**³ end-to-end / **22×** synthesis-only (vs 15.7×) |
+| `sovits` | **70.1×** (vs 16.8×) | **919× rt** | **219×** (vs 4.2×) | **382× rt** (0.0026) | **9.8×** (vs 38.9×) |
 
 > ¹ Upstream Diffusion-SVC defaults to 100 network evaluations; usvc uses 20 steps — per-evaluation parity is ~8×.
 > ² Upstream RIFT-SVC's default `batch_size=64` OOMs on 12GB cards but **runs for the first time on the 4090 24GB** (17.6 GB): 549× rt, 18% faster than the forced b16 fallback — yet usvc still leads 6.1× at the same tier.
